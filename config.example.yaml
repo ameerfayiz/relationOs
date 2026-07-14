@@ -1,0 +1,29 @@
+# Second Brain configuration. Copy to config.yaml and fill in.
+# All settings live here — no environment variables.
+
+db:
+  path: secondbrain.db
+  media_dir: media        # photos stored here
+
+llm:
+  provider: rule          # rule | anthropic | groq
+                          # 'rule' = deterministic grammar parser, no API needed
+  model: null             # null -> provider default
+                          # anthropic: claude-haiku-4-5-20251001
+                          # groq:      llama-3.3-70b-versatile
+  anthropic_api_key: ""
+  groq_api_key: ""
+
+stt:
+  provider: groq          # whisper-large-v3-turbo runs on Groq; uses llm.groq_api_key
+  model: whisper-large-v3-turbo
+
+server:
+  host: 127.0.0.1
+  port: 8321
+
+telegram:
+  bot_token: ""           # from @BotFather
+  allowed_user_ids: []    # Telegram numeric user ids; empty = allow everyone
+  server_url: http://127.0.0.1:8321
+  poll_timeout: 30

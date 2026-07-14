@@ -1,0 +1,56 @@
+"""Pins outbound HTTP behavior shared by llm.py and stt.py. No network."""
+import io
+import json
+
+import pytest
+import urllib.error
+
+import secondbrain.llm as llm
+from secondbrain.llm import LLMClient, ProviderHTTPError
+from secondbrain.stt import GroqTranscriber
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def capture(monkeypatch, payload=None, error=None):
+    """Intercept urlopen; record the Request it was handed."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["req"] = req
+        if error:
+            raise error
+        return FakeResponse(json.dumps(payload).encode())
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    return seen
+
+
+# Groq is behind Cloudflare, which 403s urllib's default UA with "error code:
+# 1010" before the request reaches the API. Any identifiable UA gets through.
+def test_llm_sends_user_agent(monkeypatch):
+    seen = capture(monkeypatch, {"choices": [{"message": {"content": "ok"}}]})
+    LLMClient(provider="groq", api_key="k").complete("hi")
+    assert seen["req"].get_header("User-agent") == llm.USER_AGENT
+
+
+def test_stt_sends_user_agent(monkeypatch):
+    seen = capture(monkeypatch, {"text": "hello"})
+    assert GroqTranscriber(api_key="k").transcribe(b"audio") == "hello"
+    assert seen["req"].get_header("User-agent") == llm.USER_AGENT
+
+
+def test_http_error_surfaces_response_body(monkeypatch):
+    body = b'{"error":{"code":"invalid_api_key"}}'
+    capture(monkeypatch, error=urllib.error.HTTPError(
+        "https://api.groq.com", 401, "Unauthorized", {}, io.BytesIO(body)))
+    with pytest.raises(ProviderHTTPError) as e:
+        LLMClient(provider="groq", api_key="bad").complete("hi")
+    assert e.value.code == 401
+    assert "invalid_api_key" in e.value.body

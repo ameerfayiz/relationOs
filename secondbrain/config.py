@@ -1,0 +1,95 @@
+"""YAML config loader. Single source of truth for all settings — no env vars.
+
+Search order: explicit path arg > ./config.yaml > ./config.example.yaml
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+import yaml
+
+
+@dataclass
+class LLMConfig:
+    provider: str = "rule"          # rule | anthropic | groq
+    model: str | None = None
+    anthropic_api_key: str = ""
+    groq_api_key: str = ""
+
+
+@dataclass
+class STTConfig:
+    provider: str = "groq"
+    model: str = "whisper-large-v3-turbo"
+
+
+@dataclass
+class ServerConfig:
+    host: str = "127.0.0.1"
+    port: int = 8321
+
+
+@dataclass
+class TelegramConfig:
+    bot_token: str = ""
+    allowed_user_ids: list[int] = field(default_factory=list)
+    server_url: str = "http://127.0.0.1:8321"
+    poll_timeout: int = 30
+
+
+@dataclass
+class Config:
+    db_path: str = "secondbrain.db"
+    media_dir: str = "media"
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    stt: STTConfig = field(default_factory=STTConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
+
+
+def load(path: str | None = None) -> Config:
+    for candidate in ([path] if path else ["config.yaml", "config.example.yaml"]):
+        if candidate and os.path.exists(candidate):
+            with open(candidate) as f:
+                raw = yaml.safe_load(f) or {}
+            return Config(
+                db_path=(raw.get("db") or {}).get("path", "secondbrain.db"),
+                media_dir=(raw.get("db") or {}).get("media_dir", "media"),
+                stt=STTConfig(**{k: v for k, v in (raw.get("stt") or {}).items()
+                                 if k in STTConfig.__dataclass_fields__}),
+                llm=LLMConfig(**{k: v for k, v in (raw.get("llm") or {}).items()
+                                 if k in LLMConfig.__dataclass_fields__}),
+                server=ServerConfig(**{k: v for k, v in (raw.get("server") or {}).items()
+                                       if k in ServerConfig.__dataclass_fields__}),
+                telegram=TelegramConfig(**{k: v for k, v in (raw.get("telegram") or {}).items()
+                                           if k in TelegramConfig.__dataclass_fields__}),
+            )
+    return Config()
+
+
+def build_extractor(cfg: Config):
+    """Extractor factory from config. 'rule' needs no network/key."""
+    if cfg.llm.provider == "rule":
+        from .extract import RuleExtractor
+        return RuleExtractor()
+    from .llm_extract import LLMExtractor
+    key = (cfg.llm.anthropic_api_key if cfg.llm.provider == "anthropic"
+           else cfg.llm.groq_api_key)
+    return LLMExtractor(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
+
+
+def build_transcriber(cfg: Config):
+    """STT factory. Uses llm.groq_api_key (Groq hosts whisper-large-v3-turbo)."""
+    from .stt import GroqTranscriber
+    return GroqTranscriber(api_key=cfg.llm.groq_api_key, model=cfg.stt.model)
+
+
+def build_llm(cfg: Config):
+    """LLMClient for synthesis, or None when provider is 'rule' (no LLM)."""
+    if cfg.llm.provider == "rule":
+        return None
+    from .llm import LLMClient
+    key = (cfg.llm.anthropic_api_key if cfg.llm.provider == "anthropic"
+           else cfg.llm.groq_api_key)
+    return LLMClient(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
