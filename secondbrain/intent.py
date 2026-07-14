@@ -46,6 +46,20 @@ class RuleIntentClassifier:
                  "no i meant", "correction", "not ", "that's wrong",
                  "thats wrong", "i was wrong", "scratch that", "forget that")
 
+    @staticmethod
+    def _ask_token(low: str) -> str:
+        """First token, apostrophes stripped — so what's/Whats -> whats."""
+        if not low:
+            return ""
+        return low.split()[0].replace("'", "").replace("\u2019", "")
+
+    def _is_question(self, s: str, low: str) -> bool:
+        if s.endswith("?") or low.startswith("tell me"):
+            return True
+        tok = self._ask_token(low)
+        # "whats"/"whos"/"wheres" count as what/who/where (informal contractions)
+        return tok in self._ASKS or (tok.endswith("s") and tok[:-1] in self._ASKS)
+
     def classify(self, text: str) -> Intent:
         s = text.strip()
         low = s.lower().rstrip("?.!")
@@ -56,7 +70,7 @@ class RuleIntentClassifier:
             return Intent(PHOTO, s, m.group(1).rstrip("?. "))
         if low in self._CHITCHAT:
             return Intent(CHITCHAT, s)
-        if s.endswith("?") or low.split()[0] in self._ASKS or low.startswith("tell me"):
+        if self._is_question(s, low):
             return Intent(QUESTION, s)
         # a correction retracts something already stored; check before NOTE
         if any(low.startswith(c) or f", {c}" in low or f" {c}" in low

@@ -96,14 +96,28 @@ def test_self_mentions_rejected(mention):
     ("who is rashid", QUESTION),          # no '?' — the original bug
     ("Who is rashid?", QUESTION),
     ("when did I last meet Arjun", QUESTION),
+    ("Whats voicestavk", QUESTION),       # informal whats, no '?'
+    ("Whats a voicestack", QUESTION),
+    ("What's voicestack", QUESTION),      # contraction with apostrophe
+    ("Whos Rashid", QUESTION),
+    ("What is a Voicestack ?", QUESTION),
     ("Rashid is my flatmate", NOTE),
     ("met Arjun at the gym", NOTE),
+    ("My name is ameer", NOTE),           # self-fact, not a question
     ("hi", CHITCHAT),
     ("thanks", CHITCHAT),
     ("show me a picture of Arjun", PHOTO),
 ])
 def test_rule_classifier(text, kind):
     assert RuleIntentClassifier().classify(text).kind == kind
+
+
+def test_llm_classifier_falls_back_to_rules_for_whats():
+    """When the model returns garbage, informal WH still must route to synthesis —
+    otherwise it falls through to ingest and saves 0 facts (live bug)."""
+    bad = LLMIntentClassifier(FakeLLM("I think that's a note!"))
+    assert bad.classify("Whats voicestavk").kind == QUESTION
+    assert bad.classify("What's a voicestack").kind == QUESTION
 
 
 def test_llm_classifier_parses_and_falls_back():
@@ -130,6 +144,16 @@ def test_message_endpoint_routes_question_away_from_ingest(tmp_path):
     assert c.get("/people").json()["people"] == before   # nothing was saved
     assert not [f for p in c.get("/people").json()["people"]
                 for f in [p] if p["open_loops"]], "no junk loop was invented"
+
+
+def test_message_endpoint_routes_whats_without_qmark(tmp_path):
+    """'Whats X' without '?' must not land on the note path."""
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    # synthesis needs an LLM provider — under rule this is 501, not an ingest
+    r = c.post("/message", json={"text": "Whats voicestavk"})
+    assert r.status_code == 501
+    # If it had been misrouted to note, we'd get 200 + saved 0 facts
+    assert c.get("/people").json()["people"] == []
 
 
 def test_message_endpoint_ingests_a_statement(tmp_path):
@@ -169,6 +193,39 @@ def test_extraction_prompt_carries_the_calendar():
     ex.extract("met Arjun", datetime.datetime(2026, 7, 14).timestamp())
     assert "last Monday=2026-07-13" in seen[0]
     assert "never compute a date yourself" in seen[0]
+
+
+def test_extraction_prompt_allows_self_facts():
+    """Invariant 10: own-name / own-job claims must be extractable onto SELF.
+    The old prompt said 'user ... nowhere else' and starved self-facts."""
+    from secondbrain.llm_extract import PROMPT
+    assert 'person="user"' in PROMPT or "person=user" in PROMPT
+    assert "nowhere else" not in PROMPT
+    assert "DO record these" in PROMPT or "Do record" in PROMPT
+    assert "own phone/email/handle" in PROMPT
+
+
+def test_llm_extract_my_name_is_attaches_to_self():
+    """Free-form 'my name is Ameer' must produce a SELF fact + alias, no person row."""
+    from secondbrain.db import SELF_ID
+    ex = LLMExtractor(provider="groq", api_key="x")
+    ex._call = lambda p: json.dumps({
+        "entities": [{"mention": "user", "kind": "person", "aliases": ["Ameer"]}],
+        "facts": [{"person": "user", "text": "name is Ameer", "category": "pre",
+                   "event_date": None, "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    con = db.connect(":memory:")
+    Engine(con, ex).ingest("My name is ameer")
+
+    facts = con.execute("SELECT person_id, text FROM fact").fetchall()
+    assert len(facts) == 1
+    assert facts[0]["person_id"] == SELF_ID
+    assert "Ameer" in facts[0]["text"]
+    aliases = {r[0] for r in con.execute(
+        "SELECT name FROM alias WHERE person_id=?", (SELF_ID,))}
+    assert "Ameer" in aliases
+    assert con.execute("SELECT COUNT(*) FROM person WHERE kind='person'"
+                       ).fetchone()[0] == 0
 
 
 # ---- 4. synthesis slices by id, not by name ----

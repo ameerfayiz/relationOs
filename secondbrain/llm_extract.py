@@ -34,9 +34,17 @@ Rules:
   members get member_of edges. Never invent a group from family words.
   Titles and roles (MLA, Dr, CEO, uncle) are NOT entities — "MLA Krishnan" is
   one person, Krishnan; fold the title into a fact ("is an MLA").
-- The note-taker is NEVER an entity. For "I"/"me"/"my", use the literal string
-  "user" as an edge endpoint and nowhere else. "Rashid is my flatmate" =
-  entity Rashid + fact on Rashid + edge {{"a":"Rashid","relation":"flatmate","b":"user"}}.
+- The note-taker is NEVER a *new* person/org/place entity. Self-references
+  ("I"/"me"/"my"/"I'm"/"my name is") use the literal string "user":
+  • facts about the note-taker: person="user" — DO record these
+    ("my name is Ameer" -> fact person=user text="name is Ameer" category=pre;
+     "I work at Zoho" -> fact person=user + edge user works_at Zoho).
+  • when they state their own name, also emit
+    {{"mention":"user","kind":"person","aliases":["Ameer"]}} so the name
+    becomes an alias of the reserved self node — never a separate person row.
+  • edges to/from the note-taker: endpoint "user"
+    ("Rashid is my flatmate" = entity Rashid + fact on Rashid +
+     edge {{"a":"Rashid","relation":"flatmate","b":"user"}}).
 - edges: every stated relationship, reading a->b left to right
   ("A parent B" = A is B's parent; "A works_at B" = A works at B).
   Prefer these relations: {relations}.
@@ -45,11 +53,11 @@ Rules:
   Route connections matter: "Aravind is a BJP worker" = edge member_of;
   "his father knows MLA Krishnan" = entity for the father + edge knows.
 - One fact per atomic claim; fold sentiment into fact text. Facts attach to the
-  entity they describe.
+  entity they describe (including "user" for the note-taker).
 - recurrence: "yearly" on facts that repeat every year (birthday, anniversary,
   death anniversary) — the date still goes in event_date. Otherwise null.
 - contacts: contact details SHARED ABOUT OTHERS (phone/email/handle).
-  Never record the note-taker's own details.
+  Never record the note-taker's own phone/email/handle.
 - gifts: things given or received, so the user never re-gifts.
   direction: "given" (user gave it) | "received".
 - Only record what the note actually states. If it states nothing (a greeting,

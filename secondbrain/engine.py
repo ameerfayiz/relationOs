@@ -83,7 +83,12 @@ class Engine:
         pid_of: dict[str, int] = {}
 
         for ent in ext.entities:
-            if is_self_mention(ent.mention):    # never create a node for the user
+            if is_self_mention(ent.mention):
+                # Never create a node for the user (invariant 10); aliases stated
+                # for "user" (e.g. own name) land on the reserved SELF row.
+                for a in ext.aliases.get(ent.mention, []):
+                    if a and not is_self_mention(a):
+                        er.add_alias(self.con, SELF_ID, a)
                 continue
             kind = ent.kind if ent.kind in KINDS else "person"
             r = er.resolve(self.con, ent.mention, transcript, kind)
