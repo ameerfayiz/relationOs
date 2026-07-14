@@ -127,6 +127,22 @@ CREATE TABLE IF NOT EXISTS er_log(          -- calibration data for §5 weights
   mention TEXT, candidate_person INTEGER, s_name REAL, s_phon REAL,
   s_ctx REAL, p REAL, decision TEXT, created_at REAL
 );
+
+-- A note with an ambiguous reference is retained for provenance but is not
+-- ingested until the user chooses a concrete existing entity.  This is
+-- deliberately separate from ER's pending duplicate confirmation: no
+-- speculative person is created for a contextual phrase such as "Disha's
+-- father".
+CREATE TABLE IF NOT EXISTS pending_reference(
+  id INTEGER PRIMARY KEY,
+  note_id INTEGER NOT NULL REFERENCES note(id),
+  reference TEXT NOT NULL,
+  candidate_ids TEXT NOT NULL,       -- JSON integer list, frozen for this prompt
+  bindings TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','resolved','completed')),
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_reference_note ON pending_reference(note_id, status);
 """
 
 

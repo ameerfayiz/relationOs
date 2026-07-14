@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -10,7 +11,8 @@ from dataclasses import dataclass
 from . import embed, er
 from .db import SELF_ID, now
 from .extract import (CHANNELS, KINDS, Extraction, clean_edge_attrs,
-                      is_self_mention, normalize_event, normalize_relation)
+                      is_self_mention, normalize_event, normalize_relation,
+                      role_relation, role_walk)
 
 RRF_K = 60
 # Briefing weights (§7)
@@ -61,28 +63,49 @@ class PendingConfirm:
     dup_id: int             # the person just created for this mention (source)
 
 
+@dataclass
+class PendingReference:
+    """A contextual mention that names several existing graph entities.
+
+    Unlike PendingConfirm, no person has been created.  The raw note waits
+    unchanged until the user selects one of these candidates.
+    """
+    id: int
+    note_id: int
+    reference: str
+    candidate_ids: list[int]
+
+
 class Engine:
     def __init__(self, con: sqlite3.Connection, extractor):
         self.con = con
         self.extractor = extractor
 
     # ---------------- ingest ----------------
-    def ingest(self, transcript: str, auto_confirm: bool = True) -> list[PendingConfirm]:
+    def ingest(self, transcript: str, auto_confirm: bool = True,
+               note_id: int | None = None, extraction: Extraction | None = None,
+               bindings: dict[str, int] | None = None) -> list[PendingConfirm]:
         """Store note, extract, resolve people, persist facts/edges.
 
         Gray-zone resolutions: if auto_confirm, treat as match (demo mode);
         otherwise returned to caller to render a confirm chip.
         """
         ts = now()
-        note_id = self.con.execute(
-            "INSERT INTO note(raw_transcript, created_at) VALUES(?,?)",
-            (transcript, ts)).lastrowid
-        ext: Extraction = self.extractor.extract(transcript, ts)
+        if note_id is None:
+            note_id = self.con.execute(
+                "INSERT INTO note(raw_transcript, created_at) VALUES(?,?)",
+                (transcript, ts)).lastrowid
+        ext = extraction or self.extractor.extract(transcript, ts)
+        bindings = bindings or {}
 
         pending: list[PendingConfirm] = []
         pid_of: dict[str, int] = {}
 
         for ent in ext.entities:
+            bound = bindings.get(self._reference_key(ent.mention))
+            if bound is not None:
+                pid_of[ent.mention] = bound
+                continue
             if is_self_mention(ent.mention):
                 # Never create a node for the user (invariant 10); aliases stated
                 # for "user" (e.g. own name) land on the reserved SELF row.
@@ -109,7 +132,8 @@ class Engine:
             # never to a newly created "speaker"/"I" node (invariant 10). This is
             # what makes "my name is Ameer" storable, and therefore correctable.
             pid = (SELF_ID if is_self_mention(f.person)
-                   else pid_of.get(f.person)
+                   else bindings.get(self._reference_key(f.person))
+                   or pid_of.get(f.person)
                    or self._resolve_or_create(f.person, transcript))
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = "yearly" if (f.recurrence == "yearly" and date) else None
@@ -124,8 +148,8 @@ class Engine:
                 (fid, embed.to_blob(embed.embed(f.text))))
 
         for e in ext.edges:
-            pa = self._edge_endpoint(e.a, pid_of, transcript)
-            pb = self._edge_endpoint(e.b, pid_of, transcript)
+            pa = self._edge_endpoint(e.a, pid_of, transcript, bindings)
+            pb = self._edge_endpoint(e.b, pid_of, transcript, bindings)
             if pa == pb:                       # self-loop: extraction noise
                 continue
             attrs = clean_edge_attrs(e.attrs)
@@ -139,7 +163,9 @@ class Engine:
         for c in ext.contacts:
             if is_self_mention(c.person) or not c.value.strip():
                 continue
-            pid = pid_of.get(c.person) or self._resolve_or_create(c.person, transcript)
+            pid = (bindings.get(self._reference_key(c.person))
+                   or pid_of.get(c.person)
+                   or self._resolve_or_create(c.person, transcript))
             self.con.execute(
                 "INSERT OR IGNORE INTO contact(person_id, channel, value,"
                 "source_note_id, created_at) VALUES(?,?,?,?,?)",
@@ -149,7 +175,9 @@ class Engine:
         for g in ext.gifts:
             if is_self_mention(g.person) or not g.item.strip():
                 continue
-            pid = pid_of.get(g.person) or self._resolve_or_create(g.person, transcript)
+            pid = (bindings.get(self._reference_key(g.person))
+                   or pid_of.get(g.person)
+                   or self._resolve_or_create(g.person, transcript))
             date, _ = normalize_event(g.event_date)
             self.con.execute(
                 "INSERT INTO gift(person_id, item, direction, occasion, event_date,"
@@ -162,13 +190,15 @@ class Engine:
         return pending
 
     def _edge_endpoint(self, mention: str, pid_of: dict[str, int],
-                       transcript: str) -> int:
+                       transcript: str, bindings: dict[str, int] | None = None) -> int:
         """Edge endpoint -> entity id. 'my'/'me'/'user' is the reserved SELF
         node — the one place self-reference is meaningful (invariant 10):
         'Rashid is my flatmate' becomes an edge SELF-flatmate-Rashid, which is
         what makes 'friend of a friend' chains traversable from you."""
         if is_self_mention(mention):
             return SELF_ID
+        if bindings and (pid := bindings.get(self._reference_key(mention))) is not None:
+            return pid
         if mention in pid_of:
             return pid_of[mention]
         return self._resolve_or_create(mention, transcript)
@@ -178,6 +208,175 @@ class Engine:
         if r.person_id is not None and r.decision in ("match", "confirm"):
             return r.person_id
         return er.create_person(self.con, mention, kind)
+
+    # ---------------- reference disambiguation ----------------
+    # Possessive mentions: "Disha's dad", "Zoho's employee", "Arjun's best friend".
+    # Role words come from extract.ROLE_RELATION (entire RELATIONS vocabulary).
+    _ROLE_REF = re.compile(
+        r"^\s*(?P<base>.+?)['’]s\s+(?P<role>.+?)\s*$", re.I)
+
+    @staticmethod
+    def _reference_key(mention: str) -> str:
+        return " ".join(mention.strip().casefold().split())
+
+    def _exact_candidates(self, mention: str, kind: str = "person") -> list[int]:
+        """Exact aliases are intentionally handled before ER scoring.
+
+        A same-name collision has no safe score-based winner: the user must
+        choose which canonical entity the utterance refers to.
+        """
+        return [r["id"] for r in self.con.execute(
+            "SELECT DISTINCT p.id FROM person p JOIN alias a ON a.person_id=p.id "
+            "WHERE p.kind=? AND lower(a.name)=lower(?) ORDER BY p.id",
+            (kind, mention.strip()))]
+
+    def _walk_related(self, base_id: int, relation: str, walk: str) -> list[int]:
+        """Active-edge candidates for a possessive role, directed correctly."""
+        if walk == "parent_of_base":
+            # X's dad/father: parents of X (also via inverted child edges)
+            rows = self.con.execute(
+                "SELECT person_a AS id FROM edge WHERE person_b=? AND relation='parent' "
+                "AND status='active' "
+                "UNION SELECT person_b AS id FROM edge WHERE person_a=? AND "
+                "relation='child' AND status='active'", (base_id, base_id))
+        elif walk == "child_of_base":
+            # X's son/daughter: children of X
+            rows = self.con.execute(
+                "SELECT person_b AS id FROM edge WHERE person_a=? AND relation='parent' "
+                "AND status='active' "
+                "UNION SELECT person_a AS id FROM edge WHERE person_b=? AND "
+                "relation='child' AND status='active'", (base_id, base_id))
+        elif walk == "subject":
+            # Org's employee / group's member: role-holder is person_a
+            rows = self.con.execute(
+                "SELECT person_a AS id FROM edge WHERE person_b=? AND relation=? "
+                "AND status='active'", (base_id, relation))
+        elif walk == "object":
+            # Person's workplace / school: role-holder is person_b
+            rows = self.con.execute(
+                "SELECT person_b AS id FROM edge WHERE person_a=? AND relation=? "
+                "AND status='active'", (base_id, relation))
+        else:  # either — spouse, sibling, friend, flatmate, colleague, knows
+            rows = self.con.execute(
+                "SELECT CASE WHEN person_a=? THEN person_b ELSE person_a END AS id "
+                "FROM edge WHERE (person_a=? OR person_b=?) AND relation=? "
+                "AND status='active'", (base_id, base_id, base_id, relation))
+        return [r["id"] for r in rows]
+
+    def _role_candidates(self, mention: str, bindings: dict[str, int]) -> list[int] | None:
+        """Return graph candidates for "Disha's dad", or None if not a role ref."""
+        m = self._ROLE_REF.match(mention)
+        if not m:
+            return None
+        relation = role_relation(m.group("role"))
+        if relation is None:
+            return None
+        base = m.group("base").strip()
+        base_id = bindings.get(self._reference_key(base))
+        if base_id is None:
+            # Role phrases bind people/orgs/places — try each entity kind.
+            ids = []
+            for kind in ("person", "org", "place", "group", "event"):
+                ids = self._exact_candidates(base, kind)
+                if ids:
+                    break
+            if len(ids) != 1:
+                return []                    # base is unresolved or ambiguous
+            base_id = ids[0]
+        walk = role_walk(m.group("role"), relation)
+        return self._walk_related(base_id, relation, walk)
+
+    def _extraction_references(self, ext: Extraction) -> list[tuple[str, str]]:
+        refs: list[tuple[str, str]] = [(e.mention, e.kind) for e in ext.entities]
+        refs += [(f.person, "person") for f in ext.facts]
+        refs += [(e.a, "person") for e in ext.edges]
+        refs += [(e.b, "person") for e in ext.edges]
+        refs += [(c.person, "person") for c in ext.contacts]
+        refs += [(g.person, "person") for g in ext.gifts]
+        seen = set()
+        return [(m, k) for m, k in refs
+                if m and self._reference_key(m) not in seen
+                and not seen.add(self._reference_key(m))]
+
+    def _analyze_references(self, transcript: str, bindings: dict[str, int],
+                            ts: float) -> tuple[Extraction, str | None, list[int], dict[str, int]]:
+        """Extract once, bind unique role references, return first ambiguity."""
+        ext = self.extractor.extract(transcript, ts)
+        bindings = dict(bindings)
+        for mention, kind in self._extraction_references(ext):
+            key = self._reference_key(mention)
+            if key in bindings or is_self_mention(mention):
+                continue
+            role_ids = self._role_candidates(mention, bindings)
+            if role_ids is not None:
+                if len(role_ids) == 1:
+                    bindings[key] = role_ids[0]
+                    continue
+                if len(role_ids) > 1:
+                    return ext, mention, role_ids, bindings
+                continue
+            candidates = self._exact_candidates(mention, kind if kind in KINDS else "person")
+            if len(candidates) > 1:
+                return ext, mention, candidates, bindings
+        return ext, None, [], bindings
+
+    def defer_or_ingest(self, transcript: str) -> dict:
+        """Hold a note only when an existing-reference choice is required."""
+        ts = now()
+        ext, reference, candidates, bindings = self._analyze_references(transcript, {}, ts)
+        if reference is None:
+            pending = self.ingest(transcript, auto_confirm=False, extraction=ext)
+            note_id = self.con.execute("SELECT MAX(id) FROM note").fetchone()[0]
+            return {"note_id": note_id, "pending_confirms": pending,
+                    "pending_reference": None}
+        note_id = self.con.execute(
+            "INSERT INTO note(raw_transcript, created_at) VALUES(?,?)",
+            (transcript, ts)).lastrowid
+        rid = self.con.execute(
+            "INSERT INTO pending_reference(note_id,reference,candidate_ids,bindings,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (note_id, reference, json.dumps(candidates), json.dumps(bindings), ts)).lastrowid
+        self.con.commit()
+        return {"note_id": note_id, "pending_confirms": [],
+                "pending_reference": PendingReference(rid, note_id, reference, candidates)}
+
+    def select_reference(self, reference_id: int, candidate_id: int) -> dict:
+        """Apply one user choice, then either ask the next one or ingest once."""
+        row = self.con.execute(
+            "SELECT * FROM pending_reference WHERE id=? AND status='pending'",
+            (reference_id,)).fetchone()
+        if row is None:
+            raise ValueError("unknown or already resolved reference")
+        candidates = json.loads(row["candidate_ids"])
+        if candidate_id not in candidates:
+            raise ValueError("candidate is not offered for this reference")
+        bindings = json.loads(row["bindings"])
+        bindings[self._reference_key(row["reference"])] = candidate_id
+        self.con.execute("UPDATE pending_reference SET status='resolved', bindings=? WHERE id=?",
+                         (json.dumps(bindings), reference_id))
+        note = self.con.execute("SELECT raw_transcript FROM note WHERE id=?",
+                                (row["note_id"],)).fetchone()
+        ts = now()
+        ext, reference, next_candidates, bindings = self._analyze_references(
+            note["raw_transcript"], bindings, ts)
+        if reference is not None:
+            rid = self.con.execute(
+                "INSERT INTO pending_reference(note_id,reference,candidate_ids,bindings,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (row["note_id"], reference, json.dumps(next_candidates),
+                 json.dumps(bindings), ts)).lastrowid
+            self.con.commit()
+            return {"note_id": row["note_id"], "pending_confirms": [],
+                    "pending_reference": PendingReference(
+                        rid, row["note_id"], reference, next_candidates)}
+        pending = self.ingest(note["raw_transcript"], auto_confirm=False,
+                              note_id=row["note_id"], extraction=ext, bindings=bindings)
+        self.con.execute(
+            "UPDATE pending_reference SET status='completed' WHERE note_id=?",
+            (row["note_id"],))
+        self.con.commit()
+        return {"note_id": row["note_id"], "pending_confirms": pending,
+                "pending_reference": None}
 
     # ---------------- correction (§ supersession) ----------------
     def supersede_fact(self, old_fact_id: int, new_fact_id: int | None = None) -> None:
@@ -287,11 +486,21 @@ class Engine:
             "SELECT id, canonical_name, kind FROM person WHERE id=?", (pid,)).fetchone()
         if p is None:
             return {"id": pid, "name": "?", "kind": "person", "hint": None}
-        hint = None
-        top = self.briefing_by_id(pid, top=1)
-        if top:
-            hint = top[0][1]["text"]
-        else:                                   # no facts: describe by relationship
+        # Candidate choices should first explain the person's relation to the
+        # note-taker — "your spouse" distinguishes duplicate names better than
+        # an arbitrary old fact.
+        self_edge = self.con.execute(
+            "SELECT relation FROM edge WHERE status='active' AND "
+            "((person_a=? AND person_b=?) OR (person_a=? AND person_b=?)) "
+            "LIMIT 1", (pid, SELF_ID, SELF_ID, pid)).fetchone()
+        if self_edge:
+            hint = f"your {self_edge['relation'].replace('_', ' ')}"
+        else:
+            hint = None
+            top = self.briefing_by_id(pid, top=1)
+            if top:
+                hint = top[0][1]["text"]
+        if hint is None:                        # no facts: describe by relationship
             e = self.con.execute(
                 "SELECT e.relation, pa.canonical_name na, pb.canonical_name nb, "
                 "e.person_a FROM edge e "

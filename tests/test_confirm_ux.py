@@ -80,6 +80,26 @@ def test_bot_renders_confirm_as_tappable_buttons(monkeypatch):
     assert len(merge["text"]) <= 64               # Telegram button-text cap
 
 
+def test_bot_renders_reference_choices_one_per_row(monkeypatch):
+    monkeypatch.setattr(tb, "_http", lambda m, u, p=None: {
+        "intent": "note", "facts": [], "pending_confirms": [],
+        "pending_references": [{
+            "id": 12, "reference": "Disha",
+            "candidates": [
+                {"id": 4, "name": "Disha", "kind": "person", "hint": "your spouse"},
+                {"id": 9, "name": "Disha", "kind": "person", "hint": "works at Zoho"},
+            ],
+        }]})
+    reply = Bot(Config()).handle(1, "Disha's father has a brother")
+
+    assert isinstance(reply, Reply)
+    assert "Which Disha did you mean?" in reply.text
+    assert reply.buttons == [
+        [{"text": "• Disha (your spouse)", "callback_data": "r:12:4"}],
+        [{"text": "• Disha (works at Zoho)", "callback_data": "r:12:9"}],
+    ]
+
+
 def test_callback_data_within_telegram_64_byte_cap():
     assert len("m:999999:999999".encode()) <= 64
 
@@ -104,6 +124,24 @@ def test_bot_handles_button_tap(monkeypatch):
     out = bot.handle_callback({"id": "cq2", "data": "k:7"})
     assert "separate" in out
     assert not any("/confirm" in u for u, _ in calls)   # 'no' merges nothing
+
+
+def test_bot_reference_choice_calls_server_and_renders_next_state(monkeypatch):
+    calls = []
+
+    def fake_http(method, url, payload=None):
+        calls.append((url, payload))
+        if "answerCallbackQuery" in url:
+            return {}
+        return {"facts": [{"canonical_name": "Sameer", "text": "is a pharmacist"}],
+                "pending_confirms": [], "pending_references": []}
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    out = Bot(Config()).handle_callback({"id": "cq1", "data": "r:12:4"})
+    assert isinstance(out, Reply)
+    assert "pharmacist" in out.text
+    assert ("http://127.0.0.1:8321/references/12/select",
+            {"candidate_id": 4}) in calls
 
 
 def test_run_loop_no_longer_discards_button_taps(monkeypatch):

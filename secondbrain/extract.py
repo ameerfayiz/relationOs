@@ -103,30 +103,83 @@ def clean_edge_attrs(raw) -> dict[str, str]:
 # canonical. Direction convention: "a <relation> b" reads left to right
 # ("A parent B" = A is B's parent; "A works_at B" = A works at org B).
 RELATIONS = {
-    "parent": {"father", "mother", "dad", "mom", "mum", "papa", "parent_of"},
-    "child": {"son", "daughter", "child_of", "kid"},
-    "spouse": {"wife", "husband", "married_to", "partner"},
-    "sibling": {"brother", "sister", "sibling_of"},
-    "friend": {"friend_of", "buddy", "pal", "bestie", "best_friend"},
-    "flatmate": {"roommate", "housemate"},
-    "colleague": {"coworker", "workmate", "works_with", "colleague_of"},
+    "parent": {"father", "mother", "dad", "daddy", "mom", "mum", "mommy", "mummy",
+               "mama", "papa", "appa", "amma", "parent_of"},
+    "child": {"son", "daughter", "child_of", "kid", "kid_of", "son_of", "daughter_of"},
+    "spouse": {"wife", "husband", "married_to", "partner", "spouse_of",
+               "boyfriend", "girlfriend", "fiance", "fiancee"},
+    "sibling": {"brother", "sister", "sibling_of", "bro", "sis"},
+    "friend": {"friend", "friend_of", "buddy", "pal", "bestie", "best_friend"},
+    "flatmate": {"roommate", "housemate", "flatmate_of"},
+    "colleague": {"coworker", "co_worker", "workmate", "works_with", "colleague_of"},
     "knows": {"acquaintance", "contact", "knows_of", "met", "friends_with"},
-    "works_at": {"employee_of", "employed_by", "works_for", "job_at", "staff_of"},
-    "studied_at": {"studies_at", "student_of", "student_at", "alumnus_of",
-                   "graduated_from"},
-    "member_of": {"part_of", "belongs_to", "worker_of", "volunteer_of",
-                  "activist_of"},
-    "leads": {"leader_of", "head_of", "ceo_of", "founder_of", "president_of",
+    "works_at": {"employee", "employee_of", "employed_by", "works_for", "job_at",
+                 "staff", "staff_of", "employer", "company", "workplace"},
+    "studied_at": {"student", "studies_at", "student_of", "student_at", "alumnus",
+                   "alumnus_of", "alumni", "graduated_from", "school", "college"},
+    "member_of": {"member", "part_of", "belongs_to", "worker", "worker_of",
+                  "volunteer", "volunteer_of", "activist", "activist_of"},
+    "leads": {"leader", "leader_of", "head", "head_of", "ceo", "ceo_of",
+              "founder", "founder_of", "president", "president_of", "mla",
               "mla_of", "represents"},
-    "located_in": {"based_in", "lives_in", "from"},
+    "located_in": {"based_in", "lives_in", "from", "hometown", "home_town"},
 }
 _REL_LOOKUP = {syn: canon for canon, syns in RELATIONS.items() for syn in syns}
 _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
+
+# Possessive role phrases ("Disha's dad", "Zoho's employee") → graph relation.
+# Every canon + synonym is a valid role word; keeps role-ref in lockstep with
+# RELATIONS so "dad" cannot silently fall through like a literal person name.
+ROLE_RELATION = dict(_REL_LOOKUP)
+
+# How to walk an active edge when resolving "base's <role>":
+#   subject  — the role-holder is person_a  ("Zoho's employee" via works_at)
+#   object   — the role-holder is person_b  ("Disha's workplace" via works_at)
+#   either   — undirected / symmetric
+#   parent_of_base / child_of_base — kinship uses parent/child with inverses
+ROLE_WALK = {
+    "parent": "parent_of_base",
+    "child": "child_of_base",
+    "spouse": "either",
+    "sibling": "either",
+    "friend": "either",
+    "flatmate": "either",
+    "colleague": "either",
+    "knows": "either",
+    "works_at": "subject",       # default: "org's employee" → person_a
+    "studied_at": "subject",
+    "member_of": "subject",
+    "leads": "subject",
+    "located_in": "object",      # "Kochi's resident" rare; "person's city" → place
+}
+
+# Role words that flip the default org/place walk (object vs subject).
+_ROLE_WALK_OVERRIDE = {
+    "employer": "object", "company": "object", "workplace": "object",
+    "school": "object", "college": "object",
+    "hometown": "object", "home_town": "object",
+}
 
 
 def normalize_relation(rel: str) -> str:
     key = re.sub(r"[^a-z]+", "_", rel.strip().lower()).strip("_")
     return _REL_LOOKUP.get(key, key)
+
+
+def role_relation(role: str) -> str | None:
+    """Map a possessive role word to a canonical relation, or None if unknown.
+
+    Unlike normalize_relation, unknown strings stay unrecognised — so
+    "business man" never becomes a fake relation edge walk.
+    """
+    key = re.sub(r"[^a-z]+", "_", role.strip().lower()).strip("_")
+    return ROLE_RELATION.get(key)
+
+
+def role_walk(role: str, relation: str) -> str:
+    """Edge-walk strategy for resolving base's <role> against stored edges."""
+    key = re.sub(r"[^a-z]+", "_", role.strip().lower()).strip("_")
+    return _ROLE_WALK_OVERRIDE.get(key, ROLE_WALK.get(relation, "either"))
 
 
 _CATS = {"fam", "wrk", "hea", "int", "pre", "evt"}

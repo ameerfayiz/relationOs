@@ -161,10 +161,11 @@ class Bot:
         return r["answer"] + tail
 
     def _render_note(self, r: dict):
+        refs = r.get("pending_references", [])
         lines = [f"saved {len(r['facts'])} fact(s):"]
         lines += [f"• [{f['canonical_name']}] {f['text']}" for f in r["facts"]]
         buttons = []
-        for p in r["pending_confirms"]:
+        for p in r.get("pending_confirms", []):
             target, dup = p.get("target", {}), p.get("dup", {})
             lines.append(f"\n⚠️ Is '{p['mention']}' the same as "
                          f"{describe(target)}?")
@@ -174,6 +175,16 @@ class Bot:
                 {"text": "🆕 No, someone else",
                  "callback_data": f"k:{p['dup_id']}"},
             ])
+        for ref in refs:
+            lines.append(f"\n❓ Which {ref['reference']} did you mean?")
+            # One row per option keeps a long candidate list readable and lets
+            # the server ask any next ambiguity only after this choice.
+            for candidate in ref["candidates"]:
+                label = describe(candidate)
+                buttons.append([{
+                    "text": f"• {label}"[:64],
+                    "callback_data": f"r:{ref['id']}:{candidate['id']}",
+                }])
         return Reply("\n".join(lines), buttons or None)
 
     def _render_correction(self, r: dict) -> str:
@@ -255,7 +266,7 @@ class Bot:
             return f"error: {e}"
 
     # ---- inline-button taps ----
-    def handle_callback(self, cq: dict) -> str:
+    def handle_callback(self, cq: dict) -> str | Reply:
         """A tapped confirm chip. callback_data is 'm:<dup>:<target>' (merge)
         or 'k:<dup>' (keep separate) — kept short: Telegram caps it at 64 bytes."""
         data = cq.get("data") or ""
@@ -270,6 +281,11 @@ class Bot:
                 return f"🔗 merged into {r.get('into', target)}"
             if parts[0] == "k":
                 return "🆕 kept as a separate entry"
+            if parts[0] == "r":
+                reference_id, candidate_id = int(parts[1]), int(parts[2])
+                r = _http("POST", f"{self.api}/references/{reference_id}/select",
+                          {"candidate_id": candidate_id})
+                return self._render_note(r)
         except urllib.error.HTTPError as e:
             return f"error: {e.code} {e.read().decode()[:200]}"
         except Exception as e:                                    # noqa: BLE001

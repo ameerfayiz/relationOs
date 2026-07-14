@@ -46,6 +46,10 @@ class ConfirmIn(BaseModel):
     target_id: int
 
 
+class ReferenceSelectionIn(BaseModel):
+    candidate_id: int
+
+
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     cfg = cfg or cfg_mod.load()
     con = db.connect(cfg.db_path, check_same_thread=False)
@@ -66,26 +70,41 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             n = con.execute("SELECT COUNT(*) FROM person").fetchone()[0]
         return {"ok": True, "people": n, "provider": cfg.llm.provider}
 
+    def _note_response(result: dict):
+        """Render either a completed ingest or one pending reference choice."""
+        nid = result["note_id"]
+        facts = con.execute(
+            "SELECT f.id, f.text, f.category, f.is_loop, p.canonical_name "
+            "FROM fact f JOIN person p ON p.id=f.person_id "
+            "WHERE f.source_note_id=?", (nid,)).fetchall()
+        confirms = [                           # describe_entity reads the DB
+            {"mention": p.mention, "person_id": p.person_id,
+             "p": round(p.p, 2), "dup_id": p.dup_id,
+             "target": eng.describe_entity(p.person_id),
+             "dup": eng.describe_entity(p.dup_id)}
+            for p in result["pending_confirms"]]
+        ref = result["pending_reference"]
+        references = ([] if ref is None else [{
+            "id": ref.id, "reference": ref.reference,
+            "candidates": [eng.describe_entity(pid) for pid in ref.candidate_ids],
+        }])
+        return {"note_id": nid, "facts": [dict(f) for f in facts],
+                "pending_confirms": confirms, "pending_references": references}
+
     @app.post("/notes")
     def add_note(body: NoteIn):
         with lock:
-            pending = eng.ingest(body.text, auto_confirm=False)
-            nid = con.execute("SELECT MAX(id) FROM note").fetchone()[0]
-            facts = con.execute(
-                "SELECT f.id, f.text, f.category, f.is_loop, p.canonical_name "
-                "FROM fact f JOIN person p ON p.id=f.person_id "
-                "WHERE f.source_note_id=?", (nid,)).fetchall()
-            confirms = [                       # describe_entity reads the DB
-                {"mention": p.mention, "person_id": p.person_id,
-                 "p": round(p.p, 2), "dup_id": p.dup_id,
-                 "target": eng.describe_entity(p.person_id),
-                 "dup": eng.describe_entity(p.dup_id)}
-                for p in pending]
-        return {
-            "note_id": nid,
-            "facts": [dict(f) for f in facts],
-            "pending_confirms": confirms,
-        }
+            return _note_response(eng.defer_or_ingest(body.text))
+
+    @app.post("/references/{reference_id}/select")
+    def select_reference(reference_id: int, body: ReferenceSelectionIn):
+        """Choose one existing entity for a held contextual reference."""
+        with lock:
+            try:
+                return _note_response(eng.select_reference(
+                    reference_id, body.candidate_id))
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
 
     @app.post("/message")
     def message(body: NoteIn):
