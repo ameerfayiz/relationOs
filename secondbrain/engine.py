@@ -274,6 +274,31 @@ class Engine:
             f"AND e.person_a IN ({ph}) AND e.person_b IN ({ph}) LIMIT {int(cap)}",
             (*reach, *reach)).fetchall()
 
+    def describe_entity(self, pid: int) -> dict:
+        """Identify an entity well enough for a human to recognise it in a
+        confirm chip: kind + the one fact that most distinguishes it.
+        '/confirm 7 4' is unanswerable; 'the Zoho where Doshak works' is not."""
+        p = self.con.execute(
+            "SELECT id, canonical_name, kind FROM person WHERE id=?", (pid,)).fetchone()
+        if p is None:
+            return {"id": pid, "name": "?", "kind": "person", "hint": None}
+        hint = None
+        top = self.briefing_by_id(pid, top=1)
+        if top:
+            hint = top[0][1]["text"]
+        else:                                   # no facts: describe by relationship
+            e = self.con.execute(
+                "SELECT e.relation, pa.canonical_name na, pb.canonical_name nb, "
+                "e.person_a FROM edge e "
+                "JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
+                "WHERE e.status='active' AND (e.person_a=? OR e.person_b=?) LIMIT 1",
+                (pid, pid)).fetchone()
+            if e:
+                other = e["nb"] if e["person_a"] == pid else e["na"]
+                hint = f"{e['relation'].replace('_', ' ')} {other}"
+        return {"id": pid, "name": p["canonical_name"], "kind": p["kind"],
+                "hint": hint}
+
     def merge_person(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
         aliases and edges move; provenance untouched; dup row removed."""

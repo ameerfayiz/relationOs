@@ -66,7 +66,7 @@ def test_bot_routes_commands(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tb, "_http", fake_http)
     # plain text is classified server-side (provider=rule here) and routed to a note
-    assert "saved 1 fact" in bot.handle(1, "person: Arjun; int: fountain pens")
+    assert "saved 1 fact" in bot.handle(1, "person: Arjun; int: fountain pens").text
     assert "fountain pens" in bot.handle(1, "/ask pens")
     assert "fountain pens" in bot.handle(1, "/brief Arjun")
     assert "Arjun — 1 facts" in bot.handle(1, "/people")

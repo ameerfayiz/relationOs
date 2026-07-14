@@ -61,6 +61,11 @@ python -m secondbrain.telegram_bot    # long-polling bot -> HTTP -> engine
    the only copy).
 3. **Never silent-merge in the gray zone.** ER decisions: P≥0.90 auto-merge,
    0.55–0.90 requires user confirmation (`merge_person`), <0.55 new person.
+   **A confirm chip must be answerable without opening the DB**: it carries
+   `describe_entity()` (kind + the one distinguishing fact) and renders as
+   tappable Telegram inline buttons, never a raw id pair. "Is 'Zoho' the same
+   as Zohi (org, Doshak works here)?" — not "may be person #4 → /confirm 7 4".
+   Never call a non-person entity a "person" in user-facing text.
 4. **Briefings hard-cap at 3.** A briefing is glanceable in 5 seconds or
    it isn't a briefing.
 5. **Local-first.** SQLite only. No cloud storage, no sync in this repo.

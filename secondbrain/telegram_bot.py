@@ -25,6 +25,7 @@ import json
 import sys
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 
 from . import config as cfg_mod
 from .stt import multipart
@@ -52,6 +53,22 @@ _HELP_TEXT = (
     "/done <fact_id> - resolve an open loop\n"
     "/forget <fact_id> - retract a fact I got wrong"
 )
+
+
+@dataclass
+class Reply:
+    """A bot reply, optionally with tappable inline-keyboard buttons."""
+    text: str
+    buttons: list[list[dict]] | None = None
+
+
+def describe(d: dict) -> str:
+    """Human-recognisable label for an entity: 'Zoho (org, CEO is Sreedar Vembu)'.
+    A confirm chip that says '/confirm 7 4' is unanswerable; this is the whole
+    point of the chip — the user must be able to tell WHICH one it means."""
+    kind = "" if d.get("kind") == "person" else d.get("kind", "")
+    bits = [b for b in (kind, d.get("hint")) if b]
+    return d.get("name", "?") + (f" ({', '.join(bits)})" if bits else "")
 
 
 def _http(method: str, url: str, payload: dict | None = None) -> dict:
@@ -82,9 +99,16 @@ class Bot:
         self.api = cfg.telegram.server_url.rstrip("/")
         self.offset = 0
 
-    def send(self, chat_id: int, text: str) -> None:
-        _http("POST", f"{self.tg}/sendMessage",
-              {"chat_id": chat_id, "text": text})
+    def send(self, chat_id: int, reply) -> None:
+        """reply: a plain string, or a Reply carrying inline keyboard buttons."""
+        if isinstance(reply, Reply):
+            text, buttons = reply.text, reply.buttons
+        else:
+            text, buttons = reply, None
+        payload = {"chat_id": chat_id, "text": text}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        _http("POST", f"{self.tg}/sendMessage", payload)
 
     def send_photo(self, chat_id: int, media: dict) -> None:
         if media.get("tg_file_id"):                 # zero-bandwidth resend
@@ -101,11 +125,12 @@ class Bot:
         return _download(f"https://api.telegram.org/file/"
                          f"bot{self.cfg.telegram.bot_token}/{path}")
 
-    def handle_voice(self, file_id: str, filename: str) -> str:
+    def handle_voice(self, file_id: str, filename: str) -> Reply:
         audio = self._tg_file(file_id)
         r = _http_multipart(f"{self.api}/notes/audio", {},
                             {"file": (filename, audio, "application/octet-stream")})
-        return f"🎙 \"{r['transcript']}\"\n" + self._render_note(r)
+        note = self._render_note(r)
+        return Reply(f"🎙 \"{r['transcript']}\"\n{note.text}", note.buttons)
 
     def handle_photo(self, file_id: str, caption: str) -> str:
         person = caption.replace("person:", "").strip()
@@ -135,13 +160,21 @@ class Bot:
                 if r.get("people") else "")
         return r["answer"] + tail
 
-    def _render_note(self, r: dict) -> str:
+    def _render_note(self, r: dict):
         lines = [f"saved {len(r['facts'])} fact(s):"]
         lines += [f"• [{f['canonical_name']}] {f['text']}" for f in r["facts"]]
+        buttons = []
         for p in r["pending_confirms"]:
-            lines.append(f"⚠️ '{p['mention']}' may be person #{p['person_id']} "
-                         f"(P={p['p']}) → /confirm {p['dup_id']} {p['person_id']}")
-        return "\n".join(lines)
+            target, dup = p.get("target", {}), p.get("dup", {})
+            lines.append(f"\n⚠️ Is '{p['mention']}' the same as "
+                         f"{describe(target)}?")
+            buttons.append([
+                {"text": f"✅ Yes — same {describe(target)}"[:64],
+                 "callback_data": f"m:{p['dup_id']}:{p['person_id']}"},
+                {"text": "🆕 No, someone else",
+                 "callback_data": f"k:{p['dup_id']}"},
+            ])
+        return Reply("\n".join(lines), buttons or None)
 
     def _render_correction(self, r: dict) -> str:
         lines = []
@@ -221,6 +254,28 @@ class Bot:
         except Exception as e:                                    # noqa: BLE001
             return f"error: {e}"
 
+    # ---- inline-button taps ----
+    def handle_callback(self, cq: dict) -> str:
+        """A tapped confirm chip. callback_data is 'm:<dup>:<target>' (merge)
+        or 'k:<dup>' (keep separate) — kept short: Telegram caps it at 64 bytes."""
+        data = cq.get("data") or ""
+        _http("POST", f"{self.tg}/answerCallbackQuery",
+              {"callback_query_id": cq["id"]})       # stop the client spinner
+        try:
+            parts = data.split(":")
+            if parts[0] == "m":
+                dup, target = int(parts[1]), int(parts[2])
+                r = _http("POST", f"{self.api}/confirm",
+                          {"dup_id": dup, "target_id": target})
+                return f"🔗 merged into {r.get('into', target)}"
+            if parts[0] == "k":
+                return "🆕 kept as a separate entry"
+        except urllib.error.HTTPError as e:
+            return f"error: {e.code} {e.read().decode()[:200]}"
+        except Exception as e:                                    # noqa: BLE001
+            return f"error: {e}"
+        return "unknown action"
+
     # ---- long-poll loop ----
     def run(self) -> None:
         allowed = set(self.cfg.telegram.allowed_user_ids)
@@ -234,15 +289,18 @@ class Bot:
                                 "timeout": self.cfg.telegram.poll_timeout}))
             for u in updates.get("result", []):
                 self.offset = u["update_id"] + 1
-                msg = u.get("message") or u.get("edited_message") or {}
+                cq = u.get("callback_query")           # a tapped inline button
+                msg = cq["message"] if cq else (
+                    u.get("message") or u.get("edited_message") or {})
                 chat = (msg.get("chat") or {}).get("id")
-                if chat is None:      # my_chat_member, callback_query, ...
+                if chat is None:                       # my_chat_member, ...
                     continue
-                uid = (msg.get("from") or {}).get("id")
+                uid = ((cq or msg).get("from") or {}).get("id")
                 if not allow_all and uid not in allowed:
                     continue
                 try:
-                    reply = self.route(chat, msg)
+                    reply = (self.handle_callback(cq) if cq
+                             else self.route(chat, msg))
                 except Exception as e:                             # noqa: BLE001
                     reply = f"error: {e}"
                 if reply:

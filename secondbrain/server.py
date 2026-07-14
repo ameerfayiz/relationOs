@@ -75,13 +75,16 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "SELECT f.id, f.text, f.category, f.is_loop, p.canonical_name "
                 "FROM fact f JOIN person p ON p.id=f.person_id "
                 "WHERE f.source_note_id=?", (nid,)).fetchall()
+            confirms = [                       # describe_entity reads the DB
+                {"mention": p.mention, "person_id": p.person_id,
+                 "p": round(p.p, 2), "dup_id": p.dup_id,
+                 "target": eng.describe_entity(p.person_id),
+                 "dup": eng.describe_entity(p.dup_id)}
+                for p in pending]
         return {
             "note_id": nid,
             "facts": [dict(f) for f in facts],
-            "pending_confirms": [
-                {"mention": p.mention, "person_id": p.person_id,
-                 "p": round(p.p, 2), "dup_id": p.dup_id}
-                for p in pending],
+            "pending_confirms": confirms,
         }
 
     @app.post("/message")
