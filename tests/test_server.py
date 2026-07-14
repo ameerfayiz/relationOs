@@ -65,15 +65,12 @@ def test_bot_routes_commands(tmp_path, monkeypatch):
         return r.json()
 
     monkeypatch.setattr(tb, "_http", fake_http)
-    assert "saved 1 fact" in bot.handle("person: Arjun; int: fountain pens")
-    assert "fountain pens" in bot.handle("/ask pens")
-    assert "fountain pens" in bot.handle("/brief Arjun")
-    assert "Arjun — 1 facts" in bot.handle("/people")
-    help_text = bot.handle("/help")
-    assert "/answer <question>" in help_text
-    assert "Voice or audio -> transcribe and save it" in help_text
-    assert "show me picture of Arjun" in help_text
-    assert "error: 404" in bot.handle("/brief Nobody")
+    # plain text is classified server-side (provider=rule here) and routed to a note
+    assert "saved 1 fact" in bot.handle(1, "person: Arjun; int: fountain pens")
+    assert "fountain pens" in bot.handle(1, "/ask pens")
+    assert "fountain pens" in bot.handle(1, "/brief Arjun")
+    assert "Arjun — 1 facts" in bot.handle(1, "/people")
+    assert "error: 404" in bot.handle(1, "/brief Nobody")
 
 
 def test_bot_allows_everyone_when_allow_list_empty(monkeypatch):
@@ -116,15 +113,57 @@ def test_bot_allows_everyone_when_allow_list_empty(monkeypatch):
     assert sent == [{"chat_id": 777, "text": "ok"}]
 
 
+def test_bot_skips_updates_without_a_message(monkeypatch):
+    """getUpdates streams non-message updates (my_chat_member fires on /start).
+    They must be skipped and acknowledged, not crash the poll loop."""
+    import secondbrain.telegram_bot as tb
+    from secondbrain.config import Config
+
+    bot = tb.Bot(Config())          # empty allow-list -> allow_all, no uid filter
+    sent = []
+
+    class StopBot(Exception):
+        pass
+
+    def fake_http(method, url, payload=None):
+        if "getUpdates?" in url:
+            return {"result": [
+                {"update_id": 1, "my_chat_member": {"chat": {"id": 777}}},
+                {"update_id": 2, "channel_post": {"chat": {"id": 777}}},
+                {"update_id": 3, "message": {"from": {"id": 999},
+                                             "chat": {"id": 777},
+                                             "text": "hello"}},
+            ]}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    monkeypatch.setattr(tb.Bot, "route", lambda self, chat_id, msg: "ok")
+    monkeypatch.setattr(
+        tb.Bot,
+        "send",
+        lambda self, chat_id, text: (sent.append({"chat_id": chat_id, "text": text}),
+                                     (_ for _ in ()).throw(StopBot())),
+    )
+
+    try:
+        bot.run()
+    except StopBot:
+        pass
+
+    assert sent == [{"chat_id": 777, "text": "ok"}]   # only the real message
+    assert bot.offset == 4          # skipped updates still acknowledged
+
+
 def test_bot_help_lists_supported_commands():
     bot = Bot(Config())
-    help_text = bot.handle("/help")
+    help_text = bot.handle(1, "/help")
     assert "/answer <question>" in help_text
     assert "/ask <query>" in help_text
     assert "/brief <person>" in help_text
     assert "/people" in help_text
     assert "/photo <person>" in help_text
+    assert "/note <text>" in help_text
     assert "/confirm <dup_id> <target_id>" in help_text
     assert "/done <fact_id>" in help_text
-    assert "Voice or audio -> transcribe and save it" in help_text
-    assert "show me picture of Arjun" in help_text
+    assert "Voice or audio" in help_text
+    assert "picture of Arjun" in help_text

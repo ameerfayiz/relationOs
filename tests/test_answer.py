@@ -20,20 +20,35 @@ def synth(e):
     return Synthesizer(e, c)
 
 
+def names(people):
+    return [name for _, name in people]
+
+
 def test_detect_people_exact_alias_and_typo():
+    """Returns (person_id, canonical_name): ids, because names are not unique."""
     s = synth(engine())
-    assert s.detect_people("What gift should I get Arjun?") == ["Arjun"]
-    assert s.detect_people("gift for AJ?") == ["Arjun"]          # alias
-    assert s.detect_people("what about arjoon?") == ["Arjun"]    # JW typo
+    assert s.detect_people("What gift should I get Arjun?") == [(1, "Arjun")]
+    assert names(s.detect_people("gift for AJ?")) == ["Arjun"]          # alias
+    assert names(s.detect_people("what about arjoon?")) == ["Arjun"]    # JW typo
     assert s.detect_people("best laptop under 50k?") == []
 
 
 def test_context_is_slice_when_person_detected():
     s = synth(engine())
-    ctx = s.context("gift for Arjun?", ["Arjun"])
+    ctx = s.context("gift for Arjun?", [(1, "Arjun")])
     assert ctx.startswith("P1 Arjun")
     assert "fountain pens" in ctx and "!loop" in ctx
     assert "spouse" in ctx                                       # 1-hop edge
+
+
+def test_prompt_demands_brief_plain_answers():
+    """Answers were leaking the internal line format ('person with ID P11',
+    'categorized as an event', 'saved today') and padding when they knew nothing."""
+    from secondbrain.answer import PROMPT
+    assert "1-2 short sentences" in PROMPT
+    assert "never mention fact ids, person ids, categories" in PROMPT
+    assert "no restating the question" in PROMPT
+    assert "Do not pad" in PROMPT
 
 
 def test_context_falls_back_to_rrf():
@@ -88,23 +103,29 @@ def test_server_answer_501_without_llm(tmp_path):
     assert c.get("/answer", params={"q": "x?"}).status_code == 501
 
 
-def test_bot_routes_questions_to_answer(monkeypatch):
+def test_bot_delegates_plain_text_to_message_endpoint(monkeypatch):
+    """The bot no longer guesses intent: plain text goes to /message and the
+    bot renders whatever kind the server routed it to."""
     from secondbrain.config import Config
     import secondbrain.telegram_bot as tb
     calls = []
+
     def fake_http(method, url, payload=None):
         calls.append(url)
-        return {"answer": "A pen.", "people": ["Arjun"]}
+        return {"intent": "question", "answer": "A pen.", "people": ["Arjun"]}
+
     monkeypatch.setattr(tb, "_http", fake_http)
     bot = tb.Bot(Config())
-    out = bot.handle("What gift should I get Arjun?")
-    assert "/answer?" in calls[0] and "A pen." in out and "based on: Arjun" in out
-    # /note forces ingest even with '?'
+    out = bot.handle(1, "What gift should I get Arjun?")
+    assert "/message" in calls[0]
+    assert "A pen." in out and "based on: Arjun" in out
+
+    # /note is the explicit override: straight to /notes, never classified.
     calls.clear()
-    monkeypatch.setattr(tb, "_http", lambda m, u, p=None:
+    monkeypatch.setattr(tb, "_http", lambda m, u, p=None: calls.append(u) or
                         {"facts": [], "pending_confirms": []})
-    bot.handle("/note met someone new?")
-    # no /answer call happened; it went to /notes
+    bot.handle(1, "/note met someone new?")
+    assert "/notes" in calls[0] and "/message" not in calls[0]
 
 
 def test_edge_only_person_answerable():
@@ -123,7 +144,7 @@ def test_edge_only_person_answerable():
 
     # "what was arjuns wife's name?" -> slice(Arjun) must carry the edge
     people = s.detect_people("what was arjuns wife's name?")
-    assert people == ["Arjun"]
+    assert names(people) == ["Arjun"]
     ctx = s.context("what was arjuns wife's name?", people)
     assert "spouse" in ctx and "Sara" in ctx
 
@@ -147,7 +168,7 @@ def test_same_moment_enrichment():
     e.ingest("me and disha went to park today, met aravind there, he was with his kids")
     s = synth(e)
     people = s.detect_people("when did i meet aravind for the last time?")
-    assert people == ["Aravind"]
+    assert names(people) == ["Aravind"]
     ctx = s.context("when did i meet aravind for the last time?", people)
     assert "met at the park" in ctx and "@2026-07-14" in ctx
     assert "same moment" in ctx and "[Disha]" in ctx      # sibling fact included

@@ -46,6 +46,38 @@ def test_stt_sends_user_agent(monkeypatch):
     assert seen["req"].get_header("User-agent") == llm.USER_AGENT
 
 
+def test_transient_429_retried_then_succeeds(monkeypatch):
+    """Rate limits are retried with backoff, not surfaced to the bot user."""
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    attempts = []
+
+    def flaky_urlopen(req, timeout=None):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise urllib.error.HTTPError(
+                "u", 429, "Too Many", {}, io.BytesIO(b'{"error":"rate_limit"}'))
+        return FakeResponse(json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}).encode())
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", flaky_urlopen)
+    assert LLMClient(provider="groq", api_key="k").complete("hi") == "ok"
+    assert len(attempts) == 3
+
+
+def test_non_transient_401_not_retried(monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    attempts = []
+
+    def denied_urlopen(req, timeout=None):
+        attempts.append(1)
+        raise urllib.error.HTTPError("u", 401, "No", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", denied_urlopen)
+    with pytest.raises(ProviderHTTPError):
+        LLMClient(provider="groq", api_key="bad").complete("hi")
+    assert len(attempts) == 1              # auth failure: fail fast, no retries
+
+
 def test_http_error_surfaces_response_body(monkeypatch):
     body = b'{"error":{"code":"invalid_api_key"}}'
     capture(monkeypatch, error=urllib.error.HTTPError(

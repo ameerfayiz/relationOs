@@ -84,10 +84,16 @@ def test_slice_renders_date_and_time():
     assert "@2026-08-01" in lines and "@2026-08-01 " not in lines   # no empty time
 
 
-def test_prompt_anchors_weekday():
-    """'last Monday' is unresolvable from a bare date; the weekday must be given."""
-    p = PROMPT.format(date="2026-07-14", weekday="Tuesday", text="x")
-    assert "2026-07-14 (Tuesday)" in p
+def test_prompt_carries_precomputed_calendar():
+    """'last Monday' is unresolvable from a bare date, and models get day-of-week
+    arithmetic wrong even when given the weekday. The prompt ships the calendar."""
+    import datetime
+    from secondbrain.extract import RELATIONS, date_anchors
+    p = PROMPT.format(anchors=date_anchors(
+        datetime.datetime(2026, 7, 14).timestamp()), text="x",
+        relations=", ".join(sorted(RELATIONS)))
+    assert "today=2026-07-14 (Tuesday)" in p
+    assert "last Monday=2026-07-13" in p
 
 
 # ---- migration: existing DBs predate event_time ----

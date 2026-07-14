@@ -17,9 +17,14 @@ SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 
+-- The entity table (named `person` for historical reasons; holds every node
+-- kind). kind='self' is the one reserved row: the note-taker, id 0, seeded
+-- below — extraction and ER must never create or match it (invariant 10).
 CREATE TABLE IF NOT EXISTS person(
   id INTEGER PRIMARY KEY,
   canonical_name TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'person'
+       CHECK(kind IN ('person','org','place','event','group','self')),
   importance REAL NOT NULL DEFAULT 1.0,
   created_at REAL NOT NULL
 );
@@ -44,18 +49,54 @@ CREATE TABLE IF NOT EXISTS fact(
   category TEXT NOT NULL CHECK(category IN ('fam','wrk','hea','int','pre','evt')),
   event_date TEXT,              -- ISO yyyy-mm-dd or NULL
   event_time TEXT,              -- ISO HH:MM or NULL (only meaningful with event_date)
+  recurrence TEXT,              -- 'yearly' or NULL; briefing scores distance to
+                                -- the NEAREST occurrence, so birthdays never age out
   is_loop INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active',   -- active|resolved|stale
+  supersedes_fact_id INTEGER REFERENCES fact(id),  -- this fact corrects that one
   source_note_id INTEGER NOT NULL REFERENCES note(id),
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS fact_person ON fact(person_id, status);
 
+-- Edges carry the same provenance guarantee as facts (invariant 2): every
+-- edge can answer "why does it think this?". attrs is a small JSON object
+-- (whitelisted keys: role, since, date) for "works_at as engineer since 2024"
+-- and dated met_at edges — first sighting wins, later duplicates are ignored.
+-- status mirrors fact.status: a wrong edge is retracted, never deleted, so
+-- "why did it once think this?" stays answerable. Every read path filters
+-- status='active' — see engine._ADJ_SQL / edges_within / slice.
 CREATE TABLE IF NOT EXISTS edge(
   person_a INTEGER NOT NULL REFERENCES person(id),
   person_b INTEGER NOT NULL REFERENCES person(id),
   relation TEXT NOT NULL,
+  attrs TEXT,                                   -- JSON or NULL
+  status TEXT NOT NULL DEFAULT 'active',        -- active|stale
+  source_note_id INTEGER REFERENCES note(id),
+  retracted_note_id INTEGER REFERENCES note(id),   -- the note that corrected it
+  created_at REAL,
   UNIQUE(person_a, person_b, relation)
+);
+
+CREATE TABLE IF NOT EXISTS contact(             -- other people's shared channels
+  id INTEGER PRIMARY KEY,
+  person_id INTEGER NOT NULL REFERENCES person(id),
+  channel TEXT NOT NULL,                        -- phone|email|handle|other
+  value TEXT NOT NULL,
+  source_note_id INTEGER NOT NULL REFERENCES note(id),
+  created_at REAL NOT NULL,
+  UNIQUE(person_id, channel, value)
+);
+
+CREATE TABLE IF NOT EXISTS gift(                -- exchange log: never re-gift
+  id INTEGER PRIMARY KEY,
+  person_id INTEGER NOT NULL REFERENCES person(id),
+  item TEXT NOT NULL,
+  direction TEXT NOT NULL DEFAULT 'given' CHECK(direction IN ('given','received')),
+  occasion TEXT,
+  event_date TEXT,                              -- ISO yyyy-mm-dd or NULL
+  source_note_id INTEGER NOT NULL REFERENCES note(id),
+  created_at REAL NOT NULL
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fact_fts USING fts5(
@@ -101,6 +142,19 @@ class Person:
 # must be ALTERed in. Append-only: never drop or rewrite.
 MIGRATIONS = [
     ("fact", "event_time", "ALTER TABLE fact ADD COLUMN event_time TEXT"),
+    ("person", "kind",
+     "ALTER TABLE person ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'"),
+    ("fact", "recurrence", "ALTER TABLE fact ADD COLUMN recurrence TEXT"),
+    ("edge", "attrs", "ALTER TABLE edge ADD COLUMN attrs TEXT"),
+    ("edge", "source_note_id",
+     "ALTER TABLE edge ADD COLUMN source_note_id INTEGER REFERENCES note(id)"),
+    ("edge", "created_at", "ALTER TABLE edge ADD COLUMN created_at REAL"),
+    ("fact", "supersedes_fact_id",
+     "ALTER TABLE fact ADD COLUMN supersedes_fact_id INTEGER REFERENCES fact(id)"),
+    ("edge", "status",
+     "ALTER TABLE edge ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
+    ("edge", "retracted_note_id",
+     "ALTER TABLE edge ADD COLUMN retracted_note_id INTEGER REFERENCES note(id)"),
 ]
 
 
@@ -112,11 +166,18 @@ def migrate(con: sqlite3.Connection) -> None:
     con.commit()
 
 
+SELF_ID = 0     # the note-taker's reserved node; seeded once, never resolved by ER
+
+
 def connect(path: str = ":memory:", check_same_thread: bool = True) -> sqlite3.Connection:
     con = sqlite3.connect(path, check_same_thread=check_same_thread)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
     migrate(con)
+    con.execute(
+        "INSERT OR IGNORE INTO person(id, canonical_name, kind, importance, created_at)"
+        " VALUES(?, 'me', 'self', 1.0, 0)", (SELF_ID,))
+    con.commit()
     return con
 
 

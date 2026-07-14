@@ -5,7 +5,10 @@ client (Telegram bot, future phone app, curl) goes through this.
 
 Endpoints:
   GET  /health
+  POST /message          {"text": "..."}        -> intent-classified + routed
   POST /notes            {"text": "..."}        -> saved facts + pending confirms
+  POST /correct          {"text": "..."}        -> supersede wrong facts/edges
+  POST /forget/{fact_id}                        -> retract one fact by id
   POST /confirm          {"dup_id": 2, "target_id": 1}
   GET  /ask?q=...&person=...&top=5
   GET  /brief/{person}
@@ -19,13 +22,16 @@ import os
 import secrets
 import sys
 import threading
+import time
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import answer as answer_mod
 from . import config as cfg_mod
 from . import db
+from . import intent as intent_mod
 from .answer import Synthesizer
 from .cli import slice_person
 from .engine import Engine
@@ -48,6 +54,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
     synth = Synthesizer(eng, llm) if llm else None
+    classifier = cfg_mod.build_intent_classifier(cfg)
+    corrector = cfg_mod.build_corrector(cfg, eng, synth)
     os.makedirs(cfg.media_dir, exist_ok=True)
     lock = threading.Lock()          # single SQLite conn, serialized access
     app = FastAPI(title="secondbrain", version="0.1")
@@ -71,9 +79,67 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "note_id": nid,
             "facts": [dict(f) for f in facts],
             "pending_confirms": [
-                {"mention": p.mention, "person_id": p.person_id, "p": round(p.p, 2)}
+                {"mention": p.mention, "person_id": p.person_id,
+                 "p": round(p.p, 2), "dup_id": p.dup_id}
                 for p in pending],
         }
+
+    @app.post("/message")
+    def message(body: NoteIn):
+        """Free-form utterance -> classified intent -> routed result.
+
+        The one place intent is decided. Clients (bot, phone) render the
+        result; they never re-guess what the user meant. The classifier is an
+        LLM call, so it runs OUTSIDE the db lock — same rule as synthesis.
+        """
+        intent = classifier.classify(body.text)     # LLM call, outside the lock
+        if intent.kind == intent_mod.PHOTO:
+            return {"intent": intent.kind, "person": intent.person}
+        if intent.kind == intent_mod.CHITCHAT:
+            return {"intent": intent.kind}
+        if intent.kind == intent_mod.QUESTION:
+            return {"intent": intent.kind, **_synthesize(intent.text)}
+        if intent.kind == intent_mod.CORRECTION:
+            return {"intent": intent.kind, **correct(NoteIn(text=intent.text))}
+        return {"intent": intent_mod.NOTE, **add_note(NoteIn(text=intent.text))}
+
+    @app.post("/correct")
+    def correct(body: NoteIn):
+        """Retract what the correction contradicts, assert what it says.
+        Nothing is deleted — superseded facts flip to 'stale' and keep their
+        provenance. Uncertain targets come back as pending_retractions for the
+        user to confirm; never silently retract."""
+        with lock:
+            r = corrector.apply(body.text)
+            facts = con.execute(
+                "SELECT f.id, f.text, p.canonical_name FROM fact f "
+                "JOIN person p ON p.id=f.person_id WHERE f.source_note_id=?",
+                (r.note_id,)).fetchall()
+            retracted = [dict(x) for x in con.execute(
+                "SELECT id, text FROM fact WHERE id IN (%s)"
+                % (",".join("?" * len(r.retracted_facts)) or "NULL"),
+                r.retracted_facts)] if r.retracted_facts else []
+        return {
+            "note_id": r.note_id,
+            "facts": [dict(f) for f in facts],
+            "retracted_facts": retracted,
+            "retracted_edges": [{"a": a, "relation": rel, "b": b}
+                                for a, rel, b in r.retracted_edges],
+            "pending_retractions": [
+                {"fact_id": p.fact_id, "text": p.text, "score": p.score,
+                 "new_fact_id": p.new_fact_id} for p in r.pending],
+        }
+
+    @app.post("/forget/{fact_id}")
+    def forget(fact_id: int):
+        """Unambiguous manual retraction — briefings already show fact ids."""
+        with lock:
+            row = con.execute("SELECT id, text FROM fact WHERE id=?",
+                              (fact_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, f"unknown fact: {fact_id}")
+            eng.supersede_fact(fact_id)
+        return {"forgotten": fact_id, "text": row["text"]}
 
     @app.post("/notes/audio")
     async def add_audio_note(file: UploadFile = File(...)):
@@ -132,20 +198,23 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"])} for r in rows]}
 
-    @app.get("/answer")
-    def answer(q: str):
+    def _synthesize(q: str) -> dict:
+        """Answer a question: DB reads under the lock, LLM call outside it."""
         if synth is None:
             raise HTTPException(
                 501, "synthesis needs llm.provider anthropic|groq in config.yaml")
         with lock:                       # detection+context read the DB
             people = synth.detect_people(q)
             ctx = synth.context(q, people)
-        import time as _t
-        from .answer import PROMPT
         text = synth.client.complete(          # LLM call OUTSIDE the db lock
-            PROMPT.format(date=_t.strftime("%Y-%m-%d"), context=ctx, question=q),
+            answer_mod.PROMPT.format(date=time.strftime("%Y-%m-%d"),
+                                     context=ctx, question=q),
             temperature=0.3)
-        return {"answer": text, "people": people}
+        return {"answer": text, "people": [name for _, name in people]}
+
+    @app.get("/answer")
+    def answer(q: str):
+        return _synthesize(q)
 
     @app.get("/brief/{person}")
     def brief(person: str):
@@ -168,10 +237,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     def people():
         with lock:
             rows = con.execute(
-                "SELECT p.id, p.canonical_name, COUNT(f.id) facts, "
+                "SELECT p.id, p.canonical_name, p.kind, COUNT(f.id) facts, "
                 "SUM(CASE WHEN f.is_loop=1 AND f.status='active' THEN 1 ELSE 0 END) open_loops "
                 "FROM person p LEFT JOIN fact f ON f.person_id=p.id "
-                "GROUP BY p.id ORDER BY p.canonical_name").fetchall()
+                "WHERE p.kind != 'self' "
+                "GROUP BY p.id ORDER BY p.kind='person' DESC, p.canonical_name"
+            ).fetchall()
         return {"people": [dict(r) for r in rows]}
 
     @app.post("/loops/{fact_id}/resolve")

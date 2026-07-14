@@ -11,33 +11,64 @@ replace `_call` with MediaPipe LLM Inference using the identical prompt.
 from __future__ import annotations
 
 import json
-import re
-import time
 
-from .extract import Extraction, FactOut, normalize_event
-from .llm import DEFAULT_MODEL, LLMClient
+from .extract import (CHANNELS, KINDS, RELATIONS, ContactOut, EdgeOut,
+                      EntityOut, Extraction, FactOut, GiftOut,
+                      clean_edge_attrs, date_anchors, normalize_event)
+from .llm import DEFAULT_MODEL, LLMClient, clean_json
 
-PROMPT = """Extract relationship facts from this spoken note into JSON.
+PROMPT = """Extract entities, facts and relationships from this spoken note into JSON.
 
-Note timestamp: {date} ({weekday})
+Calendar (use these exact values; never compute a date yourself):
+{anchors}
+
 Note: "{text}"
 
 Rules:
-- One fact per atomic claim; fold sentiment into fact text.
+- entities: every person, organization (company/party/school), place, named
+  gathering, or named circle the note says something about.
+  kind: person | org | place | event | group.
+  event = a specific gathering ("Disha's wedding", "the park meetup") — people
+  who were there get an attended edge to it.
+  group = a NAMED circle ("the gym crew") — only when the note names one;
+  members get member_of edges. Never invent a group from family words.
+  Titles and roles (MLA, Dr, CEO, uncle) are NOT entities — "MLA Krishnan" is
+  one person, Krishnan; fold the title into a fact ("is an MLA").
+- The note-taker is NEVER an entity. For "I"/"me"/"my", use the literal string
+  "user" as an edge endpoint and nowhere else. "Rashid is my flatmate" =
+  entity Rashid + fact on Rashid + edge {{"a":"Rashid","relation":"flatmate","b":"user"}}.
+- edges: every stated relationship, reading a->b left to right
+  ("A parent B" = A is B's parent; "A works_at B" = A works at B).
+  Prefer these relations: {relations}.
+  Optional attrs object per edge: role ("engineer"), since ("2024"),
+  date ("2026-07-14" for one-off meetings). Omit attrs when nothing is stated.
+  Route connections matter: "Aravind is a BJP worker" = edge member_of;
+  "his father knows MLA Krishnan" = entity for the father + edge knows.
+- One fact per atomic claim; fold sentiment into fact text. Facts attach to the
+  entity they describe.
+- recurrence: "yearly" on facts that repeat every year (birthday, anniversary,
+  death anniversary) — the date still goes in event_date. Otherwise null.
+- contacts: contact details SHARED ABOUT OTHERS (phone/email/handle).
+  Never record the note-taker's own details.
+- gifts: things given or received, so the user never re-gifts.
+  direction: "given" (user gave it) | "received".
+- Only record what the note actually states. If it states nothing (a greeting,
+  a question, small talk), return all lists empty. Never invent an open loop
+  just to have something to save.
 - category: fam(family) wrk(work) hea(health) int(interest) pre(preference) evt(event)
-- Resolve relative dates against the note timestamp -> event_date "YYYY-MM-DD", else null.
-  The note timestamp's weekday is given above; use it for "last Monday"/"next Friday".
-  "yesterday"/"last week" are in the PAST; "next month" is in the FUTURE (day 15 if unknown).
+- Resolve relative dates using the calendar above -> event_date "YYYY-MM-DD", else null.
+  Copy the listed value; do not do date arithmetic. For a month with no day
+  ("next month"), use day 15. If the note states no date at all, use null.
 - event_time: "HH:MM" 24-hour if the note states a time of day ("4 pm" -> "16:00"), else null.
   Never put a time inside event_date.
 - open_loops: things to ask/do later (follow-ups on future events, promises made).
 - Respond with ONLY this JSON, no markdown, no commentary:
-{{"people":[{{"mention":"Name","aliases":[]}}],
-"facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null}}],
+{{"entities":[{{"mention":"Name","kind":"person","aliases":[]}}],
+"facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null}}],
 "open_loops":[{{"person":"Name","text":"ask about ...","event_date":null,"event_time":null}}],
-"edges":[{{"a":"Name","relation":"spouse","b":"Name"}}]}}"""
-
-_THINK = re.compile(r"<think>.*?</think>", re.DOTALL)  # Qwen-style reasoning blocks
+"edges":[{{"a":"Name","relation":"spouse","b":"Name","attrs":null}}],
+"contacts":[{{"person":"Name","channel":"phone","value":"..."}}],
+"gifts":[{{"person":"Name","item":"...","direction":"given","occasion":null,"event_date":null}}]}}"""
 
 
 class LLMExtractor:
@@ -52,22 +83,17 @@ class LLMExtractor:
         return self.client.complete(prompt)
 
     # ---- shared parsing ----
-    @staticmethod
-    def _clean(raw: str) -> str:
-        raw = _THINK.sub("", raw).strip()               # strip <think>…</think>
-        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        s, e = raw.find("{"), raw.rfind("}")            # tolerate stray prose
-        return raw[s:e + 1] if s != -1 and e != -1 else raw
+    _clean = staticmethod(clean_json)
 
     def extract(self, transcript: str, note_ts: float) -> Extraction:
-        lt = time.localtime(note_ts)
-        prompt = PROMPT.format(date=time.strftime("%Y-%m-%d", lt),
-                               weekday=time.strftime("%A", lt), text=transcript)
+        prompt = PROMPT.format(anchors=date_anchors(note_ts), text=transcript,
+                               relations=", ".join(sorted(RELATIONS)))
         j = json.loads(self._clean(self._call(prompt)))
 
         out = Extraction()
-        for p in j.get("people", []):
-            out.people.append(p["mention"])
+        for p in j.get("entities", j.get("people", [])):
+            kind = p.get("kind") if p.get("kind") in KINDS else "person"
+            out.entities.append(EntityOut(p["mention"], kind))
             if p.get("aliases"):
                 out.aliases[p["mention"]] = p["aliases"]
         for f in j.get("facts", []):
@@ -76,11 +102,27 @@ class LLMExtractor:
         for l in j.get("open_loops", []):
             out.facts.append(self._fact(l, "evt", is_loop=True))
         for e in j.get("edges", []):
-            out.edges.append((e["a"], e["relation"], e["b"]))
+            out.edges.append(EdgeOut(e["a"], e["relation"], e["b"],
+                                     clean_edge_attrs(e.get("attrs"))))
+        for c in j.get("contacts", []):
+            ch = str(c.get("channel", "")).lower()
+            if c.get("person") and c.get("value"):
+                out.contacts.append(ContactOut(
+                    c["person"], ch if ch in CHANNELS else "other",
+                    str(c["value"])))
+        for g in j.get("gifts", []):
+            if g.get("person") and g.get("item"):
+                date, _ = normalize_event(g.get("event_date"))
+                out.gifts.append(GiftOut(
+                    g["person"], str(g["item"]),
+                    g.get("direction") if g.get("direction") in
+                    ("given", "received") else "given",
+                    g.get("occasion"), date))
         return out
 
     @staticmethod
     def _fact(j: dict, category: str, is_loop: bool = False) -> FactOut:
         date, time_ = normalize_event(j.get("event_date"), j.get("event_time"))
+        recur = "yearly" if (j.get("recurrence") == "yearly" and date) else None
         return FactOut(j["person"], j["text"], category, date,
-                       is_loop=is_loop, event_time=time_)
+                       is_loop=is_loop, event_time=time_, recurrence=recur)

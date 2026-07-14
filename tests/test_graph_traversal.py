@@ -1,0 +1,138 @@
+"""Pins the typed entity graph (v2): kinds, relation normalization, the
+reserved SELF node, BFS paths, and traversal context in synthesis. No network.
+
+The two product scenarios these protect:
+  "whom do I know from Zoho"   -> 2-hop org neighborhood
+  "how do I connect with Modiji" -> SELF -> ... -> Modiji chain
+"""
+from secondbrain import db
+from secondbrain.answer import Synthesizer
+from secondbrain.cli import render_path, slice_person_id
+from secondbrain.db import SELF_ID
+from secondbrain.engine import Engine
+from secondbrain.extract import RuleExtractor, normalize_relation
+
+
+def eng():
+    return Engine(db.connect(":memory:"), RuleExtractor())
+
+
+def modiji_graph(e: Engine) -> None:
+    """me -friend-> Aravind -member_of-> BJP; Aravind's father knows MLA
+    Krishnan; Krishnan knows Modiji."""
+    e.ingest("person: Aravind; org: MACE; org: BJP; wrk: bjp worker; "
+             "edge: Aravind friend user; edge: Aravind studied_at MACE; "
+             "edge: Aravind member_of BJP")
+    e.ingest("person: Suresh; fam: father of Aravind; person: Krishnan; "
+             "wrk: MLA; edge: Suresh parent Aravind; edge: Suresh knows Krishnan")
+    e.ingest("person: Krishnan; person: Modiji; edge: Krishnan knows Modiji")
+
+
+# ---- kinds ----
+def test_org_and_person_never_cross_match():
+    """A person named Zoho and the org Zoho are different entities: ER blocks
+    within a kind, so they cannot merge or steal each other's mentions."""
+    e = eng()
+    e.ingest("person: Zoho; int: my neighbour's dog")
+    e.ingest("org: Zoho; wrk: software company")
+    rows = e.con.execute("SELECT canonical_name, kind FROM person "
+                         "WHERE kind != 'self' ORDER BY kind").fetchall()
+    assert [(r["canonical_name"], r["kind"]) for r in rows] == [
+        ("Zoho", "org"), ("Zoho", "person")]
+
+
+def test_org_slice_carries_kind_tag():
+    e = eng()
+    e.ingest("org: Zoho; wrk: software company")
+    pid = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
+    assert f"P{pid} Zoho | k:org" in slice_person_id(e, pid)
+
+
+# ---- relation normalization ----
+def test_relation_synonyms_collapse():
+    assert normalize_relation("father") == "parent"
+    assert normalize_relation("Works For") == "works_at"
+    assert normalize_relation("married to") == "spouse"
+    assert normalize_relation("CEO of") == "leads"
+    assert normalize_relation("mentor") == "mentor"      # unknown kept raw
+
+
+# ---- SELF node ----
+def test_self_node_is_seeded_once_and_excluded_from_listings():
+    e = eng()
+    row = e.con.execute("SELECT * FROM person WHERE id=?", (SELF_ID,)).fetchone()
+    assert row["kind"] == "self"
+    # 'user' as an edge endpoint resolves to SELF, creating no new node
+    e.ingest("person: Rashid; fam: my flatmate; edge: Rashid flatmate user")
+    edge = e.con.execute("SELECT * FROM edge").fetchone()
+    assert edge["person_b"] == SELF_ID
+    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind='self'"
+                         ).fetchone()[0] == 1
+
+
+# ---- BFS paths ----
+def test_paths_finds_the_modiji_chain():
+    e = eng()
+    modiji_graph(e)
+    modiji = e.con.execute(
+        "SELECT id FROM person WHERE canonical_name='Modiji'").fetchone()[0]
+    ps = e.paths(SELF_ID, modiji)
+    assert ps, "me -> Aravind -> Suresh -> Krishnan -> Modiji must be reachable"
+    rendered = render_path(e.con, ps[0])
+    assert rendered.startswith("PATH me")
+    assert "Aravind" in rendered and "Krishnan" in rendered
+    assert rendered.endswith("(Modiji)")
+    assert len(ps[0]) == 4                       # exactly the 4-hop chain
+
+
+def test_paths_returns_empty_when_unreachable():
+    e = eng()
+    e.ingest("person: Rashid; fam: my flatmate")     # a fact but no edges
+    rid = e.con.execute("SELECT id FROM person WHERE kind='person'").fetchone()[0]
+    assert e.paths(SELF_ID, rid) == []
+    assert e.paths(SELF_ID, SELF_ID) == []
+
+
+def test_paths_are_shortest_first():
+    """A direct edge must win over a longer chain to the same target."""
+    e = eng()
+    modiji_graph(e)
+    e.ingest("person: Modiji; edge: Modiji knows user")   # now also direct
+    modiji = e.con.execute(
+        "SELECT id FROM person WHERE canonical_name='Modiji'").fetchone()[0]
+    ps = e.paths(SELF_ID, modiji)
+    assert all(len(p) == 1 for p in ps), "only minimal-length paths returned"
+
+
+# ---- org neighborhood ----
+def test_edges_within_covers_two_hops_of_org():
+    """'whom do I know from Zoho': person->org is hop 1; that person's
+    family is hop 2 — both must be in the neighborhood."""
+    e = eng()
+    e.ingest("person: Arjun; int: fountain pens; person: Suresh; "
+             "fam: father of Arjun; org: Zoho; "
+             "edge: Suresh parent Arjun; edge: Suresh works_at Zoho")
+    zoho = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
+    rels = {r["relation"] for r in e.edges_within([zoho], depth=2)}
+    assert rels == {"parent", "works_at"}
+
+
+def test_answer_context_carries_paths_and_neighborhood():
+    e = eng()
+    modiji_graph(e)
+
+    class FakeLLM:
+        def complete(self, prompt, max_tokens=1000, temperature=0.2):
+            return "x"
+
+    s = Synthesizer(e, FakeLLM())
+    people = s.detect_people("how do i connect with modiji")
+    assert "Modiji" in [n for _, n in people]
+    ctx = s.context("how do i connect with modiji", people)
+    assert "PATH me" in ctx and "(Modiji)" in ctx        # the chain, verbatim
+    assert "Krishnan" in ctx                              # 2-hop neighborhood
+
+    # org question: Zoho-style — MACE's 2-hop neighborhood reaches Aravind
+    people = s.detect_people("whom do i know from MACE")
+    ctx = s.context("whom do i know from MACE", people)
+    assert "studied_at" in ctx and "Aravind" in ctx

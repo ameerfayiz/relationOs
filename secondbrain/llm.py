@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -18,6 +19,14 @@ DEFAULT_MODEL = {
 # "error code: 1010" 403. Any identifiable UA gets through.
 USER_AGENT = "secondbrain/1.0"
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def clean_json(raw: str) -> str:
+    """Strip <think> blocks, markdown fences and stray prose around a JSON body."""
+    raw = _THINK.sub("", raw).strip()
+    raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    s, e = raw.find("{"), raw.rfind("}")
+    return raw[s:e + 1] if s != -1 and e != -1 else raw
 
 
 class ProviderHTTPError(RuntimeError):
@@ -32,15 +41,29 @@ class ProviderHTTPError(RuntimeError):
         super().__init__(f"HTTP {code} from {url}: {body[:500]}")
 
 
+RETRY_CODES = {429, 500, 502, 503, 529}     # transient: rate limits, overload
+RETRY_DELAYS = (1.0, 3.0, 8.0)              # seconds between attempts
+
+
 def post(url: str, body: bytes, headers: dict) -> dict:
-    """POST bytes, return parsed JSON. Raises ProviderHTTPError with body."""
+    """POST bytes, return parsed JSON. Raises ProviderHTTPError with body.
+
+    Transient provider errors (rate limits, overload) are retried with backoff
+    before surfacing — a 429 on Groq's free tier must not become a bot error
+    the user sees. Non-transient codes (401, 403, 422) raise immediately.
+    """
     req = urllib.request.Request(
         url, data=body, headers={"User-Agent": USER_AGENT, **headers})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        raise ProviderHTTPError(url, e.code, e.read().decode(errors="replace")) from None
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            err = ProviderHTTPError(url, e.code, e.read().decode(errors="replace"))
+            if e.code not in RETRY_CODES or delay is None:
+                raise err from None
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 class LLMClient:

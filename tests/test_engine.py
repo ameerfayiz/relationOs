@@ -15,7 +15,7 @@ def test_ingest_creates_graph():
     e.ingest("person: Arjun; int: fountain pens; fam: daughter got into medical school")
     e.ingest("person: Meera; wrk: works at Infosys; edge: Arjun spouse Meera")
     con = e.con
-    assert con.execute("SELECT COUNT(*) FROM person").fetchone()[0] == 2
+    assert con.execute("SELECT COUNT(*) FROM person WHERE kind != 'self'").fetchone()[0] == 2
     assert con.execute("SELECT COUNT(*) FROM fact").fetchone()[0] == 3
     assert con.execute("SELECT COUNT(*) FROM edge").fetchone()[0] == 1
     # provenance: every fact traces to a note
@@ -29,17 +29,17 @@ def test_er_matches_alias_and_typo():
     e.ingest("person: Arjun; alias: AJ; int: fountain pens; int: gym at 6am")
     # same phonetic key + typo -> should resolve to existing person, not create new
     e.ingest("person: Arjoon; hea: knee surgery next month @2026-08-15")
-    assert e.con.execute("SELECT COUNT(*) FROM person").fetchone()[0] == 1
+    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind != 'self'").fetchone()[0] == 1
     # alias short form resolves too (via alias table)
     e.ingest("person: AJ; evt: promoted to director")
-    assert e.con.execute("SELECT COUNT(*) FROM person").fetchone()[0] == 1
+    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind != 'self'").fetchone()[0] == 1
 
 
 def test_er_distinct_people_stay_distinct():
     e = make()
     e.ingest("person: Arjun; int: fountain pens")
     e.ingest("person: Sanjay; wrk: fintech startup")
-    assert e.con.execute("SELECT COUNT(*) FROM person").fetchone()[0] == 2
+    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind != 'self'").fetchone()[0] == 2
 
 
 def test_retrieval_hybrid():
@@ -82,7 +82,7 @@ def test_merge_after_gray_zone_confirm():
     assert pending and pending[0].person_id == 1
     dup = e.con.execute("SELECT id FROM person WHERE canonical_name='Arjoon'").fetchone()[0]
     e.merge_person(dup, pending[0].person_id)
-    assert e.con.execute("SELECT COUNT(*) FROM person").fetchone()[0] == 1
+    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind != 'self'").fetchone()[0] == 1
     assert e.con.execute("SELECT COUNT(*) FROM fact WHERE person_id=1").fetchone()[0] == 2
 
 
@@ -96,7 +96,8 @@ def test_llm_extractor_groq_parses_think_blocks():
                           '"category":"int","event_date":null}],'
                           '"open_loops":[],"edges":[]}\n```')
     out = ex.extract("met AJ, he is into fountain pens", 0)
-    assert out.people == ["Arjun"]
+    # legacy "people" key still parses (defaults kind to person)
+    assert [(e.mention, e.kind) for e in out.entities] == [("Arjun", "person")]
     assert out.aliases["Arjun"] == ["AJ"]
     assert out.facts[0].category == "int"
 

@@ -1,0 +1,203 @@
+"""Pins the four defects that fragmented the live graph. No network.
+
+1. gray-zone confirms were unactionable ('/confirm <dup_id>' — a literal hole)
+2. the note-taker became a person node ('speaker', 'I')
+3. questions without '?' were ingested and grew junk open loops
+4. synthesis sliced by NAME, so duplicate people resolved to the wrong fragment
+"""
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from secondbrain import db
+from secondbrain.config import Config
+from secondbrain.engine import Engine
+from secondbrain.extract import RuleExtractor
+from secondbrain.intent import (CHITCHAT, NOTE, PHOTO, QUESTION, Intent,
+                                LLMIntentClassifier, RuleIntentClassifier)
+from secondbrain.llm_extract import LLMExtractor
+from secondbrain.server import create_app
+
+
+class FakeLLM:
+    """LLMClient stand-in: returns a canned completion, records prompts."""
+
+    def __init__(self, reply):
+        self.reply, self.prompts = reply, []
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2):
+        self.prompts.append(prompt)
+        return self.reply
+
+
+# ---- 1. the confirm chip carries a real dup_id ----
+def test_pending_confirm_carries_dup_id():
+    con = db.connect(":memory:")
+    eng = Engine(con, RuleExtractor())
+    eng.ingest("person: Rashid; wrk: works at Zoho")
+    pending = eng.ingest("person: Rashed; fam: has a sister", auto_confirm=False)
+    assert pending, "near-duplicate name should land in the gray zone"
+    p = pending[0]
+    assert 0.55 <= p.p < 0.90                    # gray zone, per invariant 3
+    # the duplicate that was just created, so the user can actually merge it
+    assert p.dup_id != p.person_id
+    assert con.execute("SELECT canonical_name FROM person WHERE id=?",
+                       (p.dup_id,)).fetchone()[0] == "Rashed"
+    eng.merge_person(p.dup_id, p.person_id)     # the chip's command must work
+    assert con.execute("SELECT COUNT(*) FROM person WHERE kind != 'self'").fetchone()[0] == 1
+
+
+def test_server_returns_dup_id_for_confirm_chip(tmp_path):
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    c.post("/notes", json={"text": "person: Rashid; wrk: works at Zoho"})
+    r = c.post("/notes", json={"text": "person: Rashed; fam: has a sister"}).json()
+    chip = r["pending_confirms"][0]
+    assert chip["dup_id"] and chip["person_id"]
+    assert c.post("/confirm", json={"dup_id": chip["dup_id"],
+                                    "target_id": chip["person_id"]}).status_code == 200
+
+
+# ---- 2. the note-taker is never a NEW node; self-edges land on SELF ----
+def test_speaker_maps_to_reserved_self_node():
+    """'Rashid is my flatmate': no 'speaker'/'I' person is ever created — the
+    self-mention maps to the reserved SELF node (id 0), making the relationship
+    traversable from the user without fragmenting into junk persons."""
+    from secondbrain.db import SELF_ID
+    ex = LLMExtractor(provider="groq", api_key="x")
+    ex._call = lambda p: json.dumps({
+        "entities": [{"mention": "Rashid", "kind": "person", "aliases": []},
+                     {"mention": "speaker", "kind": "person", "aliases": []}],
+        "facts": [{"person": "Rashid", "text": "flatmate of the user",
+                   "category": "fam", "event_date": None}],
+        "open_loops": [],
+        "edges": [{"a": "Rashid", "relation": "flatmate", "b": "speaker"}]})
+    con = db.connect(":memory:")
+    Engine(con, ex).ingest("Rashid is my flatmate")
+
+    names = [r[0] for r in con.execute(
+        "SELECT canonical_name FROM person WHERE kind != 'self'")]
+    assert names == ["Rashid"]
+    e = con.execute("SELECT * FROM edge").fetchall()
+    assert len(e) == 1 and e[0]["person_b"] == SELF_ID   # edge to SELF, not junk
+    assert con.execute("SELECT COUNT(*) FROM fact").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("mention", ["I", "me", "my", "we", "speaker",
+                                     "the user", "Speaker"])
+def test_self_mentions_rejected(mention):
+    from secondbrain.extract import is_self_mention
+    assert is_self_mention(mention)
+    assert not is_self_mention("Rashid")
+
+
+# ---- 3. questions are classified, not ingested ----
+@pytest.mark.parametrize("text,kind", [
+    ("who is rashid", QUESTION),          # no '?' — the original bug
+    ("Who is rashid?", QUESTION),
+    ("when did I last meet Arjun", QUESTION),
+    ("Rashid is my flatmate", NOTE),
+    ("met Arjun at the gym", NOTE),
+    ("hi", CHITCHAT),
+    ("thanks", CHITCHAT),
+    ("show me a picture of Arjun", PHOTO),
+])
+def test_rule_classifier(text, kind):
+    assert RuleIntentClassifier().classify(text).kind == kind
+
+
+def test_llm_classifier_parses_and_falls_back():
+    c = LLMIntentClassifier(FakeLLM('{"kind":"question","person":null}'))
+    assert c.classify("who is rashid").kind == QUESTION
+
+    # garbage from the model must not take the pipeline down: fall back to rules
+    bad = LLMIntentClassifier(FakeLLM("I think that's a question!"))
+    assert bad.classify("Rashid is my flatmate").kind == NOTE
+    assert bad.classify("who is rashid").kind == QUESTION
+
+
+def test_message_endpoint_routes_question_away_from_ingest(tmp_path):
+    """The regression that grew 'ask about who Rashid is' facts: a question
+    reaching /message must never create a person or a fact."""
+    app = create_app(Config(db_path=str(tmp_path / "t.db")))   # provider=rule
+    c = TestClient(app)
+    c.post("/notes", json={"text": "person: Rashid; fam: flatmate of the user"})
+    before = c.get("/people").json()["people"]
+
+    # classified as a question, so it is routed to synthesis (501 here: the rule
+    # provider has no LLM) — crucially it is NOT ingested.
+    assert c.post("/message", json={"text": "who is rashid"}).status_code == 501
+    assert c.get("/people").json()["people"] == before   # nothing was saved
+    assert not [f for p in c.get("/people").json()["people"]
+                for f in [p] if p["open_loops"]], "no junk loop was invented"
+
+
+def test_message_endpoint_ingests_a_statement(tmp_path):
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    r = c.post("/message", json={"text": "person: Rashid; fam: flatmate"}).json()
+    assert r["intent"] == NOTE and len(r["facts"]) == 1
+
+
+def test_message_endpoint_chitchat_stores_nothing(tmp_path):
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    r = c.post("/message", json={"text": "Hi"}).json()
+    assert r["intent"] == CHITCHAT
+    assert c.get("/people").json()["people"] == []
+
+
+# ---- relative dates: computed in Python, never by the model ----
+def test_date_anchors_resolve_last_weekday():
+    """The live bug: on Tuesday 2026-07-14 the model resolved 'last Monday' to
+    2026-07-07 — itself a Tuesday. Anchors remove the arithmetic from the LLM."""
+    import datetime
+    from secondbrain.extract import date_anchors
+    ts = datetime.datetime(2026, 7, 14, 12, 0).timestamp()   # a Tuesday
+    a = date_anchors(ts)
+    assert "today=2026-07-14 (Tuesday)" in a
+    assert "yesterday=2026-07-13, tomorrow=2026-07-15" in a
+    assert "last Monday=2026-07-13" in a      # most recent Monday before today
+    assert "last Tuesday=2026-07-07" in a     # today doesn't count as "last"
+    assert "next Monday=2026-07-20" in a
+    assert "last week=2026-07-07, next week=2026-07-21" in a
+
+
+def test_extraction_prompt_carries_the_calendar():
+    import datetime
+    ex = LLMExtractor(provider="groq", api_key="x")
+    seen = []
+    ex._call = lambda p: seen.append(p) or '{"people":[],"facts":[],"open_loops":[],"edges":[]}'
+    ex.extract("met Arjun", datetime.datetime(2026, 7, 14).timestamp())
+    assert "last Monday=2026-07-13" in seen[0]
+    assert "never compute a date yourself" in seen[0]
+
+
+# ---- 4. synthesis slices by id, not by name ----
+def test_slice_by_id_picks_the_right_duplicate():
+    """Two people both named 'Rashid'. Slicing by name resolves to one
+    arbitrary fragment; slicing by id must return exactly the one asked for."""
+    from secondbrain.cli import slice_person_id
+    con = db.connect(":memory:")
+    eng = Engine(con, RuleExtractor())
+    eng.ingest("person: Rashid; evt: ask about who Rashid is")   # the junk one
+    eng.ingest("person: Rashid; fam: Rashid is my flatmate", auto_confirm=False)
+
+    ids = [r[0] for r in con.execute(
+        "SELECT id FROM person WHERE canonical_name='Rashid' ORDER BY id")]
+    assert len(ids) == 2, "gray-zone duplicate expected"
+
+    assert "flatmate" in slice_person_id(eng, ids[1])
+    assert "flatmate" not in slice_person_id(eng, ids[0])
+
+
+def test_detect_people_returns_every_duplicate_id():
+    from secondbrain.answer import Synthesizer
+    con = db.connect(":memory:")
+    eng = Engine(con, RuleExtractor())
+    eng.ingest("person: Rashid; evt: ask about who Rashid is")
+    eng.ingest("person: Rashid; fam: Rashid is my flatmate", auto_confirm=False)
+
+    s = Synthesizer(eng, FakeLLM("x"))
+    people = s.detect_people("who is rashid")
+    assert len(people) == 2, "both Rashid fragments must reach the context"
+    ctx = s.context("who is rashid", people)
+    assert "flatmate" in ctx        # the real fact is no longer dropped

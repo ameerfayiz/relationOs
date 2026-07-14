@@ -3,6 +3,7 @@ import io
 from fastapi.testclient import TestClient
 
 from secondbrain.config import Config
+from secondbrain.intent import Intent
 from secondbrain.server import create_app
 
 
@@ -52,8 +53,11 @@ def test_media_alias_resolution(tmp_path):
     assert c.get("/media/Arjun").status_code == 200
 
 
-def test_bot_photo_ask_parsing():
-    from secondbrain.telegram_bot import _PHOTO_ASK
-    assert _PHOTO_ASK.search("show me picture of arjun").group(1) == "arjun"
-    assert _PHOTO_ASK.search("photo of Meera please").group(1) == "Meera please"
-    assert _PHOTO_ASK.search("met arjun at gym") is None
+def test_photo_ask_parsing():
+    """Photo detection moved from the bot's regex into the intent classifier."""
+    from secondbrain.intent import PHOTO, RuleIntentClassifier
+    c = RuleIntentClassifier()
+    assert c.classify("show me picture of arjun") == Intent(
+        PHOTO, "show me picture of arjun", "arjun")
+    assert c.classify("photo of Meera").person == "Meera"
+    assert c.classify("met arjun at gym").kind != PHOTO

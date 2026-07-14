@@ -1,14 +1,16 @@
 """Ingest, retrieval (§6) and briefing ranking (§7)."""
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import time
 from dataclasses import dataclass
 
 from . import embed, er
-from .db import now
-from .extract import Extraction, normalize_event
+from .db import SELF_ID, now
+from .extract import (CHANNELS, KINDS, Extraction, clean_edge_attrs,
+                      is_self_mention, normalize_event, normalize_relation)
 
 RRF_K = 60
 # Briefing weights (§7)
@@ -17,8 +19,14 @@ LAMBDA = math.log(2) / 45.0          # 45-day recency half-life
 DATE_TAU_DAYS = 14.0
 
 
-def _event_epoch(event_date) -> float | None:
-    """event_date -> epoch seconds, or None if absent/unparseable.
+def _event_epoch(event_date, recurrence: str | None = None,
+                 today: float | None = None) -> float | None:
+    """event_date -> epoch seconds of the SCORING occurrence, or None.
+
+    recurrence='yearly': return the occurrence nearest to `today` (this year's
+    or the adjacent year's, whichever is closer) — otherwise a birthday stored
+    14 months ago scores as ancient history and the ranker stops surfacing it,
+    which defeats the flagship briefing move. One-shot dates return as stored.
 
     Ingest normalizes event_date, but rows written before that guard existed
     may hold junk, and facts are never rewritten. date_prox stays day-granular
@@ -27,16 +35,30 @@ def _event_epoch(event_date) -> float | None:
     if not event_date:
         return None
     try:
-        return time.mktime(time.strptime(event_date, "%Y-%m-%d"))
+        t = time.strptime(event_date, "%Y-%m-%d")
     except (ValueError, TypeError):
         return None
+    if recurrence != "yearly" or today is None:
+        return time.mktime(t)
+    ty = time.localtime(today).tm_year
+    candidates = []
+    for year in (ty - 1, ty, ty + 1):
+        for day in (t.tm_mday, t.tm_mday - 1):  # Feb 29 -> Feb 28 off leap years
+            try:
+                candidates.append(time.mktime(time.strptime(
+                    f"{year:04d}-{t.tm_mon:02d}-{day:02d}", "%Y-%m-%d")))
+                break
+            except (ValueError, OverflowError):
+                continue
+    return min(candidates, key=lambda ed: abs(ed - today)) if candidates else None
 
 
 @dataclass
 class PendingConfirm:
     mention: str
-    person_id: int
+    person_id: int          # the existing candidate to merge INTO (target)
     p: float
+    dup_id: int             # the person just created for this mention (source)
 
 
 class Engine:
@@ -60,52 +82,208 @@ class Engine:
         pending: list[PendingConfirm] = []
         pid_of: dict[str, int] = {}
 
-        for mention in ext.people:
-            r = er.resolve(self.con, mention, transcript)
+        for ent in ext.entities:
+            if is_self_mention(ent.mention):    # never create a node for the user
+                continue
+            kind = ent.kind if ent.kind in KINDS else "person"
+            r = er.resolve(self.con, ent.mention, transcript, kind)
             if r.decision == "match" or (r.decision == "confirm" and auto_confirm):
-                pid_of[mention] = r.person_id
-                er.add_alias(self.con, r.person_id, mention)
+                pid_of[ent.mention] = r.person_id
+                er.add_alias(self.con, r.person_id, ent.mention)
             elif r.decision == "confirm":
-                pending.append(PendingConfirm(mention, r.person_id, r.p))
-                pid_of[mention] = er.create_person(self.con, mention)
+                dup = er.create_person(self.con, ent.mention, kind)
+                pid_of[ent.mention] = dup
+                pending.append(PendingConfirm(ent.mention, r.person_id, r.p, dup))
             else:
-                pid_of[mention] = er.create_person(self.con, mention)
-            for a in ext.aliases.get(mention, []):
-                er.add_alias(self.con, pid_of[mention], a)
+                pid_of[ent.mention] = er.create_person(self.con, ent.mention, kind)
+            for a in ext.aliases.get(ent.mention, []):
+                er.add_alias(self.con, pid_of[ent.mention], a)
 
         for f in ext.facts:
-            pid = pid_of.get(f.person) or self._resolve_or_create(f.person, transcript)
+            # Facts about the note-taker attach to the ONE reserved SELF row —
+            # never to a newly created "speaker"/"I" node (invariant 10). This is
+            # what makes "my name is Ameer" storable, and therefore correctable.
+            pid = (SELF_ID if is_self_mention(f.person)
+                   else pid_of.get(f.person)
+                   or self._resolve_or_create(f.person, transcript))
             date, time_ = normalize_event(f.event_date, f.event_time)
+            recur = "yearly" if (f.recurrence == "yearly" and date) else None
             fid = self.con.execute(
                 "INSERT INTO fact(person_id,text,category,event_date,event_time,"
-                "is_loop,source_note_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (pid, f.text, f.category, date, time_, int(f.is_loop),
-                 note_id, ts)).lastrowid
+                "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (pid, f.text, f.category, date, time_, recur, int(f.is_loop),
+                 None, note_id, ts)).lastrowid
             self.con.execute(
                 "INSERT INTO fact_vec(fact_id, embedding) VALUES(?,?)",
                 (fid, embed.to_blob(embed.embed(f.text))))
 
-        for a, rel, b in ext.edges:
-            pa = pid_of.get(a) or self._resolve_or_create(a, transcript)
-            pb = pid_of.get(b) or self._resolve_or_create(b, transcript)
+        for e in ext.edges:
+            pa = self._edge_endpoint(e.a, pid_of, transcript)
+            pb = self._edge_endpoint(e.b, pid_of, transcript)
+            if pa == pb:                       # self-loop: extraction noise
+                continue
+            attrs = clean_edge_attrs(e.attrs)
             self.con.execute(
-                "INSERT OR IGNORE INTO edge(person_a, person_b, relation) VALUES(?,?,?)",
-                (pa, pb, rel))
+                "INSERT OR IGNORE INTO edge(person_a, person_b, relation, attrs,"
+                "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                (pa, pb, normalize_relation(e.relation),
+                 json.dumps(attrs, sort_keys=True) if attrs else None,
+                 note_id, ts))
+
+        for c in ext.contacts:
+            if is_self_mention(c.person) or not c.value.strip():
+                continue
+            pid = pid_of.get(c.person) or self._resolve_or_create(c.person, transcript)
+            self.con.execute(
+                "INSERT OR IGNORE INTO contact(person_id, channel, value,"
+                "source_note_id, created_at) VALUES(?,?,?,?,?)",
+                (pid, c.channel if c.channel in CHANNELS else "other",
+                 c.value.strip(), note_id, ts))
+
+        for g in ext.gifts:
+            if is_self_mention(g.person) or not g.item.strip():
+                continue
+            pid = pid_of.get(g.person) or self._resolve_or_create(g.person, transcript)
+            date, _ = normalize_event(g.event_date)
+            self.con.execute(
+                "INSERT INTO gift(person_id, item, direction, occasion, event_date,"
+                "source_note_id, created_at) VALUES(?,?,?,?,?,?,?)",
+                (pid, g.item.strip(),
+                 g.direction if g.direction in ("given", "received") else "given",
+                 g.occasion, date, note_id, ts))
 
         self.con.commit()
         return pending
 
-    def _resolve_or_create(self, mention: str, ctx: str) -> int:
-        r = er.resolve(self.con, mention, ctx)
+    def _edge_endpoint(self, mention: str, pid_of: dict[str, int],
+                       transcript: str) -> int:
+        """Edge endpoint -> entity id. 'my'/'me'/'user' is the reserved SELF
+        node — the one place self-reference is meaningful (invariant 10):
+        'Rashid is my flatmate' becomes an edge SELF-flatmate-Rashid, which is
+        what makes 'friend of a friend' chains traversable from you."""
+        if is_self_mention(mention):
+            return SELF_ID
+        if mention in pid_of:
+            return pid_of[mention]
+        return self._resolve_or_create(mention, transcript)
+
+    def _resolve_or_create(self, mention: str, ctx: str, kind: str = "person") -> int:
+        r = er.resolve(self.con, mention, ctx, kind)
         if r.person_id is not None and r.decision in ("match", "confirm"):
             return r.person_id
-        return er.create_person(self.con, mention)
+        return er.create_person(self.con, mention, kind)
+
+    # ---------------- correction (§ supersession) ----------------
+    def supersede_fact(self, old_fact_id: int, new_fact_id: int | None = None) -> None:
+        """Retract a fact: flip it to 'stale' and, if a replacement was stored,
+        link the new fact to it. Append-only holds (invariant 1) — the wrong
+        fact is never rewritten or deleted, it just stops being read. History
+        is the product: "why did it once think this?" stays answerable.
+        """
+        self.con.execute("UPDATE fact SET status='stale' WHERE id=?", (old_fact_id,))
+        if new_fact_id is not None:
+            self.con.execute("UPDATE fact SET supersedes_fact_id=? WHERE id=?",
+                             (old_fact_id, new_fact_id))
+        self.con.commit()
+
+    def retract_edge(self, person_a: int, person_b: int, relation: str,
+                     note_id: int | None = None) -> bool:
+        """Retract a wrong relationship. Same rule as facts: status flip, never
+        DELETE — a retracted edge must stay auditable, and traversal simply
+        stops seeing it."""
+        cur = self.con.execute(
+            "UPDATE edge SET status='stale', retracted_note_id=? "
+            "WHERE person_a=? AND person_b=? AND relation=? AND status='active'",
+            (note_id, person_a, person_b, relation))
+        self.con.commit()
+        return cur.rowcount > 0
+
+    def active_facts(self, person_id: int) -> list[sqlite3.Row]:
+        return self.con.execute(
+            "SELECT * FROM fact WHERE person_id=? AND status='active' "
+            "ORDER BY created_at DESC", (person_id,)).fetchall()
+
+    # ---------------- graph traversal ----------------
+    def _adjacency(self) -> dict[int, list[tuple[int, str, bool]]]:
+        """id -> [(neighbor, relation, forward)]. Whole edge table, in memory:
+        brute force is ms-fast at this scale (invariant 8), don't 'optimize'.
+        Retracted edges are invisible to traversal."""
+        adj: dict[int, list[tuple[int, str, bool]]] = {}
+        for e in self.con.execute("SELECT person_a, person_b, relation FROM edge "
+                                  "WHERE status='active'"):
+            adj.setdefault(e["person_a"], []).append((e["person_b"], e["relation"], True))
+            adj.setdefault(e["person_b"], []).append((e["person_a"], e["relation"], False))
+        return adj
+
+    def paths(self, a: int, b: int, max_depth: int = 4,
+              limit: int = 3) -> list[list[tuple[str, bool, int]]]:
+        """Shortest connection chains a -> b, as [(relation, forward, node), ...].
+
+        BFS over the undirected edge view; `forward` preserves the stored
+        direction so callers can render 'me -friend-> X' vs 'X <-parent- Y'.
+        Returns up to `limit` paths, all of minimal length; [] if unreachable
+        within max_depth. Deterministic — the LLM only phrases the result.
+        """
+        if a == b:
+            return []
+        adj = self._adjacency()
+        found: list[list[tuple[str, bool, int]]] = []
+        frontier: list[tuple[int, list[tuple[str, bool, int]]]] = [(a, [])]
+        seen = {a}
+        for _ in range(max_depth):
+            nxt: list[tuple[int, list[tuple[str, bool, int]]]] = []
+            level_seen: set[int] = set()
+            for node, path in frontier:
+                for nb, rel, fwd in adj.get(node, []):
+                    if nb in seen:
+                        continue
+                    p2 = path + [(rel, fwd, nb)]
+                    if nb == b:
+                        found.append(p2)
+                        if len(found) >= limit:
+                            return found
+                        continue
+                    level_seen.add(nb)
+                    nxt.append((nb, p2))
+            if found:               # all shortest paths found at this depth
+                return found
+            seen |= level_seen
+            frontier = nxt
+        return found
+
+    def edges_within(self, roots: list[int], depth: int = 2,
+                     cap: int = 20) -> list[sqlite3.Row]:
+        """Every edge reachable within `depth` hops of any root — the
+        neighborhood that answers 'whom do I know from <org>' (person->org is
+        hop 1, that person's family/friends are hop 2)."""
+        adj = self._adjacency()
+        reach = set(roots)
+        frontier = set(roots)
+        for _ in range(depth):
+            frontier = {nb for n in frontier for nb, _, _ in adj.get(n, [])} - reach
+            reach |= frontier
+        if not reach:
+            return []
+        ph = ",".join("?" * len(reach))
+        return self.con.execute(
+            f"SELECT e.*, pa.canonical_name na, pa.kind ka, "
+            f"pb.canonical_name nb, pb.kind kb FROM edge e "
+            f"JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
+            f"WHERE e.status='active' "
+            f"AND e.person_a IN ({ph}) AND e.person_b IN ({ph}) LIMIT {int(cap)}",
+            (*reach, *reach)).fetchall()
 
     def merge_person(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
         aliases and edges move; provenance untouched; dup row removed."""
         c = self.con
         c.execute("UPDATE fact SET person_id=? WHERE person_id=?", (target_id, dup_id))
+        c.execute("UPDATE OR IGNORE contact SET person_id=? WHERE person_id=?",
+                  (target_id, dup_id))
+        c.execute("DELETE FROM contact WHERE person_id=?", (dup_id,))
+        c.execute("UPDATE gift SET person_id=? WHERE person_id=?", (target_id, dup_id))
+        c.execute("UPDATE media SET person_id=? WHERE person_id=?", (target_id, dup_id))
         c.execute("UPDATE OR IGNORE alias SET person_id=? WHERE person_id=?",
                   (target_id, dup_id))
         c.execute("DELETE FROM alias WHERE person_id=?", (dup_id,))
@@ -184,19 +362,26 @@ class Engine:
     # ---------------- briefing (§7) ----------------
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
-        today = today or time.time()
         r = er.resolve(self.con, person, person)
         if r.person_id is None:
             return []
-        imp = self.con.execute(
-            "SELECT importance FROM person WHERE id=?", (r.person_id,)).fetchone()[0]
+        return self.briefing_by_id(r.person_id, top, today)
+
+    def briefing_by_id(self, person_id: int, top: int = 3,
+                       today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
+        today = today or time.time()
+        row = self.con.execute(
+            "SELECT importance FROM person WHERE id=?", (person_id,)).fetchone()
+        if row is None:
+            return []
+        imp = row[0]
         out = []
         for f in self.con.execute(
                 "SELECT f.*, p.canonical_name FROM fact f JOIN person p ON p.id=f.person_id "
-                "WHERE f.person_id=? AND f.status='active'", (r.person_id,)):
+                "WHERE f.person_id=? AND f.status='active'", (person_id,)):
             dt_days = max(0.0, (today - f["created_at"]) / 86400.0)
             score = W_LOOP * f["is_loop"] + W_REC * math.exp(-LAMBDA * dt_days) + W_IMP * imp
-            ed = _event_epoch(f["event_date"])
+            ed = _event_epoch(f["event_date"], f["recurrence"], today)
             if ed is not None:
                 score += W_DATE * math.exp(-abs(ed - today) / 86400.0 / DATE_TAU_DAYS)
             out.append((score, f))

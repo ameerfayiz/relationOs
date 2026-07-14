@@ -1,0 +1,116 @@
+"""Intent classification: raw utterance -> what the user actually wants.
+
+Contract: classify(text) -> Intent. Two implementations behind one interface
+(invariant 6): RuleIntentClassifier (deterministic, offline, used by tests and
+provider=rule) and LLMIntentClassifier (production).
+
+Why this exists: the bot used to decide "is this a question?" with
+`text.rstrip().endswith("?")`. "Who is rashid" (no '?') fell through to the
+note path, and the extractor manufactured an open loop out of it — junk facts,
+permanently, in an append-only graph. Intent is a semantic judgement, so an LLM
+makes it; the caller (server -> bot) only routes on the result.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+# Kinds are a closed set: adding one means teaching every router about it.
+NOTE = "note"           # a statement of fact worth remembering
+QUESTION = "question"   # a query over the graph -> synthesis
+PHOTO = "photo"         # "show me a picture of X"
+CHITCHAT = "chitchat"   # greetings, thanks, nothing to store or answer
+CORRECTION = "correction"   # retracts something already stored -> supersede
+
+KINDS = {NOTE, QUESTION, PHOTO, CHITCHAT, CORRECTION}
+
+
+@dataclass
+class Intent:
+    kind: str
+    text: str                    # payload to act on (usually the original text)
+    person: str | None = None    # subject, when the kind names one (PHOTO)
+
+
+class RuleIntentClassifier:
+    """Deterministic fallback. No network — safe for tests and provider=rule."""
+
+    _PHOTO = re.compile(r"(?:photo|picture|pic|image)s?\s+of\s+(.+)", re.I)
+    _ASKS = ("who", "what", "when", "where", "why", "how", "which",
+             "is", "are", "was", "were", "do", "does", "did", "can",
+             "should", "tell me", "list", "show")
+    _CHITCHAT = {"hi", "hello", "hey", "yo", "thanks", "thank you", "ok", "okay",
+                 "cool", "nice", "good morning", "good night", "bye"}
+    _CORRECTS = ("actually", "sorry i meant", "sorry, i meant", "i meant",
+                 "no i meant", "correction", "not ", "that's wrong",
+                 "thats wrong", "i was wrong", "scratch that", "forget that")
+
+    def classify(self, text: str) -> Intent:
+        s = text.strip()
+        low = s.lower().rstrip("?.!")
+        if not low:
+            return Intent(CHITCHAT, s)
+        m = self._PHOTO.search(s)
+        if m and len(s) < 60:
+            return Intent(PHOTO, s, m.group(1).rstrip("?. "))
+        if low in self._CHITCHAT:
+            return Intent(CHITCHAT, s)
+        if s.endswith("?") or low.split()[0] in self._ASKS or low.startswith("tell me"):
+            return Intent(QUESTION, s)
+        # a correction retracts something already stored; check before NOTE
+        if any(low.startswith(c) or f", {c}" in low or f" {c}" in low
+               for c in self._CORRECTS):
+            return Intent(CORRECTION, s)
+        return Intent(NOTE, s)
+
+
+PROMPT = """Classify what the user wants. They are talking to a personal memory \
+assistant that stores facts about people they know.
+
+Message: "{text}"
+
+Kinds:
+- note: they are TELLING you something NEW to remember about a person
+  ("met Arjun yesterday", "Rashid is my flatmate", "Priya got promoted")
+- correction: they are FIXING something they told you before — it contradicts
+  or replaces stored information ("sorry I meant Voicestack, not Voicetech",
+  "actually his name is Ameer", "no, she works at Zoho now", "that's wrong").
+  A correction retracts; a note only adds. If it says a previous statement was
+  mistaken, or contrasts a right value against a wrong one, it is a correction.
+- question: they are ASKING about what you already know
+  ("who is rashid", "when did I last meet Arjun", "what does Priya do")
+  A question does NOT need a question mark.
+- photo: they want to see a stored picture ("show me a picture of Arjun")
+- chitchat: greeting, thanks, or anything with nothing to store and nothing to
+  answer ("hi", "thanks", "ok")
+
+person: the person named, for kind=photo. Otherwise null.
+
+Respond with ONLY this JSON, no markdown, no commentary:
+{{"kind":"note|correction|question|photo|chitchat","person":null}}"""
+
+
+class LLMIntentClassifier:
+    """Production classifier. Falls back to rules if the model misbehaves —
+    a bad classification must never take the pipeline down."""
+
+    def __init__(self, client, fallback=None):
+        self.client = client
+        self.fallback = fallback or RuleIntentClassifier()
+
+    def classify(self, text: str) -> Intent:
+        from .llm import clean_json
+        s = text.strip()
+        try:
+            j = json.loads(clean_json(
+                self.client.complete(PROMPT.format(text=s), max_tokens=100)))
+            kind = j.get("kind")
+            if kind not in KINDS:
+                raise ValueError(f"unknown kind: {kind!r}")
+            person = j.get("person") or None
+            if kind == PHOTO and not person:      # photo without a subject is unroutable
+                raise ValueError("photo intent without person")
+            return Intent(kind, s, person)
+        except Exception:                                          # noqa: BLE001
+            return self.fallback.classify(s)

@@ -41,21 +41,29 @@ class Resolution:
     p: float
 
 
-def _candidates(con: sqlite3.Connection, mention: str) -> list[int]:
-    """Blocking: phonetic-key equality OR any-alias JW >= 0.80."""
+def _candidates(con: sqlite3.Connection, mention: str, kind: str) -> list[int]:
+    """Blocking: phonetic-key equality OR any-alias JW >= 0.80, within one kind.
+
+    Kinds never cross-match (a person named Zoho is not the org Zoho), and the
+    reserved self row is excluded by kind: extractors emit the 'user' token for
+    the note-taker, never a mention that resolves here.
+    """
     key = phonetic_key(mention)
-    ids = {r["person_id"] for r in
-           con.execute("SELECT person_id FROM alias WHERE phonetic_key=?", (key,))}
-    for r in con.execute("SELECT person_id, name FROM alias"):
+    ids = {r["person_id"] for r in con.execute(
+        "SELECT a.person_id FROM alias a JOIN person p ON p.id=a.person_id "
+        "WHERE a.phonetic_key=? AND p.kind=?", (key, kind))}
+    for r in con.execute(
+            "SELECT a.person_id, a.name FROM alias a "
+            "JOIN person p ON p.id=a.person_id WHERE p.kind=?", (kind,)):
         if jellyfish.jaro_winkler_similarity(mention.lower(), r["name"].lower()) >= 0.80:
             ids.add(r["person_id"])
     return list(ids)
 
 
 def _ctx_score(con: sqlite3.Connection, person_id: int, note_vec: list[float]) -> float:
-    rows = con.execute(
+    rows = con.execute(                     # retracted facts must not shape identity
         "SELECT v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
-        "WHERE f.person_id=? LIMIT 200", (person_id,)).fetchall()
+        "WHERE f.person_id=? AND f.status='active' LIMIT 200", (person_id,)).fetchall()
     if not rows:
         return 0.0
     dim = len(note_vec)
@@ -69,11 +77,12 @@ def _ctx_score(con: sqlite3.Connection, person_id: int, note_vec: list[float]) -
     return max(0.0, embed.cosine(note_vec, centroid))
 
 
-def resolve(con: sqlite3.Connection, mention: str, note_text: str) -> Resolution:
+def resolve(con: sqlite3.Connection, mention: str, note_text: str,
+            kind: str = "person") -> Resolution:
     note_vec = embed.embed(note_text)
     best: tuple[float, int, float, float, float] | None = None  # (p, pid, sn, sp, sc)
 
-    for pid in _candidates(con, mention):
+    for pid in _candidates(con, mention, kind):
         s_name = max(
             jellyfish.jaro_winkler_similarity(mention.lower(), r["name"].lower())
             for r in con.execute("SELECT name FROM alias WHERE person_id=?", (pid,))
@@ -100,9 +109,10 @@ def resolve(con: sqlite3.Connection, mention: str, note_text: str) -> Resolution
     return Resolution(decision, best[1], best[0])
 
 
-def create_person(con: sqlite3.Connection, name: str) -> int:
+def create_person(con: sqlite3.Connection, name: str, kind: str = "person") -> int:
     cur = con.execute(
-        "INSERT INTO person(canonical_name, created_at) VALUES(?,?)", (name, now()))
+        "INSERT INTO person(canonical_name, kind, created_at) VALUES(?,?,?)",
+        (name, kind, now()))
     pid = cur.lastrowid
     add_alias(con, pid, name)
     return pid

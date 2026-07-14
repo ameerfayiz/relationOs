@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import json
 import sys
+import time
 
 from . import db
 from .engine import Engine
@@ -16,43 +18,97 @@ from .extract import RuleExtractor
 DB_PATH = "secondbrain.db"
 
 
+def render_path(con, path: list[tuple[str, bool, int]]) -> str:
+    """§11 PATH line: a traversal chain from the user outward.
+      PATH me -friend-> P3(Aravind) -member_of-> P7(BJP) <-leads- P9(Modiji)
+    Arrow direction preserves the stored edge direction ('<-parent-' reads
+    'previous node has this relation FROM the next node')."""
+    out = "PATH me"
+    for rel, fwd, node in path:
+        r = con.execute("SELECT canonical_name FROM person WHERE id=?",
+                        (node,)).fetchone()
+        name = r["canonical_name"] if r else "?"
+        arrow = f" -{rel}-> " if fwd else f" <-{rel}- "
+        out += f"{arrow}P{node}({name})"
+    return out
+
+
+def _col(row, name):
+    """Row column or None — tolerates rows selected without the column."""
+    return row[name] if name in row.keys() else None
+
+
 def event_suffix(f) -> str:
     """§11 date token: ' @yyyy-mm-dd' with optional ' hh:mm'. Empty if no date."""
     if not f["event_date"]:
         return ""
-    t = f["event_time"] if "event_time" in f.keys() else None
+    t = _col(f, "event_time")
     return f" @{f['event_date']}" + (f" {t}" if t else "")
 
 
+def edge_attr_suffix(e) -> str:
+    """§11 edge attrs token: ' {role=engineer since=2024}'. Empty if none."""
+    raw = _col(e, "attrs")
+    if not raw:
+        return ""
+    try:
+        attrs = json.loads(raw)
+    except (ValueError, TypeError):
+        return ""
+    return (" {" + " ".join(f"{k}={v}" for k, v in sorted(attrs.items())) + "}"
+            if attrs else "")
+
+
 def slice_person(eng: Engine, person: str, k: int = 15) -> str:
-    """Serialize the §11 line format: P-line + top-K facts + 1-hop edges.
-    A person known only through edges (zero facts) still gets a valid
-    slice — relationships are facts too."""
+    """Serialize the §11 line format for a person named by string.
+    Resolves the name, then defers to slice_person_id."""
     from . import er
     r = er.resolve(eng.con, person, person)
     if r.person_id is None:
         return f"(unknown person: {person})"
-    pid = r.person_id
-    items = eng.briefing(person, top=k)
+    return slice_person_id(eng, r.person_id, k)
+
+
+def slice_person_id(eng: Engine, pid: int, k: int = 15) -> str:
+    """Serialize the §11 line format: P-line + top-K facts + 1-hop edges.
+
+    Keyed by person id, never by name: with duplicate people sharing a name,
+    re-resolving a name picks one arbitrary fragment, so callers that already
+    know the id (synthesis) must not round-trip through ER again.
+    A person known only through edges (zero facts) still gets a valid
+    slice — relationships are facts too."""
+    items = eng.briefing_by_id(pid, top=k)
     con = eng.con
     p = con.execute("SELECT * FROM person WHERE id=?", (pid,)).fetchone()
     aliases = ",".join(r["name"] for r in con.execute(
         "SELECT name FROM alias WHERE person_id=? AND name<>?",
         (pid, p["canonical_name"])))
     lines = [f"P{pid} {p['canonical_name']}"
+             + (f" | k:{p['kind']}" if p["kind"] != "person" else "")
              + (f" | a:{aliases}" if aliases else "")
              + f" | i:{p['importance']:.1f}"]
     for _, f in items:
-        d = __import__("time").strftime("%y%m%d", __import__("time").localtime(f["created_at"]))
+        d = time.strftime("%y%m%d", time.localtime(f["created_at"]))
         line = f"F{f['id']} P{pid} {d} {f['category']} {f['text']}{event_suffix(f)}"
+        if _col(f, "recurrence") == "yearly":
+            line += " !yearly"
         if f["is_loop"]:
             line += " !loop"
         lines.append(line)
     for e in con.execute(
             "SELECT e.*, pa.canonical_name na, pb.canonical_name nb FROM edge e "
             "JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
-            "WHERE e.person_a=? OR e.person_b=?", (pid, pid)):
-        lines.append(f"E P{e['person_a']}({e['na']}) {e['relation']} P{e['person_b']}({e['nb']})")
+            "WHERE e.status='active' AND (e.person_a=? OR e.person_b=?)", (pid, pid)):
+        lines.append(f"E P{e['person_a']}({e['na']}) {e['relation']} "
+                     f"P{e['person_b']}({e['nb']}){edge_attr_suffix(e)}")
+    for c in con.execute("SELECT channel, value FROM contact WHERE person_id=? "
+                         "ORDER BY created_at DESC LIMIT 5", (pid,)):
+        lines.append(f"C P{pid} {c['channel']} {c['value']}")
+    for g in con.execute("SELECT item, direction, occasion, event_date FROM gift "
+                         "WHERE person_id=? ORDER BY created_at DESC LIMIT 8", (pid,)):
+        lines.append(f"G P{pid} {g['direction']} {g['item']}"
+                     + (f" ({g['occasion']})" if g["occasion"] else "")
+                     + (f" @{g['event_date']}" if g["event_date"] else ""))
     return "\n".join(lines)
 
 

@@ -10,10 +10,15 @@ moves.
 
 Dictation grammar the mock understands (one clause per ';'):
   "person: Arjun"                          -> subject of following clauses
+  "org: Zoho" / "place: Kochi" /
+  "event: park meetup" / "group: gym crew" -> non-person entity (also subject)
   "alias: AJ"                              -> extra alias for subject
   "fam|wrk|hea|int|pre|evt: <text>"        -> fact for subject
+     [@yyyy-mm-dd[ hh:mm]] [!yearly]          date/time + yearly recurrence
   "loop: <text> [@yyyy-mm-dd[ hh:mm]]"     -> open loop
-  "edge: <name> <relation> <name>"         -> relationship
+  "edge: <name> <relation> <name>"         -> typed relationship ('user' = self)
+  "contact: <channel> <value>"             -> subject's contact channel
+  "gift: <item> [@yyyy-mm-dd]"             -> gift given to subject
 A real LLM replaces this grammar with free-form speech.
 """
 from __future__ import annotations
@@ -21,6 +26,20 @@ from __future__ import annotations
 import datetime as _dt
 import re
 from dataclasses import dataclass, field
+
+# Extractors may emit these; 'self' is reserved. 'event' = a gathering as a
+# node (attendees are edges); 'group' = a named circle ("the gym crew") — only
+# when the note NAMES one, never derived.
+KINDS = {"person", "org", "place", "event", "group"}
+
+EDGE_ATTRS = {"role", "since", "date"}      # whitelisted edge attribute keys
+CHANNELS = {"phone", "email", "handle"}     # contact channels; else 'other'
+
+
+@dataclass
+class EntityOut:
+    mention: str
+    kind: str = "person"
 
 
 @dataclass
@@ -31,17 +50,96 @@ class FactOut:
     event_date: str | None = None
     is_loop: bool = False
     event_time: str | None = None
+    recurrence: str | None = None       # 'yearly' | None (birthdays, anniversaries)
+
+
+@dataclass
+class EdgeOut:
+    a: str
+    relation: str
+    b: str
+    attrs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class ContactOut:
+    person: str
+    channel: str        # phone | email | handle | other
+    value: str
+
+
+@dataclass
+class GiftOut:
+    person: str
+    item: str
+    direction: str = "given"            # given (by user) | received
+    occasion: str | None = None
+    event_date: str | None = None
 
 
 @dataclass
 class Extraction:
-    people: list[str] = field(default_factory=list)
+    entities: list[EntityOut] = field(default_factory=list)
     aliases: dict[str, list[str]] = field(default_factory=dict)
     facts: list[FactOut] = field(default_factory=list)
-    edges: list[tuple[str, str, str]] = field(default_factory=list)
+    edges: list[EdgeOut] = field(default_factory=list)
+    contacts: list[ContactOut] = field(default_factory=list)
+    gifts: list[GiftOut] = field(default_factory=list)
+
+
+def clean_edge_attrs(raw) -> dict[str, str]:
+    """Boundary guard for edge attributes: whitelisted keys, string values,
+    length-capped. Model output never reaches storage unfiltered."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: str(v)[:80] for k, v in raw.items()
+            if k in EDGE_ATTRS and v is not None and str(v).strip()}
+
+
+# ---- relation vocabulary ----
+# Traversal breaks if 'dad', 'father' and 'father of' are three different
+# relations. Extractor output is normalized to this canonical set; unknown
+# relations are kept (lowercased, underscored) — still traversable, just not
+# canonical. Direction convention: "a <relation> b" reads left to right
+# ("A parent B" = A is B's parent; "A works_at B" = A works at org B).
+RELATIONS = {
+    "parent": {"father", "mother", "dad", "mom", "mum", "papa", "parent_of"},
+    "child": {"son", "daughter", "child_of", "kid"},
+    "spouse": {"wife", "husband", "married_to", "partner"},
+    "sibling": {"brother", "sister", "sibling_of"},
+    "friend": {"friend_of", "buddy", "pal", "bestie", "best_friend"},
+    "flatmate": {"roommate", "housemate"},
+    "colleague": {"coworker", "workmate", "works_with", "colleague_of"},
+    "knows": {"acquaintance", "contact", "knows_of", "met", "friends_with"},
+    "works_at": {"employee_of", "employed_by", "works_for", "job_at", "staff_of"},
+    "studied_at": {"studies_at", "student_of", "student_at", "alumnus_of",
+                   "graduated_from"},
+    "member_of": {"part_of", "belongs_to", "worker_of", "volunteer_of",
+                  "activist_of"},
+    "leads": {"leader_of", "head_of", "ceo_of", "founder_of", "president_of",
+              "mla_of", "represents"},
+    "located_in": {"based_in", "lives_in", "from"},
+}
+_REL_LOOKUP = {syn: canon for canon, syns in RELATIONS.items() for syn in syns}
+_REL_LOOKUP.update({canon: canon for canon in RELATIONS})
+
+
+def normalize_relation(rel: str) -> str:
+    key = re.sub(r"[^a-z]+", "_", rel.strip().lower()).strip("_")
+    return _REL_LOOKUP.get(key, key)
 
 
 _CATS = {"fam", "wrk", "hea", "int", "pre", "evt"}
+
+# The note-taker is not a node in their own graph. An extractor that emits
+# "speaker"/"I" as a person creates a self-person that every later note tries to
+# merge against. Filtered engine-side so the guard holds for any extractor.
+_SELF = {"i", "me", "my", "myself", "we", "us", "our",
+         "speaker", "the speaker", "user", "the user", "narrator"}
+
+
+def is_self_mention(mention: str) -> bool:
+    return mention.strip().strip(".,'\"").lower() in _SELF
 
 # Grammar/model date token: ISO date, optionally followed by a time.
 _DATE = re.compile(r"@(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?")
@@ -80,6 +178,36 @@ def normalize_event(date_raw, time_raw=None) -> tuple[str | None, str | None]:
     return date_out, (time_out if date_out else None)
 
 
+_WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+             "Saturday", "Sunday"]
+
+
+def date_anchors(note_ts: float) -> str:
+    """Pre-computed calendar for the extraction prompt.
+
+    LLMs cannot reliably do day-of-week arithmetic: asked for "last Monday" on
+    a Tuesday, a model will happily return the previous Tuesday. So we never ask
+    it to compute a date — we compute every anchor here and let the model do the
+    one thing it is good at, mapping a phrase onto a listed value.
+
+    "last <weekday>" = the most recent <weekday> strictly before the note date.
+    """
+    today = _dt.date.fromtimestamp(note_ts)
+    iso = _dt.date.isoformat
+
+    def shift(days: int) -> str:
+        return iso(today + _dt.timedelta(days=days))
+
+    lines = [f"today={iso(today)} ({_WEEKDAYS[today.weekday()]})",
+             f"yesterday={shift(-1)}, tomorrow={shift(1)}"]
+    for i, name in enumerate(_WEEKDAYS):
+        back = (today.weekday() - i) % 7 or 7      # strictly before today
+        fwd = (i - today.weekday()) % 7 or 7       # strictly after today
+        lines.append(f"last {name}={shift(-back)}, next {name}={shift(fwd)}")
+    lines.append(f"last week={shift(-7)}, next week={shift(7)}")
+    return "\n".join(lines)
+
+
 def _parse_time(s: str) -> str | None:
     """'4pm' | '4:30 PM' | '16:00' | '16:00:00' -> 'HH:MM'. Else None."""
     if not s:
@@ -105,16 +233,28 @@ class RuleExtractor:
         for clause in [c.strip() for c in transcript.split(";") if c.strip()]:
             head, _, body = clause.partition(":")
             head, body = head.strip().lower(), body.strip()
-            if head == "person":
+            if head in KINDS:
                 subject = body
-                if body not in out.people:
-                    out.people.append(body)
+                if body not in [e.mention for e in out.entities]:
+                    out.entities.append(EntityOut(body, head))
             elif head == "alias" and subject:
                 out.aliases.setdefault(subject, []).append(body)
             elif head == "edge":
                 parts = body.split()
                 if len(parts) >= 3:
-                    out.edges.append((parts[0], parts[1], " ".join(parts[2:])))
+                    out.edges.append(EdgeOut(parts[0], normalize_relation(parts[1]),
+                                             " ".join(parts[2:])))
+            elif head == "contact" and subject:
+                ch, _, val = body.partition(" ")
+                if val.strip():
+                    out.contacts.append(ContactOut(
+                        subject, ch.lower() if ch.lower() in CHANNELS else "other",
+                        val.strip()))
+            elif head == "gift" and subject:
+                m = _DATE.search(body)
+                date, _ = normalize_event(*(m.groups() if m else (None, None)))
+                out.gifts.append(GiftOut(subject, _DATE.sub("", body).strip(),
+                                         event_date=date))
             elif head == "loop" and subject:
                 out.facts.append(self._fact(subject, body, "evt", is_loop=True))
             elif head in _CATS and subject:
@@ -123,7 +263,10 @@ class RuleExtractor:
 
     @staticmethod
     def _fact(subject: str, body: str, category: str, is_loop: bool = False) -> FactOut:
+        recur = "yearly" if "!yearly" in body else None
+        body = body.replace("!yearly", "")
         m = _DATE.search(body)
         date, time_ = normalize_event(*(m.groups() if m else (None, None)))
         return FactOut(subject, _DATE.sub("", body).strip(), category,
-                       date, is_loop=is_loop, event_time=time_)
+                       date, is_loop=is_loop, event_time=time_,
+                       recurrence=recur if date else None)

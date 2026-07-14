@@ -85,6 +85,23 @@ def build_transcriber(cfg: Config):
     return GroqTranscriber(api_key=cfg.llm.groq_api_key, model=cfg.stt.model)
 
 
+def build_corrector(cfg: Config, eng, synthesizer=None):
+    """Corrector factory. 'rule' = deterministic supersession, no network."""
+    from .correct import LLMCorrector, RuleCorrector
+    client = build_llm(cfg)
+    if client is None or synthesizer is None:
+        return RuleCorrector(eng)
+    return LLMCorrector(eng, client, synthesizer)
+
+
+def build_intent_classifier(cfg: Config):
+    """Intent classifier factory. 'rule' needs no network/key; the LLM
+    classifier falls back to the rule one when the model misbehaves."""
+    from .intent import LLMIntentClassifier, RuleIntentClassifier
+    client = build_llm(cfg)
+    return RuleIntentClassifier() if client is None else LLMIntentClassifier(client)
+
+
 def build_llm(cfg: Config):
     """LLMClient for synthesis, or None when provider is 'rule' (no LLM)."""
     if cfg.llm.provider == "rule":

@@ -15,7 +15,8 @@ import time
 
 import jellyfish
 
-from .cli import event_suffix, slice_person
+from .cli import event_suffix, render_path, slice_person_id
+from .db import SELF_ID
 from .engine import Engine
 from .llm import LLMClient
 
@@ -25,8 +26,16 @@ have saved about people they know.
 Today's date: {date}
 
 Facts (line format: F<id> P<person_id> <yymmdd saved> <category> <text> \
-[@event-date] [!loop = open follow-up]; categories: fam=family wrk=work \
-hea=health int=interest pre=preference evt=event; E lines are relationships):
+[@event-date] [!yearly = repeats every year, e.g. birthdays] [!loop = open \
+follow-up]; categories: fam=family wrk=work hea=health int=interest \
+pre=preference evt=event; k:org/place/event/group = the entity's kind when \
+not a person. E lines are relationships, read left to right ("A parent B" = \
+A is B's parent), with optional {{role=... since=... date=...}} attributes. \
+PATH lines are connection chains from the user ("me") through people they \
+know; use them to explain how the user can reach someone or who they know \
+at an organization. C lines are contact details the user was given. G lines \
+are the gift log — "given" means the user gave it, so never suggest \
+re-gifting a given item):
 
 {context}
 
@@ -35,8 +44,13 @@ Question: {question}
 Rules:
 - Ground every claim in the facts above; never invent details.
 - Reason across facts when useful (interests + upcoming events + family).
-- If the facts are insufficient, say so briefly and answer with what's there.
-- Be concise: 2-4 sentences, no preamble, no markdown.
+- Answer in 1-2 short sentences. Lead with the answer itself.
+- Speak plainly, as a friend recalling something. The line format is internal
+  scaffolding: never mention fact ids, person ids, categories, or when a fact
+  was saved, and never say "the facts"/"the records"/"it is noted that".
+- No preamble ("Based on..."), no restating the question, no markdown.
+- If you don't know, say so in one sentence and stop. Do not pad, and do not
+  explain what you do have unless it actually bears on the question.
 
 Answer:"""
 
@@ -50,8 +64,13 @@ class Synthesizer:
         self.client = client
 
     # ---- person detection ----
-    def detect_people(self, question: str) -> list[str]:
-        """Canonical names of people mentioned in the question.
+    def detect_people(self, question: str) -> list[tuple[int, str]]:
+        """(person_id, canonical_name) for people mentioned in the question.
+
+        Ids, not names: names are not unique (duplicate people awaiting a merge
+        share one), so slicing by name would re-resolve to one arbitrary
+        fragment and silently drop the others.
+
         Word-level match against the alias table: exact (case-insensitive),
         JW >= 0.93, or JW >= 0.85 combined with a phonetic match
         ('arjoon' -> Arjun: JW 0.88 + Metaphone ARJN==ARJN)."""
@@ -60,7 +79,8 @@ class Synthesizer:
         hits: dict[int, str] = {}
         for r in self.eng.con.execute(
                 "SELECT a.person_id, a.name, a.phonetic_key, p.canonical_name "
-                "FROM alias a JOIN person p ON p.id = a.person_id"):
+                "FROM alias a JOIN person p ON p.id = a.person_id "
+                "WHERE p.kind != 'self'"):
             alias = r["name"].lower()
             def near(w: str) -> bool:
                 jw = jellyfish.jaro_winkler_similarity(alias, w)
@@ -68,7 +88,7 @@ class Synthesizer:
                                       and phonetic_key(w) == r["phonetic_key"])
             if alias in words or any(near(w) for w in words):
                 hits[r["person_id"]] = r["canonical_name"]
-        return list(hits.values())[:MAX_PEOPLE]
+        return list(hits.items())[:MAX_PEOPLE]
 
     # ---- context assembly ----
     def _same_moment(self, people_slices: str, pids: list[int]) -> str:
@@ -92,14 +112,30 @@ class Synthesizer:
         return ("\n# recorded in the same note (same moment):\n"
                 + "\n".join(lines)) if lines else ""
 
-    def context(self, question: str, people: list[str]) -> str:
+    def _graph_lines(self, pids: list[int], already: str) -> str:
+        """Traversal context: the 2-hop edge neighborhood of every detected
+        entity, plus connection chains from the user (SELF) to each. This is
+        what turns 'whom do I know from Zoho' and 'how do I reach X' into
+        graph questions instead of text-search questions. Deterministic BFS;
+        the LLM only reads the result."""
+        lines: list[str] = []
+        for e in self.eng.edges_within(pids, depth=2):
+            line = (f"E P{e['person_a']}({e['na']}) {e['relation']} "
+                    f"P{e['person_b']}({e['nb']})")
+            if line not in already and line not in lines:
+                lines.append(line)
+        for pid in pids:
+            for path in self.eng.paths(SELF_ID, pid):
+                lines.append(render_path(self.eng.con, path))
+        return ("\n# graph neighborhood and connection chains:\n"
+                + "\n".join(lines)) if lines else ""
+
+    def context(self, question: str, people: list[tuple[int, str]]) -> str:
         if people:
-            slices = "\n\n".join(slice_person(self.eng, p) for p in people)
-            pids = [r["id"] for r in self.eng.con.execute(
-                "SELECT p.id FROM person p JOIN alias a ON a.person_id=p.id "
-                "WHERE p.canonical_name IN (%s) GROUP BY p.id"
-                % ",".join("?" * len(people)), people)]
-            return slices + self._same_moment(slices, pids)
+            pids = [pid for pid, _ in people]
+            slices = "\n\n".join(slice_person_id(self.eng, pid) for pid in pids)
+            return (slices + self._graph_lines(pids, slices)
+                    + self._same_moment(slices, pids))
         rows = self.eng.ask(question, top=GLOBAL_TOP_K)
         lines = [
             f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
@@ -112,7 +148,8 @@ class Synthesizer:
                     f"SELECT e.relation, pa.canonical_name na, pb.canonical_name nb "
                     f"FROM edge e JOIN person pa ON pa.id=e.person_a "
                     f"JOIN person pb ON pb.id=e.person_b "
-                    f"WHERE e.person_a IN ({ph}) OR e.person_b IN ({ph})",
+                    f"WHERE e.status='active' "
+                    f"AND (e.person_a IN ({ph}) OR e.person_b IN ({ph}))",
                     (*pids, *pids)):
                 lines.append(f"E {e['na']} {e['relation']} {e['nb']}")
         return "\n".join(dict.fromkeys(lines)) or "(no matching facts)"
@@ -124,5 +161,5 @@ class Synthesizer:
         prompt = PROMPT.format(date=time.strftime("%Y-%m-%d"),
                                context=ctx, question=question)
         return {"answer": self.client.complete(prompt, temperature=0.3),
-                "people": people,
+                "people": [name for _, name in people],
                 "context": ctx}
