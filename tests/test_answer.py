@@ -203,3 +203,37 @@ def test_same_moment_enrichment():
     ctx = s.context("when did i meet aravind for the last time?", people)
     assert "met at the park" in ctx and "@2026-07-14" in ctx
     assert "same moment" in ctx and "[Disha]" in ctx      # sibling fact included
+
+
+def test_same_moment_from_edge_self_meeting():
+    """SELF-owned dated meeting + same-note edge to Aravind must appear in
+    Aravind's context — the fact never hangs on Aravind, only the edge does."""
+    e = make_engine()
+    e.ingest("person: user; evt: went to hotel with Aravind @2026-07-15 04:00; "
+             "person: Aravind; edge: user knows Aravind")
+    s = synth(e)
+    people = s.detect_people("when did i last meet Aravind?")
+    assert names(people) == ["Aravind"]
+    ctx = s.context("when did i last meet Aravind?", people)
+    assert "same moment" in ctx
+    assert "[me]" in ctx and "went to hotel with Aravind" in ctx
+    assert "@2026-07-15 04:00" in ctx
+
+
+def test_same_moment_from_edge_place_coattendance():
+    """Riswan fact on a later note + edge to beach must appear when asking
+    about the place — beach itself has no fact from that note."""
+    e = make_engine()
+    e.ingest("place: beach; person: Aravind; "
+             "evt: went to beach with user @2026-07-14; "
+             "edge: Aravind knows beach; edge: user knows beach")
+    e.ingest("place: beach; person: Riswan; "
+             "evt: was with us at the beach @2026-07-14; "
+             "edge: Riswan located_in beach")
+    s = synth(e)
+    people = s.detect_people("Who was with me Yesterday at beach")
+    assert names(people) == ["beach"]
+    ctx = s.context("Who was with me Yesterday at beach", people)
+    assert "same moment" in ctx
+    assert "[Riswan]" in ctx and "was with us at the beach" in ctx
+    assert "@2026-07-14" in ctx

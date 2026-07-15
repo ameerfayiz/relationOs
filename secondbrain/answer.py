@@ -96,22 +96,45 @@ class Synthesizer:
 
     # ---- context assembly ----
     def _same_moment(self, people_slices: str, pids: list[int]) -> str:
-        """Facts recorded in the same notes as the sliced people's facts —
-        reconstructs the full moment ('with Disha') via source_note_id."""
+        """Facts recorded in the same notes as the sliced entities' facts or
+        edges — reconstructs the full moment via source_note_id.
+
+        Fact-only seeding misses meetings that hang on SELF (or a co-attendee)
+        while the queried person/place only has an edge from that note: hotel
+        on me + me→Aravind, or Riswan at beach + Riswan→beach."""
         if not pids:
             return ""
         ph = ",".join("?" * len(pids))
+        tid = self.eng.tenant_id
+        note_ids = {
+            r["source_note_id"]
+            for r in self.eng.con.execute(
+                f"SELECT source_note_id FROM fact "
+                f"WHERE tenant_id=? AND person_id IN ({ph}) "
+                f"AND status='active' AND source_note_id IS NOT NULL",
+                (tid, *pids))
+        }
+        note_ids |= {
+            r["source_note_id"]
+            for r in self.eng.con.execute(
+                f"SELECT source_note_id FROM edge "
+                f"WHERE tenant_id=? AND status='active' "
+                f"AND source_note_id IS NOT NULL "
+                f"AND (person_a IN ({ph}) OR person_b IN ({ph}))",
+                (tid, *pids, *pids))
+        }
+        if not note_ids:
+            return ""
+        nh = ",".join("?" * len(note_ids))
         rows = self.eng.con.execute(
-            f"SELECT DISTINCT f2.id, f2.category, f2.text, f2.event_date, "
-            f"f2.event_time, p.canonical_name FROM fact f1 "
-            f"JOIN fact f2 ON f2.source_note_id = f1.source_note_id "
-            f"AND f2.tenant_id = f1.tenant_id "
-            f"AND f2.person_id NOT IN ({ph}) "
-            f"JOIN person p ON p.id = f2.person_id "
-            f"WHERE f1.tenant_id=? AND f1.person_id IN ({ph}) "
-            f"AND f2.status='active' "
+            f"SELECT DISTINCT f.id, f.category, f.text, f.event_date, "
+            f"f.event_time, p.canonical_name FROM fact f "
+            f"JOIN person p ON p.id = f.person_id "
+            f"WHERE f.tenant_id=? AND f.status='active' "
+            f"AND f.source_note_id IN ({nh}) "
+            f"AND f.person_id NOT IN ({ph}) "
             f"LIMIT 10",
-            (*pids, self.eng.tenant_id, *pids)).fetchall()
+            (tid, *note_ids, *pids)).fetchall()
         lines = [f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
                  + event_suffix(r)
                  for r in rows
