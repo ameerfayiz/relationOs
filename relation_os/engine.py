@@ -158,6 +158,26 @@ class Engine:
             self.con.execute(
                 "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",
                 (fid, self.tenant_id, embed.to_blob(embed.embed(f.text))))
+            # A fact has one compatibility primary subject plus zero or more
+            # additional participants. The primary is recorded here too, so a
+            # fresh database has one uniform participant representation without
+            # rewriting old fact rows.
+            self.con.execute(
+                "INSERT INTO fact_participant(tenant_id,fact_id,person_id,role,"
+                "source_note_id,created_at) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, fid, pid, "subject", note_id, ts))
+            participant_ids = {pid}
+            for participant in f.participants:
+                participant_id = self._fact_participant_endpoint(
+                    participant.person, pid_of, transcript, bindings)
+                if participant_id in participant_ids:
+                    continue
+                participant_ids.add(participant_id)
+                self.con.execute(
+                    "INSERT INTO fact_participant(tenant_id,fact_id,person_id,role,"
+                    "source_note_id,created_at) VALUES(?,?,?,?,?,?)",
+                    (self.tenant_id, fid, participant_id, participant.role,
+                     note_id, ts))
 
         for e in ext.edges:
             pa = self._edge_endpoint(e.a, pid_of, transcript, bindings)
@@ -214,6 +234,12 @@ class Engine:
         if mention in pid_of:
             return pid_of[mention]
         return self._resolve_or_create(mention, transcript)
+
+    def _fact_participant_endpoint(self, mention: str, pid_of: dict[str, int],
+                                   transcript: str,
+                                   bindings: dict[str, int] | None = None) -> int:
+        """Resolve a shared-fact participant using the same guards as edges."""
+        return self._edge_endpoint(mention, pid_of, transcript, bindings)
 
     def _resolve_or_create(self, mention: str, ctx: str, kind: str = "person") -> int:
         r = er.resolve(self.con, mention, ctx, kind, self.tenant_id)
@@ -306,6 +332,7 @@ class Engine:
     def _extraction_references(self, ext: Extraction) -> list[tuple[str, str]]:
         refs: list[tuple[str, str]] = [(e.mention, e.kind) for e in ext.entities]
         refs += [(f.person, "person") for f in ext.facts]
+        refs += [(p.person, "person") for f in ext.facts for p in f.participants]
         refs += [(e.a, "person") for e in ext.edges]
         refs += [(e.b, "person") for e in ext.edges]
         refs += [(c.person, "person") for c in ext.contacts]
@@ -315,11 +342,42 @@ class Engine:
                 if m and self._reference_key(m) not in seen
                 and not seen.add(self._reference_key(m))]
 
+    def _add_inferred_shared_participants(self, ext: Extraction,
+                                          bindings: dict[str, int]) -> None:
+        """Turn an omitted relationship participant into a resolvable reference.
+
+        "Abhijith married on June 23" is a relationship assertion but does not
+        name the spouse. If the graph already has one or more active spouse
+        candidates, add the contextual reference "Abhijith's spouse". The
+        normal reference flow then binds the sole candidate or asks the user to
+        choose among several. No candidate means no inference — especially
+        important for former relationships and incomplete graphs.
+        """
+        from .extract import FactParticipantOut
+
+        for fact in ext.facts:
+            if fact.participants or not fact.relation:
+                continue
+            if is_self_mention(fact.person):
+                primary_ids = [self.self_id]
+            else:
+                bound = bindings.get(self._reference_key(fact.person))
+                primary_ids = [bound] if bound is not None else self._exact_candidates(
+                    fact.person)
+            if len(primary_ids) != 1:
+                continue
+            related = self._walk_related(primary_ids[0], fact.relation, "either")
+            if related:
+                fact.participants.append(FactParticipantOut(
+                    f"{fact.person}'s {fact.relation.replace('_', ' ')}",
+                    fact.relation))
+
     def _analyze_references(self, transcript: str, bindings: dict[str, int],
                             ts: float) -> tuple[Extraction, str | None, list[int], dict[str, int]]:
         """Extract once, bind unique role references, return first ambiguity."""
         ext = self.extractor.extract(transcript, ts)
         bindings = dict(bindings)
+        self._add_inferred_shared_participants(ext, bindings)
         for mention, kind in self._extraction_references(ext):
             key = self._reference_key(mention)
             if key in bindings or is_self_mention(mention):
@@ -454,8 +512,11 @@ class Engine:
 
     def active_facts(self, person_id: int) -> list[sqlite3.Row]:
         return self.con.execute(
-            "SELECT * FROM fact WHERE tenant_id=? AND person_id=? AND status='active' "
-            "ORDER BY created_at DESC", (self.tenant_id, person_id)).fetchall()
+            "SELECT f.* FROM fact f WHERE f.tenant_id=? AND f.status='active' "
+            "AND (f.person_id=? OR EXISTS ("
+            "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
+            "AND fp.fact_id=f.id AND fp.person_id=?)) ORDER BY f.created_at DESC",
+            (self.tenant_id, person_id, person_id)).fetchall()
 
     # ---------------- graph traversal ----------------
     def _adjacency(self) -> dict[int, list[tuple[int, str, bool]]]:
@@ -577,6 +638,11 @@ class Engine:
         tid = self.tenant_id
         c.execute("UPDATE fact SET person_id=? WHERE person_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
+        c.execute("UPDATE OR IGNORE fact_participant SET person_id=? "
+                  "WHERE person_id=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("DELETE FROM fact_participant WHERE person_id=? AND tenant_id=?",
+                  (dup_id, tid))
         c.execute("UPDATE OR IGNORE contact SET person_id=? WHERE person_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM contact WHERE person_id=? AND tenant_id=?", (dup_id, tid))
@@ -638,8 +704,11 @@ class Engine:
         if person:
             r = er.resolve(self.con, person, query, tenant_id=self.tenant_id)
             pid = r.person_id
-        pfilter = "AND f.person_id=?" if pid else ""
-        pargs = (self.tenant_id, *( (pid,) if pid else () ))
+        pfilter = (
+            "AND (f.person_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
+            "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.person_id=?))"
+            if pid else "")
+        pargs = (self.tenant_id, *((pid, pid) if pid else ()))
 
         # Retriever 1: BM25 via FTS5
         fts_q = " OR ".join(t for t in query.lower().split() if t.isalnum()) or query
@@ -694,8 +763,10 @@ class Engine:
         out = []
         for f in self.con.execute(
                 "SELECT f.*, p.canonical_name FROM fact f JOIN person p ON p.id=f.person_id "
-                "WHERE f.tenant_id=? AND f.person_id=? AND f.status='active'",
-                (self.tenant_id, person_id)):
+                "WHERE f.tenant_id=? AND f.status='active' AND "
+                "(f.person_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
+                "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.person_id=?))",
+                (self.tenant_id, person_id, person_id)):
             dt_days = max(0.0, (today - f["created_at"]) / 86400.0)
             score = W_LOOP * f["is_loop"] + W_REC * math.exp(-LAMBDA * dt_days) + W_IMP * imp
             ed = _event_epoch(f["event_date"], f["recurrence"], today)

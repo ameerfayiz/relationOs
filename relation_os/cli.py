@@ -58,6 +58,23 @@ def event_suffix(f) -> str:
     return f" @{f['event_date']}" + (f" {t}" if t else "")
 
 
+def shared_participants_suffix(eng: Engine, fact_id: int) -> str:
+    """Serialize non-primary shared-fact participants for synthesis context."""
+    rows = eng.con.execute(
+        "SELECT p.id, p.canonical_name, fp.role FROM fact_participant fp "
+        "JOIN fact f ON f.id=fp.fact_id JOIN person p ON p.id=fp.person_id "
+        "WHERE fp.tenant_id=? AND fp.fact_id=? AND fp.person_id!=f.person_id "
+        "ORDER BY p.id",
+        (eng.tenant_id, fact_id)).fetchall()
+    if not rows:
+        return ""
+    people = ", ".join(
+        f"P{r['id']}({r['canonical_name']})"
+        + (f" as {r['role']}" if r["role"] else "")
+        for r in rows)
+    return f" | shared with:{people}"
+
+
 def edge_attr_suffix(e) -> str:
     """§11 edge attrs token: ' {role=engineer since=2024}'. Empty if none."""
     raw = _col(e, "attrs")
@@ -105,7 +122,8 @@ def slice_person_id(eng: Engine, pid: int, k: int = 15) -> str:
              + f" | i:{p['importance']:.1f}"]
     for _, f in items:
         d = time.strftime("%y%m%d", time.localtime(f["created_at"]))
-        line = f"F{f['id']} P{pid} {d} {f['category']} {f['text']}{event_suffix(f)}"
+        line = (f"F{f['id']} P{f['person_id']} {d} {f['category']} "
+                f"{f['text']}{event_suffix(f)}{shared_participants_suffix(eng, f['id'])}")
         if _col(f, "recurrence") == "yearly":
             line += " !yearly"
         if f["is_loop"]:

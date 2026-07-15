@@ -14,9 +14,9 @@ import json
 import re
 
 from .extract import (CHANNELS, KINDS, RELATIONS, ContactOut, EdgeOut,
-                      EntityOut, Extraction, FactOut, GiftOut,
+                      EntityOut, Extraction, FactOut, FactParticipantOut, GiftOut,
                       clean_edge_attrs, date_anchors, normalize_event,
-                      role_relation)
+                      normalize_relation, role_relation)
 from .llm import DEFAULT_MODEL, LLMClient, clean_json
 
 PROMPT = """Extract entities, facts and relationships from this spoken note into JSON.
@@ -60,7 +60,15 @@ Rules:
   Route connections matter: "Aravind is a BJP worker" = edge member_of;
   "his father knows MLA Krishnan" = entity for the father + edge knows.
 - One fact per atomic claim; fold sentiment into fact text. Facts attach to the
-  entity they describe (including "user" for the note-taker).
+  entity they describe (including "user" for the note-taker). For a claim or
+  event shared by multiple named entities, put every OTHER named entity in
+  participants with a short role when known: "Abhijith married Archana on
+  June 23, 2025" = person=Abhijith, participants=[{{"person":"Archana",
+  "role":"spouse"}}], relation="spouse". This makes the one dated fact visible
+  from either person's memory. Do not invent an unnamed participant.
+- relation: a normalized relationship asserted by the fact (for example
+  "spouse" for a marriage date), otherwise null. Use it only when the fact
+  truly concerns that relationship; ordinary shared events need null.
 - recurrence: "yearly" on facts that repeat every year (birthday, anniversary,
   death anniversary) — the date still goes in event_date. Otherwise null.
 - contacts: contact details SHARED ABOUT OTHERS (phone/email/handle).
@@ -79,7 +87,7 @@ Rules:
 - open_loops: things to ask/do later (follow-ups on future events, promises made).
 - Respond with ONLY this JSON, no markdown, no commentary:
 {{"entities":[{{"mention":"Name","kind":"person","aliases":[]}}],
-"facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null}}],
+ "facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null,"participants":[{{"person":"Other Name","role":"spouse"}}],"relation":null}}],
 "open_loops":[{{"person":"Name","text":"ask about ...","event_date":null,"event_time":null}}],
 "edges":[{{"a":"Name","relation":"spouse","b":"Name","attrs":null}}],
 "contacts":[{{"person":"Name","channel":"phone","value":"..."}}],
@@ -176,5 +184,24 @@ class LLMExtractor:
     def _fact(j: dict, category: str, is_loop: bool = False) -> FactOut:
         date, time_ = normalize_event(j.get("event_date"), j.get("event_time"))
         recur = "yearly" if (j.get("recurrence") == "yearly" and date) else None
+        participants = []
+        for p in j.get("participants") or []:
+            if isinstance(p, str):
+                name, role = p.strip(), None
+            elif isinstance(p, dict):
+                name, role = str(p.get("person", "")).strip(), p.get("role")
+            else:
+                continue
+            if name:
+                participants.append(FactParticipantOut(
+                    name, str(role).strip()[:80] if role is not None else None))
+        relation = j.get("relation")
+        relation = normalize_relation(str(relation)) if relation else None
+        # A marriage date is unambiguously a spouse-related fact even when a
+        # provider omitted the optional relation field. This permits a known
+        # spouse reference to be confirmed/resolved by the engine.
+        if relation is None and category == "fam" and "married" in str(j.get("text", "")).lower():
+            relation = "spouse"
         return FactOut(j["person"], j["text"], category, date,
-                       is_loop=is_loop, event_time=time_, recurrence=recur)
+                       is_loop=is_loop, event_time=time_, recurrence=recur,
+                       participants=participants, relation=relation)

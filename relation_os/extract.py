@@ -15,6 +15,7 @@ Dictation grammar the mock understands (one clause per ';'):
   "alias: AJ"                              -> extra alias for subject
   "fam|wrk|hea|int|pre|evt: <text>"        -> fact for subject
      [@yyyy-mm-dd[ hh:mm]] [!yearly]          date/time + yearly recurrence
+     [" | with: Name (role), Other Name"]     shared-event participants
   "loop: <text> [@yyyy-mm-dd[ hh:mm]]"     -> open loop
   "edge: <name> <relation> <name>"         -> typed relationship ('user' = self)
   "contact: <channel> <value>"             -> subject's contact channel
@@ -51,6 +52,20 @@ class FactOut:
     is_loop: bool = False
     event_time: str | None = None
     recurrence: str | None = None       # 'yearly' | None (birthdays, anniversaries)
+    # Other graph entities that took part in this same claim/event.  The
+    # primary `person` remains for back-compatibility and is also persisted as
+    # a participant by Engine.ingest.
+    participants: list["FactParticipantOut"] = field(default_factory=list)
+    # Relationship asserted by a shared fact ("married on …" -> spouse).  It
+    # lets the engine resolve an omitted participant through a known graph
+    # relationship, asking the user whenever that reference is ambiguous.
+    relation: str | None = None
+
+
+@dataclass
+class FactParticipantOut:
+    person: str
+    role: str | None = None
 
 
 @dataclass
@@ -196,6 +211,10 @@ def is_self_mention(mention: str) -> bool:
 
 # Grammar/model date token: ISO date, optionally followed by a time.
 _DATE = re.compile(r"@(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?")
+_PARTICIPANTS = re.compile(r"\s*\|\s*with:\s*(.+)$", re.I)
+_PARTICIPANT = re.compile(
+    r"^\s*(?P<name>.+?)(?:\s*\((?P<role>[^()]+)\)|\s+as\s+(?P<as_role>.+))?\s*$",
+    re.I)
 
 _ISO_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 # Anchor on non-digit/non-colon rather than \b: in "T16:00:00" a leading "T" is
@@ -316,10 +335,20 @@ class RuleExtractor:
 
     @staticmethod
     def _fact(subject: str, body: str, category: str, is_loop: bool = False) -> FactOut:
+        participants = []
+        shared = _PARTICIPANTS.search(body)
+        if shared:
+            body = body[:shared.start()]
+            for raw in shared.group(1).split(","):
+                match = _PARTICIPANT.match(raw)
+                if match and match.group("name").strip():
+                    participants.append(FactParticipantOut(
+                        match.group("name").strip(),
+                        (match.group("role") or match.group("as_role") or "").strip() or None))
         recur = "yearly" if "!yearly" in body else None
         body = body.replace("!yearly", "")
         m = _DATE.search(body)
         date, time_ = normalize_event(*(m.groups() if m else (None, None)))
         return FactOut(subject, _DATE.sub("", body).strip(), category,
                        date, is_loop=is_loop, event_time=time_,
-                       recurrence=recur if date else None)
+                       recurrence=recur if date else None, participants=participants)

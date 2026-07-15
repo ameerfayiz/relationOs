@@ -87,6 +87,24 @@ CREATE TABLE IF NOT EXISTS fact(
 CREATE INDEX IF NOT EXISTS fact_person ON fact(person_id, status);
 CREATE INDEX IF NOT EXISTS fact_tenant ON fact(tenant_id, status);
 
+-- A fact may describe a shared event/claim: both spouses' wedding date, the
+-- people at a meeting, co-founders of a company, and so on. `fact.person_id`
+-- remains its primary subject for compatibility; this table records every
+-- participant, including that primary subject, at ingest time. Participant
+-- rows inherit their fact's status, so they are never separately deleted or
+-- rewritten.
+CREATE TABLE IF NOT EXISTS fact_participant(
+  tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+  fact_id INTEGER NOT NULL REFERENCES fact(id),
+  person_id INTEGER NOT NULL REFERENCES person(id),
+  role TEXT,
+  source_note_id INTEGER NOT NULL REFERENCES note(id),
+  created_at REAL NOT NULL,
+  PRIMARY KEY(fact_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS fact_participant_person
+  ON fact_participant(tenant_id, person_id, fact_id);
+
 -- Edges carry the same provenance guarantee as facts (invariant 2): every
 -- edge can answer "why does it think this?". attrs is a small JSON object
 -- (whitelisted keys: role, since, date) for "works_at as engineer since 2024"

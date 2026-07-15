@@ -441,11 +441,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with lock:
             eng = _require_tenant(x_telegram_user_id, x_internal_token)
             rows = con.execute(
-                "SELECT p.id, p.canonical_name, p.kind, COUNT(f.id) facts, "
-                "SUM(CASE WHEN f.is_loop=1 AND f.status='active' THEN 1 ELSE 0 END) open_loops "
-                "FROM person p LEFT JOIN fact f ON f.person_id=p.id AND f.tenant_id=p.tenant_id "
+                "SELECT p.id, p.canonical_name, p.kind, "
+                "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
+                "AND f.status='active' AND (f.person_id=p.id OR EXISTS ("
+                "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
+                "AND fp.fact_id=f.id AND fp.person_id=p.id))) facts, "
+                "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
+                "AND f.status='active' AND f.is_loop=1 AND (f.person_id=p.id OR EXISTS ("
+                "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
+                "AND fp.fact_id=f.id AND fp.person_id=p.id))) open_loops "
+                "FROM person p "
                 "WHERE p.tenant_id=? AND p.kind != 'self' "
-                "GROUP BY p.id ORDER BY p.kind='person' DESC, p.canonical_name",
+                "ORDER BY p.kind='person' DESC, p.canonical_name",
                 (eng.tenant_id,)).fetchall()
         return {"people": [dict(r) for r in rows]}
 

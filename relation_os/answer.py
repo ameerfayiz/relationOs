@@ -15,7 +15,7 @@ import time
 
 import jellyfish
 
-from .cli import event_suffix, render_path, slice_person_id
+from .cli import event_suffix, render_path, shared_participants_suffix, slice_person_id
 from .engine import Engine
 from .llm import LLMClient
 
@@ -27,7 +27,9 @@ Today's date: {date}
 Facts (line format: F<id> P<person_id> <yymmdd saved> <category> <text> \
 [@event-date] [!yearly = repeats every year, e.g. birthdays] [!loop = open \
 follow-up]; categories: fam=family wrk=work hea=health int=interest \
-pre=preference evt=event; k:org/place/event/group = the entity's kind when \
+pre=preference evt=event. A fact may end in "| shared with:P<id>(name)" \
+to name other participants in the same claim/event; it belongs equally to \
+those participants. k:org/place/event/group = the entity's kind when \
 not a person. E lines are relationships, read left to right ("A parent B" = \
 A is B's parent), with optional {{role=... since=... date=...}} attributes. \
 PATH lines are connection chains (starting at "me" when from the user, or \
@@ -110,9 +112,11 @@ class Synthesizer:
             r["source_note_id"]
             for r in self.eng.con.execute(
                 f"SELECT source_note_id FROM fact "
-                f"WHERE tenant_id=? AND person_id IN ({ph}) "
+                f"WHERE tenant_id=? AND (person_id IN ({ph}) OR EXISTS ("
+                f"SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=fact.tenant_id "
+                f"AND fp.fact_id=fact.id AND fp.person_id IN ({ph}))) "
                 f"AND status='active' AND source_note_id IS NOT NULL",
-                (tid, *pids))
+                (tid, *pids, *pids))
         }
         note_ids |= {
             r["source_note_id"]
@@ -136,7 +140,7 @@ class Synthesizer:
             f"LIMIT 10",
             (tid, *note_ids, *pids)).fetchall()
         lines = [f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
-                 + event_suffix(r)
+                 + event_suffix(r) + shared_participants_suffix(self.eng, r["id"])
                  for r in rows
                  if f"F{r['id']} " not in people_slices]
         return ("\n# recorded in the same note (same moment):\n"
