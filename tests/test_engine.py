@@ -1,10 +1,10 @@
 import math
 import time
 
-from secondbrain import db
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.engine import Engine
 from tests.conftest import make_engine
-from secondbrain.extract import RuleExtractor
+from relation_os.extract import RuleExtractor
 
 
 def make():
@@ -72,7 +72,7 @@ def test_loop_resolution_flips_status():
 
 
 def test_recency_decay_halves_at_45_days():
-    from secondbrain.engine import LAMBDA
+    from relation_os.engine import LAMBDA
     assert math.isclose(math.exp(-LAMBDA * 45), 0.5, rel_tol=1e-9)
 
 
@@ -88,7 +88,7 @@ def test_merge_after_gray_zone_confirm():
 
 
 def test_llm_extractor_groq_parses_think_blocks():
-    from secondbrain.llm_extract import LLMExtractor
+    from relation_os.llm_extract import LLMExtractor
     ex = LLMExtractor(provider="groq", api_key="x")
     # Qwen-style response: reasoning block + markdown fence around JSON
     ex._call = lambda p: ('<think>\nLet me extract the entities...\n</think>\n'
@@ -104,9 +104,9 @@ def test_llm_extractor_groq_parses_think_blocks():
 
 
 def test_extractor_from_yaml_config(tmp_path):
-    from secondbrain.config import load, build_extractor
-    from secondbrain.llm_extract import LLMExtractor
-    from secondbrain.extract import RuleExtractor
+    from relation_os.config import load, build_extractor
+    from relation_os.llm_extract import LLMExtractor
+    from relation_os.extract import RuleExtractor
 
     p = tmp_path / "config.yaml"
     p.write_text("llm:\n  provider: groq\n  groq_api_key: gk\n")

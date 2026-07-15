@@ -5,9 +5,9 @@ import json
 import pytest
 import urllib.error
 
-import secondbrain.llm as llm
-from secondbrain.llm import LLMClient, ProviderHTTPError
-from secondbrain.stt import GroqTranscriber
+import relation_os.llm as llm
+from relation_os.llm import LLMClient, ProviderHTTPError
+from relation_os.stt import GroqTranscriber
 
 
 class FakeResponse(io.BytesIO):

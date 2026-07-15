@@ -1,8 +1,8 @@
 from fastapi.testclient import TestClient
 
-from secondbrain.config import Config, ServerConfig
-from secondbrain.server import create_app
-from secondbrain.telegram_bot import Bot
+from relation_os.config import Config, ServerConfig
+from relation_os.server import create_app
+from relation_os.telegram_bot import Bot
 from tests.conftest import tenant_headers
 
 
@@ -123,7 +123,7 @@ def test_bot_routes_commands(tmp_path, monkeypatch):
     cfg = Config()
     bot = Bot(cfg)
 
-    import secondbrain.telegram_bot as tb
+    import relation_os.telegram_bot as tb
 
     def fake_http(method, url, payload=None, headers=None):
         path = url.replace(cfg.telegram.server_url.rstrip("/"), "")
@@ -159,8 +159,8 @@ def test_bot_routes_commands(tmp_path, monkeypatch):
 
 
 def test_bot_allows_everyone_when_allow_list_empty(monkeypatch):
-    import secondbrain.telegram_bot as tb
-    from secondbrain.config import Config
+    import relation_os.telegram_bot as tb
+    from relation_os.config import Config
 
     cfg = Config()
     bot = tb.Bot(cfg)
@@ -201,8 +201,8 @@ def test_bot_allows_everyone_when_allow_list_empty(monkeypatch):
 def test_bot_skips_updates_without_a_message(monkeypatch):
     """getUpdates streams non-message updates (my_chat_member fires on /start).
     They must be skipped and acknowledged, not crash the poll loop."""
-    import secondbrain.telegram_bot as tb
-    from secondbrain.config import Config
+    import relation_os.telegram_bot as tb
+    from relation_os.config import Config
 
     bot = tb.Bot(Config())          # empty allow-list -> allow_all, no uid filter
     sent = []
@@ -241,7 +241,7 @@ def test_bot_skips_updates_without_a_message(monkeypatch):
 
 def test_bot_retries_transient_poll_timeout(monkeypatch):
     """A getUpdates read timeout is expected network friction, not a crash."""
-    import secondbrain.telegram_bot as tb
+    import relation_os.telegram_bot as tb
 
     bot = Bot(Config())
     polls, sent = [], []
@@ -308,7 +308,7 @@ def test_group_chat_uses_sender_not_chat_id(tmp_path, monkeypatch):
     c, _ = client(tmp_path)
     cfg = Config()
     bot = Bot(cfg)
-    import secondbrain.telegram_bot as tb
+    import relation_os.telegram_bot as tb
 
     def fake_http(method, url, payload=None, headers=None):
         path = url.replace(cfg.telegram.server_url.rstrip("/"), "")

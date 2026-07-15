@@ -1,6 +1,6 @@
 """Telegram bot -> HTTP server -> engine. Long-polling, stdlib only.
 
-  python -m secondbrain.telegram_bot [config.yaml]
+  python -m relation_os.telegram_bot [config.yaml]
 
 Usage in chat:
   (any plain text)        -> POST /message: the server classifies the intent
@@ -40,7 +40,7 @@ from . import config as cfg_mod
 from .stt import multipart
 
 _HELP_TEXT = (
-    "Second Brain bot\n"
+    "relationOs bot\n"
     "\n"
     "Just talk to me — I work out what you meant:\n"
     "• 'Rashid is my flatmate' -> I remember it\n"

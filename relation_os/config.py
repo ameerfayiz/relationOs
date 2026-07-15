@@ -45,7 +45,7 @@ class TelegramConfig:
 
 @dataclass
 class Config:
-    db_path: str = "secondbrain.db"
+    db_path: str = "relation_os.db"
     media_dir: str = "media"
     llm: LLMConfig = field(default_factory=LLMConfig)
     stt: STTConfig = field(default_factory=STTConfig)
@@ -59,7 +59,7 @@ def load(path: str | None = None) -> Config:
             with open(candidate) as f:
                 raw = yaml.safe_load(f) or {}
             return Config(
-                db_path=(raw.get("db") or {}).get("path", "secondbrain.db"),
+                db_path=(raw.get("db") or {}).get("path", "relation_os.db"),
                 media_dir=(raw.get("db") or {}).get("media_dir", "media"),
                 stt=STTConfig(**{k: v for k, v in (raw.get("stt") or {}).items()
                                  if k in STTConfig.__dataclass_fields__}),

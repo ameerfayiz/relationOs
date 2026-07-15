@@ -2,10 +2,10 @@
 config.yaml
 
 # SQLite database (local-first, per-user)
-secondbrain.db
-secondbrain.db-shm
-secondbrain.db-wal
-secondbrain.db-journal
+relation_os.db
+relation_os.db-shm
+relation_os.db-wal
+relation_os.db-journal
 
 # Media uploads (photos/audio, local-first)
 media/

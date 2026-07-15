@@ -1,7 +1,7 @@
-# CLAUDE.md — Second Brain (voice-first personal CRM)
+# CLAUDE.md — relationOs (voice-first personal CRM)
 
 ## What this is
-Local-first "second brain": user speaks facts about people they know
+Local-first relationOs: user speaks facts about people they know
 ("met Arjun, daughter got into med school, surgery next month"), engine
 extracts typed entities (person | org | place) into a relationship graph,
 and proactively surfaces briefings (top-3 facts + open loops) before the
@@ -10,20 +10,20 @@ from Zoho" (org neighborhood) and "how do I connect with X" (BFS chain
 from the reserved SELF node) are answered by deterministic traversal,
 with the LLM only phrasing the result. This repo is the **core engine** — a reference implementation to be
 ported to Kotlin (Android + Wear OS). The full design doc lives in
-`second-brain-mvp-design.md` (§ numbers below refer to it).
+`relation_os-mvp-design.md` (§ numbers below refer to it).
 
 ## Commands
 ```bash
 pip install jellyfish pyyaml fastapi uvicorn pytest httpx
 python -m pytest tests/ -q            # must stay green; run after every change
-python -m secondbrain.cli note "person: X; int: ..."   # ingest (grammar mode)
-python -m secondbrain.cli ask "query"                  # hybrid retrieval
-python -m secondbrain.cli brief X                      # top-3 briefing
-python -m secondbrain.cli slice X                      # token-lean LLM context
-python -m secondbrain.cli confirm <dup_id> <target_id> # merge gray-zone match
+python -m relation_os.cli note "person: X; int: ..."   # ingest (grammar mode)
+python -m relation_os.cli ask "query"                  # hybrid retrieval
+python -m relation_os.cli brief X                      # top-3 briefing
+python -m relation_os.cli slice X                      # token-lean LLM context
+python -m relation_os.cli confirm <dup_id> <target_id> # merge gray-zone match
 cp config.example.yaml config.yaml    # ALL config + api keys live here; no env vars
-python -m secondbrain.server          # HTTP API (owns the SQLite file)
-python -m secondbrain.telegram_bot    # long-polling bot -> HTTP -> engine
+python -m relation_os.server          # HTTP API (owns the SQLite file)
+python -m relation_os.telegram_bot    # long-polling bot -> HTTP -> engine
 ```
 
 ## Module map
@@ -169,7 +169,7 @@ In server.py the LLM call happens OUTSIDE the db lock — keep it that way.
 
 ## Config (config.yaml — the ONLY config source, no env vars)
 ```yaml
-db:       {path: secondbrain.db}
+db:       {path: relation_os.db}
 llm:      {provider: rule|anthropic|groq|gemini, model: null, anthropic_api_key: "", groq_api_key: "", gemini_api_key: ""}
 server:   {host: 127.0.0.1, port: 8321, internal_token: ""}
 telegram: {bot_token: "", allowed_user_ids: [], server_url: http://127.0.0.1:8321, poll_timeout: 30}

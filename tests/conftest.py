@@ -1,7 +1,7 @@
 """Shared fixtures for multi-tenant tests."""
-from secondbrain import db
-from secondbrain.engine import Engine
-from secondbrain.extract import RuleExtractor
+from relation_os import db
+from relation_os.engine import Engine
+from relation_os.extract import RuleExtractor
 
 # Default test tenant: first SELF row gets id=0 (DEFAULT_SELF_ID).
 DEFAULT_TG_USER = "cli"

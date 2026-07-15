@@ -1,4 +1,4 @@
-# Second Brain — Core Engine MVP
+# relationOs — Core Engine MVP
 
 Working, tested implementation of the design doc's pipeline. Pure Python,
 one dependency (`jellyfish`), single SQLite file. This is the engine you
@@ -9,8 +9,8 @@ port to Kotlin for the Android/Wear app — every module maps 1:1.
 ```bash
 pip install jellyfish pyyaml fastapi uvicorn pytest httpx
 cp config.example.yaml config.yaml   # all settings + API keys (no env vars)
-python -m secondbrain.server         # HTTP API on :8321
-python -m secondbrain.telegram_bot   # needs telegram.bot_token; empty allowed_user_ids = allow all
+python -m relation_os.server         # HTTP API on :8321
+python -m relation_os.telegram_bot   # needs telegram.bot_token; empty allowed_user_ids = allow all
 # bot: each Telegram sender gets an isolated graph (X-Telegram-User-Id);
 #      send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
 #      send a photo captioned with the person's name to attach it;
@@ -19,13 +19,13 @@ python -m secondbrain.telegram_bot   # needs telegram.bot_token; empty allowed_u
 #      "What gift should I get Arjun?" -> grounded in pens + surgery + daughter
 python -m pytest tests/            # must stay green
 
-python -m secondbrain.cli note  "person: Arjun; alias: AJ; int: fountain pens"
-python -m secondbrain.cli note  "person: Arjoon; loop: ask about surgery @2026-08-15"
+python -m relation_os.cli note  "person: Arjun; alias: AJ; int: fountain pens"
+python -m relation_os.cli note  "person: Arjoon; loop: ask about surgery @2026-08-15"
 #   -> CONFIRM? 'Arjoon' == person#1 (P=0.65)      gray zone, never silent-merges
-python -m secondbrain.cli confirm 2 1
-python -m secondbrain.cli brief Arjun              # loop-weighted top-3 briefing
-python -m secondbrain.cli ask   "pens"             # BM25 + vector, RRF-fused
-python -m secondbrain.cli slice AJ                 # ~15-token/line LLM context
+python -m relation_os.cli confirm 2 1
+python -m relation_os.cli brief Arjun              # loop-weighted top-3 briefing
+python -m relation_os.cli ask   "pens"             # BM25 + vector, RRF-fused
+python -m relation_os.cli slice AJ                 # ~15-token/line LLM context
 ```
 
 ## Modules → design doc

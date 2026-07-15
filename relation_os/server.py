@@ -2,7 +2,7 @@
 client (Telegram bot, future phone app, curl) goes through this.
 
   run the server:
-  python -m secondbrain.server [config.yaml]
+  python -m relation_os.server [config.yaml]
   
   Answer context and question are logged at INFO with their size.
 
@@ -80,7 +80,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     classifier = cfg_mod.build_intent_classifier(cfg)
     os.makedirs(cfg.media_dir, exist_ok=True)
     lock = threading.Lock()          # single SQLite conn, serialized access
-    app = FastAPI(title="secondbrain", version="0.1")
+    app = FastAPI(title="relationOs", version="0.1")
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
     # logger so the answer context is always visible in the server terminal.

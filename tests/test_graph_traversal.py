@@ -5,13 +5,13 @@ The two product scenarios these protect:
   "whom do I know from Zoho"   -> 2-hop org neighborhood
   "how do I connect with Modiji" -> SELF -> ... -> Modiji chain
 """
-from secondbrain import db
-from secondbrain.answer import Synthesizer
-from secondbrain.cli import render_path, slice_person_id
-from secondbrain.db import SELF_ID
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.answer import Synthesizer
+from relation_os.cli import render_path, slice_person_id
+from relation_os.db import SELF_ID
+from relation_os.engine import Engine
 from tests.conftest import make_engine
-from secondbrain.extract import RuleExtractor, normalize_relation
+from relation_os.extract import RuleExtractor, normalize_relation
 
 
 def eng():

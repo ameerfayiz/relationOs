@@ -4,12 +4,12 @@ event nodes, contacts, groups, and the gift log. No network.
 import json
 import time
 
-from secondbrain import db
-from secondbrain.cli import slice_person_id
-from secondbrain.db import SELF_ID
-from secondbrain.engine import DATE_TAU_DAYS, W_DATE, Engine, _event_epoch
-from secondbrain.extract import RuleExtractor, clean_edge_attrs
-from secondbrain.llm_extract import LLMExtractor
+from relation_os import db
+from relation_os.cli import slice_person_id
+from relation_os.db import SELF_ID
+from relation_os.engine import DATE_TAU_DAYS, W_DATE, Engine, _event_epoch
+from relation_os.extract import RuleExtractor, clean_edge_attrs
+from relation_os.llm_extract import LLMExtractor
 from tests.conftest import make_engine
 
 

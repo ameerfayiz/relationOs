@@ -10,15 +10,15 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from secondbrain import db
-from secondbrain.config import Config
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.config import Config
+from relation_os.engine import Engine
 from tests.conftest import make_engine, tenant_headers
-from secondbrain.extract import RuleExtractor
-from secondbrain.intent import (CHITCHAT, NOTE, PHOTO, QUESTION, Intent,
+from relation_os.extract import RuleExtractor
+from relation_os.intent import (CHITCHAT, NOTE, PHOTO, QUESTION, Intent,
                                 LLMIntentClassifier, RuleIntentClassifier)
-from secondbrain.llm_extract import LLMExtractor
-from secondbrain.server import create_app
+from relation_os.llm_extract import LLMExtractor
+from relation_os.server import create_app
 
 
 class FakeLLM:
@@ -67,7 +67,7 @@ def test_speaker_maps_to_reserved_self_node():
     """'Rashid is my flatmate': no 'speaker'/'I' person is ever created — the
     self-mention maps to the reserved SELF node (id 0), making the relationship
     traversable from the user without fragmenting into junk persons."""
-    from secondbrain.db import SELF_ID
+    from relation_os.db import SELF_ID
     ex = LLMExtractor(provider="groq", api_key="x")
     ex._call = lambda p: json.dumps({
         "entities": [{"mention": "Rashid", "kind": "person", "aliases": []},
@@ -91,7 +91,7 @@ def test_speaker_maps_to_reserved_self_node():
 @pytest.mark.parametrize("mention", ["I", "me", "my", "we", "speaker",
                                      "the user", "Speaker"])
 def test_self_mentions_rejected(mention):
-    from secondbrain.extract import is_self_mention
+    from relation_os.extract import is_self_mention
     assert is_self_mention(mention)
     assert not is_self_mention("Rashid")
 
@@ -186,7 +186,7 @@ def test_date_anchors_resolve_last_weekday():
     """The live bug: on Tuesday 2026-07-14 the model resolved 'last Monday' to
     2026-07-07 — itself a Tuesday. Anchors remove the arithmetic from the LLM."""
     import datetime
-    from secondbrain.extract import date_anchors
+    from relation_os.extract import date_anchors
     ts = datetime.datetime(2026, 7, 14, 12, 0).timestamp()   # a Tuesday
     a = date_anchors(ts)
     assert "today=2026-07-14 (Tuesday)" in a
@@ -210,7 +210,7 @@ def test_extraction_prompt_carries_the_calendar():
 def test_extraction_prompt_allows_self_facts():
     """Invariant 10: own-name / own-job claims must be extractable onto SELF.
     The old prompt said 'user ... nowhere else' and starved self-facts."""
-    from secondbrain.llm_extract import PROMPT
+    from relation_os.llm_extract import PROMPT
     assert 'person="user"' in PROMPT or "person=user" in PROMPT
     assert "nowhere else" not in PROMPT
     assert "DO record these" in PROMPT or "Do record" in PROMPT
@@ -219,7 +219,7 @@ def test_extraction_prompt_allows_self_facts():
 
 def test_llm_extract_my_name_is_attaches_to_self():
     """Free-form 'my name is Ameer' must produce a SELF fact + alias, no person row."""
-    from secondbrain.db import SELF_ID
+    from relation_os.db import SELF_ID
     ex = LLMExtractor(provider="groq", api_key="x")
     ex._call = lambda p: json.dumps({
         "entities": [{"mention": "user", "kind": "person", "aliases": ["Ameer"]}],
@@ -245,7 +245,7 @@ def test_llm_extract_my_name_is_attaches_to_self():
 def test_slice_by_id_picks_the_right_duplicate():
     """Two people both named 'Rashid'. Slicing by name resolves to one
     arbitrary fragment; slicing by id must return exactly the one asked for."""
-    from secondbrain.cli import slice_person_id
+    from relation_os.cli import slice_person_id
     eng = make_engine()
     con = eng.con
     eng.ingest("person: Rashid; evt: ask about who Rashid is")   # the junk one
@@ -260,7 +260,7 @@ def test_slice_by_id_picks_the_right_duplicate():
 
 
 def test_detect_people_returns_every_duplicate_id():
-    from secondbrain.answer import Synthesizer
+    from relation_os.answer import Synthesizer
     eng = make_engine()
     con = eng.con
     eng.ingest("person: Rashid; evt: ask about who Rashid is")

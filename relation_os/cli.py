@@ -1,9 +1,9 @@
 """CLI: the whole product loop from a terminal.
 
-  python -m secondbrain.cli note  "person: Arjun; int: fountain pens"
-  python -m secondbrain.cli ask   "what does arjun like"
-  python -m secondbrain.cli brief Arjun
-  python -m secondbrain.cli slice Arjun     # token-lean LLM context (§11 format)
+  python -m relation_os.cli note  "person: Arjun; int: fountain pens"
+  python -m relation_os.cli ask   "what does arjun like"
+  python -m relation_os.cli brief Arjun
+  python -m relation_os.cli slice Arjun     # token-lean LLM context (§11 format)
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from . import db
 from .engine import Engine
 from .extract import RuleExtractor
 
-DB_PATH = "secondbrain.db"
+DB_PATH = "relation_os.db"
 
 
 def render_path(con, path: list[tuple[str, bool, int]],

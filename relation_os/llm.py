@@ -19,7 +19,7 @@ DEFAULT_MODEL = {
 }
 # Groq sits behind Cloudflare, which blocks urllib's default UA with a bare
 # "error code: 1010" 403. Any identifiable UA gets through.
-USER_AGENT = "secondbrain/1.0"
+USER_AGENT = "relation_os/1.0"
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 

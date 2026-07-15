@@ -5,13 +5,13 @@ import json
 
 import pytest
 
-from secondbrain import db, er
-from secondbrain.engine import Engine
+from relation_os import db, er
+from relation_os.engine import Engine
 from tests.conftest import make_engine
-from secondbrain.extract import (EdgeOut, EntityOut, Extraction, FactOut,
+from relation_os.extract import (EdgeOut, EntityOut, Extraction, FactOut,
                                  ROLE_RELATION, RELATIONS, role_relation,
                                  role_walk)
-from secondbrain.llm_extract import LLMExtractor
+from relation_os.llm_extract import LLMExtractor
 
 
 class FamilyExtractor:

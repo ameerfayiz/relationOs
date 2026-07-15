@@ -1,8 +1,8 @@
-# Second Brain configuration. Copy to config.yaml and fill in.
+# relationOs configuration. Copy to config.yaml and fill in.
 # All settings live here — no environment variables.
 
 db:
-  path: secondbrain.db
+  path: relation_os.db
   media_dir: media        # photos stored here
 
 llm:

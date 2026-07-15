@@ -19,7 +19,7 @@ from .cli import event_suffix, render_path, slice_person_id
 from .engine import Engine
 from .llm import LLMClient
 
-PROMPT = """You are the user's second brain: a private memory of facts they \
+PROMPT = """You are relationOs: a private memory of facts they \
 have saved about people they know.
 
 Today's date: {date}

@@ -2,9 +2,9 @@ import io
 
 from fastapi.testclient import TestClient
 
-from secondbrain.config import Config
-from secondbrain.intent import Intent
-from secondbrain.server import create_app
+from relation_os.config import Config
+from relation_os.intent import Intent
+from relation_os.server import create_app
 from tests.conftest import tenant_headers
 
 
@@ -15,7 +15,7 @@ def client(tmp_path, monkeypatch=None):
 
 
 def test_audio_note_transcribe_and_ingest(tmp_path, monkeypatch):
-    import secondbrain.stt as stt
+    import relation_os.stt as stt
     monkeypatch.setattr(stt.GroqTranscriber, "transcribe",
                         lambda self, data, filename="x": "person: Arjun; int: fountain pens")
     c, h = client(tmp_path)
@@ -77,9 +77,9 @@ def test_self_media_uses_reserved_self_entity(tmp_path):
 
 def test_bot_self_photo_caption_targets_user(monkeypatch):
     """Natural self-photo captions are converted before the media API call."""
-    import secondbrain.telegram_bot as tb
-    from secondbrain.config import Config
-    from secondbrain.telegram_bot import Bot
+    import relation_os.telegram_bot as tb
+    from relation_os.config import Config
+    from relation_os.telegram_bot import Bot
 
     captured = {}
     bot = Bot(Config())
@@ -113,7 +113,7 @@ def test_media_isolated_across_tenants(tmp_path):
 
 def test_photo_ask_parsing():
     """Photo detection moved from the bot's regex into the intent classifier."""
-    from secondbrain.intent import PHOTO, RuleIntentClassifier
+    from relation_os.intent import PHOTO, RuleIntentClassifier
     c = RuleIntentClassifier()
     assert c.classify("show me picture of arjun") == Intent(
         PHOTO, "show me picture of arjun", "arjun")

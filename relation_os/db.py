@@ -217,9 +217,9 @@ MIGRATIONS = [
 ]
 
 LEGACY_ERROR = (
-    "This SQLite file is a pre-multi-tenant secondbrain database. "
+    "This SQLite file is a pre-multi-tenant relation_os database. "
     "Multi-user support requires a clean start. Delete the DB file "
-    "(and optionally the media/ directory), or call secondbrain.db.reset_db(path)."
+    "(and optionally the media/ directory), or call relation_os.db.reset_db(path)."
 )
 
 

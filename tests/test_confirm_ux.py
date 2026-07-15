@@ -4,16 +4,16 @@ The live failure: the bot printed "'Zoho' may be person #4 → /confirm 7 4".
 Two defects — the id pair identifies nothing a human can recognise, and #4 was
 an ORG (Zohi), not a person. ER was right; the chip was lying about the kind.
 """
-import secondbrain.telegram_bot as tb
+import relation_os.telegram_bot as tb
 from fastapi.testclient import TestClient
 
-from secondbrain import db
-from secondbrain.config import Config
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.config import Config
+from relation_os.engine import Engine
 from tests.conftest import make_engine, tenant_headers
-from secondbrain.extract import RuleExtractor
-from secondbrain.server import create_app
-from secondbrain.telegram_bot import Bot, Reply, describe
+from relation_os.extract import RuleExtractor
+from relation_os.server import create_app
+from relation_os.telegram_bot import Bot, Reply, describe
 
 
 def test_describe_entity_gives_a_recognisable_hint():

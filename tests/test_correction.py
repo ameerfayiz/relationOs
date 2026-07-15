@@ -9,15 +9,15 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from secondbrain import db
-from secondbrain.config import Config
-from secondbrain.correct import (T_ASK, T_RETRACT, LLMCorrector, RuleCorrector)
-from secondbrain.db import SELF_ID
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.config import Config
+from relation_os.correct import (T_ASK, T_RETRACT, LLMCorrector, RuleCorrector)
+from relation_os.db import SELF_ID
+from relation_os.engine import Engine
 from tests.conftest import make_engine, tenant_headers
-from secondbrain.extract import RuleExtractor
-from secondbrain.intent import CORRECTION, NOTE, RuleIntentClassifier
-from secondbrain.server import create_app
+from relation_os.extract import RuleExtractor
+from relation_os.intent import CORRECTION, NOTE, RuleIntentClassifier
+from relation_os.server import create_app
 
 
 def eng():
@@ -76,7 +76,7 @@ def test_stale_facts_vanish_from_every_read_path():
     old = facts(e)[0]["id"]
     e.supersede_fact(old)
 
-    from secondbrain.cli import slice_person_id
+    from relation_os.cli import slice_person_id
     pid = e.con.execute("SELECT id FROM person WHERE canonical_name='Arjun'"
                         ).fetchone()[0]
     assert e.briefing_by_id(pid) == []                     # briefing

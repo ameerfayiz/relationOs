@@ -4,12 +4,12 @@ import time
 
 import pytest
 
-from secondbrain import db
-from secondbrain.cli import slice_person
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.cli import slice_person
+from relation_os.engine import Engine
 from tests.conftest import make_engine
-from secondbrain.extract import RuleExtractor, normalize_event
-from secondbrain.llm_extract import PROMPT, LLMExtractor
+from relation_os.extract import RuleExtractor, normalize_event
+from relation_os.llm_extract import PROMPT, LLMExtractor
 
 
 def engine():
@@ -89,7 +89,7 @@ def test_prompt_carries_precomputed_calendar():
     """'last Monday' is unresolvable from a bare date, and models get day-of-week
     arithmetic wrong even when given the weekday. The prompt ships the calendar."""
     import datetime
-    from secondbrain.extract import RELATIONS, date_anchors
+    from relation_os.extract import RELATIONS, date_anchors
     p = PROMPT.format(anchors=date_anchors(
         datetime.datetime(2026, 7, 14).timestamp()), text="x",
         relations=", ".join(sorted(RELATIONS)))

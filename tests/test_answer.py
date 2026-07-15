@@ -1,9 +1,9 @@
-from secondbrain import db
-from secondbrain.answer import Synthesizer
-from secondbrain.engine import Engine
+from relation_os import db
+from relation_os.answer import Synthesizer
+from relation_os.engine import Engine
 from tests.conftest import make_engine, tenant_headers
-from secondbrain.extract import RuleExtractor
-from secondbrain.llm import LLMClient
+from relation_os.extract import RuleExtractor
+from relation_os.llm import LLMClient
 
 
 def engine():
@@ -45,7 +45,7 @@ def test_context_is_slice_when_person_detected():
 def test_prompt_demands_brief_plain_answers():
     """Answers were leaking the internal line format ('person with ID P11',
     'categorized as an event', 'saved today') and padding when they knew nothing."""
-    from secondbrain.answer import PROMPT
+    from relation_os.answer import PROMPT
     assert "1-2 short sentences" in PROMPT
     assert "never mention fact ids, person ids, categories" in PROMPT
     assert "no restating the question" in PROMPT
@@ -76,17 +76,17 @@ def test_answer_grounded_prompt_and_response():
 
 def test_server_answer_endpoint(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
-    from secondbrain.config import Config, LLMConfig
-    from secondbrain.server import create_app
-    import secondbrain.llm as llm_mod
+    from relation_os.config import Config, LLMConfig
+    from relation_os.server import create_app
+    import relation_os.llm as llm_mod
     monkeypatch.setattr(llm_mod.LLMClient, "complete",
                         lambda self, p, max_tokens=1000, temperature=0.2:
                         "Get him something fountain-pen related.")
     cfg = Config(db_path=str(tmp_path / "t.db"),
                  llm=LLMConfig(provider="groq", groq_api_key="x"))
     # groq extractor would need network; swap to rule AFTER app builds synth
-    import secondbrain.config as cfg_mod
-    from secondbrain.extract import RuleExtractor
+    import relation_os.config as cfg_mod
+    from relation_os.extract import RuleExtractor
     monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
     c = TestClient(create_app(cfg))
     h = tenant_headers()
@@ -100,10 +100,10 @@ def test_server_answer_endpoint(tmp_path, monkeypatch):
 def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
     import logging
     from fastapi.testclient import TestClient
-    from secondbrain.config import Config, LLMConfig
-    from secondbrain.server import create_app
-    import secondbrain.config as cfg_mod
-    import secondbrain.llm as llm_mod
+    from relation_os.config import Config, LLMConfig
+    from relation_os.server import create_app
+    import relation_os.config as cfg_mod
+    import relation_os.llm as llm_mod
 
     monkeypatch.setattr(llm_mod.LLMClient, "complete",
                         lambda self, p, max_tokens=1000, temperature=0.2: "A pen.")
@@ -114,7 +114,7 @@ def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
     h = tenant_headers()
     c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
 
-    with caplog.at_level(logging.INFO, logger="secondbrain"):
+    with caplog.at_level(logging.INFO, logger="relation_os"):
         r = c.get("/answer", params={"q": "gift for Arjun?"}, headers=h)
 
     assert r.status_code == 200
@@ -122,13 +122,13 @@ def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
     assert "Context:" in caplog.text
     assert "fountain pens" in caplog.text
     assert "Question:\ngift for Arjun?" in caplog.text
-    assert "You are the user's second brain" not in caplog.text
+    assert "You are relationOs" not in caplog.text
 
 
 def test_server_answer_501_without_llm(tmp_path):
     from fastapi.testclient import TestClient
-    from secondbrain.config import Config
-    from secondbrain.server import create_app
+    from relation_os.config import Config
+    from relation_os.server import create_app
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     assert c.get("/answer", params={"q": "x?"},
                  headers=tenant_headers()).status_code == 501
@@ -137,8 +137,8 @@ def test_server_answer_501_without_llm(tmp_path):
 def test_bot_delegates_plain_text_to_message_endpoint(monkeypatch):
     """The bot no longer guesses intent: plain text goes to /message and the
     bot renders whatever kind the server routed it to."""
-    from secondbrain.config import Config
-    import secondbrain.telegram_bot as tb
+    from relation_os.config import Config
+    import relation_os.telegram_bot as tb
     calls = []
 
     def fake_http(method, url, payload=None, headers=None):
@@ -162,7 +162,7 @@ def test_bot_delegates_plain_text_to_message_endpoint(monkeypatch):
 def test_edge_only_person_answerable():
     """'arjuns wife sara works at infosys' -> both question shapes get
     the spouse edge in context, even though Arjun has zero facts."""
-    from secondbrain.llm_extract import LLMExtractor
+    from relation_os.llm_extract import LLMExtractor
     ex = LLMExtractor(provider="groq", api_key="x")
     ex._call = lambda p: (
         '{"people":[{"mention":"Arjun","aliases":[]},{"mention":"Sara","aliases":[]}],'
@@ -187,7 +187,7 @@ def test_edge_only_person_answerable():
 def test_same_moment_enrichment():
     """'me and disha went to park, met aravind with his kids' -> asking
     about Aravind must also surface Disha's same-note fact."""
-    from secondbrain.llm_extract import LLMExtractor
+    from relation_os.llm_extract import LLMExtractor
     ex = LLMExtractor(provider="groq", api_key="x")
     ex._call = lambda p: (
         '{"people":[{"mention":"Disha","aliases":[]},{"mention":"Aravind","aliases":[]}],'
