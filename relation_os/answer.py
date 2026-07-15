@@ -63,6 +63,11 @@ GLOBAL_TOP_K = 8        # fallback context size when no person detected
 # Deep enough for "how can A connect with B" through multi-hop colleague/
 # spouse/org chains; BFS stays trivial at CRM scale (invariant 8).
 PATH_DEPTH = 8
+# Synthesis E-line neighborhood. Org questions need ≥2 so a person on a
+# group under an org appears (person → group → org); 4 also pulls a couple
+# of social hops around those people. Cap still binds token budget.
+NEIGHBORHOOD_DEPTH = 4
+NEIGHBORHOOD_CAP = 40
 # Verbs that phrase a traversal without naming a role ("how am I connected to
 # X", "who introduced me"). These aren't graph relations, so they live here and
 # not in RELATIONS; spelled out with inflections since there is no stemmer.
@@ -182,10 +187,8 @@ class Synthesizer:
         the chain *between* them. That is what answers 'how can Davis connect
         with Mathew': deterministic BFS, the LLM only phrases the PATH line."""
         lines: list[str] = []
-        # Two named people usually sit farther apart than an org neighborhood;
-        # deepen + raise the cap so the corridor between them is visible too.
-        depth, cap = (3, 40) if len(pids) >= 2 else (2, 20)
-        for e in self.eng.edges_within(pids, depth=depth, cap=cap):
+        for e in self.eng.edges_within(
+                pids, depth=NEIGHBORHOOD_DEPTH, cap=NEIGHBORHOOD_CAP):
             line = (f"E P{e['person_a']}({e['na']}) {e['relation']} "
                     f"P{e['person_b']}({e['nb']})")
             if line not in already and line not in lines:
@@ -214,11 +217,13 @@ class Synthesizer:
                                 person_id=self.eng.self_id)
             return "\n".join(
                 f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
+                + event_suffix(r)
                 + (" !loop" if r["is_loop"] else "")
                 for r in rows) or "(no matching facts)"
         rows = self.eng.ask(question, top=GLOBAL_TOP_K)
         lines = [
             f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
+            + event_suffix(r)
             + (" !loop" if r["is_loop"] else "")
             for r in rows]
         pids = {r["person_id"] for r in rows}

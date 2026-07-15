@@ -39,8 +39,8 @@ python -m relation_os.telegram_bot    # long-polling bot -> HTTP -> engine
 | `embed.py` | 2 | `embed(text)->list[float]` contract + hashing embedder |
 | `cli.py` | 11 | CLI + slice serializer (line format below); uses tenant `"cli"` |
 | `config.py` | — | YAML config loader + extractor factory. Single source of truth; env vars are forbidden |
-| `server.py` | — | FastAPI over the engine. **The server process is the only writer** of the DB file; all clients go through HTTP. Requires `X-Telegram-User-Id` (and optional `X-Internal-Token`) per request; auto-provisions a scoped Engine. Lock-serialized single connection |
-| `telegram_bot.py` | — | stdlib long-polling bot; auth = telegram.allowed_user_ids allowlist. Forwards sender `from.id` as `X-Telegram-User-Id` on every call (`chat_id` is reply-only). **Plain text → `POST /message`; the server classifies the intent and the bot only renders the result — the bot never guesses.** voice = note; photo+caption = attach to person; /ask /brief /photo /entities /facts /graph /merge /done /forget /delete-edge; /note forces ingest |
+| `server.py` | — | FastAPI over the engine. **The server process is the only writer** of the DB file; all clients go through HTTP. Requires `X-User-Id` (and optional `X-Internal-Token`) per request; auto-provisions a scoped Engine. Lock-serialized single connection |
+| `telegram_bot.py` | — | stdlib long-polling bot; auth = telegram.allowed_user_ids allowlist. Forwards sender `from.id` as `X-User-Id` on every call (`chat_id` is reply-only). **Plain text → `POST /message`; the server classifies the intent and the bot only renders the result — the bot never guesses.** voice = note; photo+caption = attach to person; /ask /brief /photo /entities /facts /graph /merge /done /forget /delete-edge; /note forces ingest |
 | `answer.py` | 11 | Synthesis: question → person detection (alias JW≥0.93 or JW≥0.85+phonetic) → slice context (≤3 people, RRF top-8 fallback + edges of retrieved people) → same-moment enrichment (sibling facts via shared source_note_id) → grounded LLM answer |
 | `llm.py` | — | Shared LLMClient (Anthropic/Groq/Gemini completion); used by llm_extract and answer |
 | `stt.py` | — | Speech-to-text contract `transcribe(bytes, filename)->str` + GroqTranscriber (whisper-large-v3-turbo) + shared stdlib multipart encoder |
@@ -102,7 +102,7 @@ python -m relation_os.telegram_bot    # long-polling bot -> HTTP -> engine
  Traversal (`engine.paths`, `engine.edges_within`) is deterministic BFS —
  the LLM never walks the graph, it only phrases PATH/E lines handed to it.
 15. **Multi-tenant isolation.** Telegram sender `from.id` is the tenant key
- (`chat_id` is reply-only). The bot sends `X-Telegram-User-Id` on every
+ (`chat_id` is reply-only). The bot sends `X-User-Id` on every
  request; when configured, also `X-Internal-Token` matching
  `server.internal_token`. The server auto-provisions on first sight and
  scopes every Engine. Media lives under `media/<tenant_id>/`. A pre-tenant

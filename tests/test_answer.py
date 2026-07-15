@@ -67,9 +67,28 @@ def test_context_scopes_first_person_question_to_self():
     ctx = s.context("When did I have a haircut lately?", [])
 
     assert "haircut at Naturals" in ctx
+    assert "@2026-07-14" in ctx            # structured date survives RRF path
     assert "fountain pens" not in ctx
     assert "works at Infosys" not in ctx
     assert "\nE " not in ctx
+
+
+def test_rrf_fallback_context_includes_event_date():
+    """Whole-graph RRF answers must surface event_date too — otherwise
+    'how many visits this year' never sees January/March when those dates
+    only live in fact.event_date, not in fact.text."""
+    e = make_engine()
+    e.ingest("person: user; evt: went to naturals saloon @2026-01-25")
+    e.ingest("person: user; evt: went to naturals saloon @2026-03-15")
+    e.ingest("person: Meera; wrk: works at Infosys @2026-02-01")
+    s = synth(e)
+
+    ctx = s.context("who works at infosys", [])
+    assert "works at Infosys" in ctx and "@2026-02-01" in ctx
+
+    self_ctx = s.context("How many times did I go to naturals this year?", [])
+    assert "@2026-01-25" in self_ctx and "@2026-03-15" in self_ctx
+    assert "went to naturals saloon" in self_ctx
 
 
 def test_first_person_scope_does_not_add_self_slice_to_named_question():

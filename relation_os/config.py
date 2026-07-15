@@ -30,7 +30,7 @@ class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8321
     # Shared secret the bot sends as X-Internal-Token. Empty = trust any
-    # caller that supplies X-Telegram-User-Id (localhost/dev). Set a token
+    # caller that supplies X-User-Id (localhost/dev). Set a token
     # whenever the server is reachable beyond the bot process.
     internal_token: str = ""
 

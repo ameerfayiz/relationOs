@@ -139,6 +139,30 @@ def test_answer_context_carries_paths_and_neighborhood():
     assert "studied_at" in ctx and "Aravind" in ctx
 
 
+def test_answer_context_org_neighborhood_reaches_group_members():
+    """person → group → org is 2 hops; a friend of that person is 3. Synthesis
+    used to stop at depth 2 for a single named org — now NEIGHBORHOOD_DEPTH=4
+    so both the team member and their neighbor land in the LLM context.
+    RuleExtractor edge subjects are single-token, so the group is 'crmteam'."""
+    e = eng()
+    e.ingest("org: Voicestack; group: crmteam; "
+             "edge: crmteam member_of Voicestack")
+    e.ingest("person: Abhijith; group: crmteam; "
+             "edge: Abhijith member_of crmteam")
+    e.ingest("person: Abhijith; person: Priya; edge: Abhijith friend Priya")
+
+    class FakeLLM:
+        def complete(self, prompt, max_tokens=1000, temperature=0.2):
+            return "x"
+
+    s = Synthesizer(e, FakeLLM())
+    people = s.detect_people("how many people work at Voicestack")
+    assert "Voicestack" in [n for _, n in people]
+    ctx = s.context("how many people work at Voicestack", people)
+    assert "Abhijith" in ctx and "member_of" in ctx
+    assert "Priya" in ctx                              # hop 3 via Abhijith
+
+
 def test_answer_context_paths_between_two_named_people():
     """'How can Davis connect with Mathew' needs the BFS chain between them,
     not only SELF→each. Depth >4: colleague → spouse → knows → friend → knows."""

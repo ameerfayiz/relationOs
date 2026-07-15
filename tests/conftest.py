@@ -17,7 +17,7 @@ def make_engine(telegram_user_id: str = DEFAULT_TG_USER, extractor=None, con=Non
 
 def tenant_headers(telegram_user_id: str | int = DEFAULT_TG_USER,
                    internal_token: str = "") -> dict:
-    h = {"X-Telegram-User-Id": str(telegram_user_id)}
+    h = {"X-User-Id": str(telegram_user_id)}
     if internal_token:
         h["X-Internal-Token"] = internal_token
     return h

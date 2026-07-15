@@ -96,7 +96,7 @@ def test_bot_self_photo_caption_targets_user(monkeypatch):
 
     assert reply == "📷 photo attached to me"
     assert captured["fields"]["person"] == "user"
-    assert captured["headers"]["X-Telegram-User-Id"] == "42"
+    assert captured["headers"]["X-User-Id"] == "42"
 
 
 def test_media_isolated_across_tenants(tmp_path):

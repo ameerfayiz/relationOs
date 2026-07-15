@@ -52,10 +52,11 @@ def _col(row, name):
 
 def event_suffix(f) -> str:
     """§11 date token: ' @yyyy-mm-dd' with optional ' hh:mm'. Empty if no date."""
-    if not f["event_date"]:
+    date = _col(f, "event_date")
+    if not date:
         return ""
     t = _col(f, "event_time")
-    return f" @{f['event_date']}" + (f" {t}" if t else "")
+    return f" @{date}" + (f" {t}" if t else "")
 
 
 def shared_participants_suffix(eng: Engine, fact_id: int) -> str:
@@ -167,11 +168,12 @@ def main(argv: list[str]) -> int:
             print(f"  CONFIRM? '{p.mention}' == person#{p.person_id} (P={p.p:.2f})")
     elif cmd == "ask":
         for f in eng.ask(arg):
-            print(f"[{f['canonical_name']}/{f['category']}] {f['text']}")
+            print(f"[{f['canonical_name']}/{f['category']}] {f['text']}"
+                  f"{event_suffix(f)}")
     elif cmd == "brief":
         for s, f in eng.briefing(arg):
             tag = " (OPEN LOOP)" if f["is_loop"] else ""
-            print(f"{s:5.2f}  {f['text']}{tag}")
+            print(f"{s:5.2f}  {f['text']}{event_suffix(f)}{tag}")
     elif cmd == "confirm":            # confirm <dup_id> <target_id>
         dup, target = map(int, arg.split())
         eng.merge_person(dup, target)

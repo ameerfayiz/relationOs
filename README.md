@@ -11,7 +11,7 @@ pip install jellyfish pyyaml fastapi uvicorn pytest httpx
 cp config.example.yaml config.yaml   # all settings + API keys (no env vars)
 python -m relation_os.server         # HTTP API on :8321
 python -m relation_os.telegram_bot   # needs telegram.bot_token; empty allowed_user_ids = allow all
-# bot: each Telegram sender gets an isolated graph (X-Telegram-User-Id);
+# bot: each Telegram sender gets an isolated graph (X-User-Id);
 #      send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
 #      send a photo captioned with the person's name to attach it;
 #      "/photo Arjun" or "show me picture of Arjun" to get it back;

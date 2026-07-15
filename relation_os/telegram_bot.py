@@ -22,7 +22,7 @@ Usage in chat:
 
 Auth: if telegram.allowed_user_ids is non-empty, only those Telegram user ids
 are served. An empty list allows everyone. Every request carries the sender's
-Telegram user id (X-Telegram-User-Id) so the server isolates that user's graph;
+Telegram user id (X-User-Id) so the server isolates that user's graph;
 chat_id is only used for replies. When server.internal_token is set it is also
 sent as X-Internal-Token.
 """
@@ -37,6 +37,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from . import config as cfg_mod
+from .cli import event_suffix
 from .stt import multipart
 
 _HELP_TEXT = (
@@ -135,7 +136,7 @@ class Bot:
 
     def tenant_headers(self, user_id: int | str) -> dict:
         """Identity assertion forwarded to the server on every engine call."""
-        h = {"X-Telegram-User-Id": str(user_id)}
+        h = {"X-User-Id": str(user_id)}
         token = self.cfg.server.internal_token
         if token:
             h["X-Internal-Token"] = token
@@ -218,7 +219,8 @@ class Bot:
     def _render_note(self, r: dict):
         refs = r.get("pending_references", [])
         lines = [f"saved {len(r['facts'])} fact(s):"]
-        lines += [f"• [{f['canonical_name']}] {f['text']}" for f in r["facts"]]
+        lines += [f"• [{f['canonical_name']}] {f['text']}{event_suffix(f)}"
+                  for f in r["facts"]]
         buttons = []
         for p in r.get("pending_confirms", []):
             target, dup = p.get("target", {}), p.get("dup", {})
@@ -249,7 +251,7 @@ class Bot:
         for e in r["retracted_edges"]:
             lines.append(f"🚫 unlinked: {e['relation']}")
         for f in r["facts"]:
-            lines.append(f"✅ [{f['canonical_name']}] {f['text']}")
+            lines.append(f"✅ [{f['canonical_name']}] {f['text']}{event_suffix(f)}")
         for p in r["pending_retractions"]:
             lines.append(f"❓ also forget '{p['text']}'? (#{p['fact_id']}) "
                          f"→ /forget {p['fact_id']}")
@@ -273,7 +275,7 @@ class Bot:
                 r = _http("GET", f"{self.api}/ask?"
                           + urllib.parse.urlencode({"q": text[5:]}),
                           headers=th)
-                return "\n".join(f"• [{x['person']}] {x['text']}"
+                return "\n".join(f"• [{x['person']}] {x['text']}{event_suffix(x)}"
                                  for x in r["results"]) or "nothing found"
             if text.startswith("/brief "):
                 r = _http("GET", f"{self.api}/brief/"
@@ -281,6 +283,7 @@ class Bot:
                           headers=th)
                 return "\n".join(
                     ("🔁 " if x["is_loop"] else "• ") + x["text"]
+                    + event_suffix(x)
                     + (f"  (#{x['fact_id']})" if x["is_loop"] else "")
                     for x in r["briefing"])
             if text.startswith("/entities"):
@@ -295,7 +298,7 @@ class Bot:
                 r = _http("GET", f"{self.api}/facts", headers=th)
                 return "\n".join(
                     ("🔁 " if f["is_loop"] else "• ")
-                    + f"#{f['fact_id']} [{f['person']}] {f['text']}"
+                    + f"#{f['fact_id']} [{f['person']}] {f['text']}{event_suffix(f)}"
                     for f in r["facts"]) or "no active facts"
             if text.startswith("/graph"):
                 r = _http("GET", f"{self.api}/graph", headers=th)

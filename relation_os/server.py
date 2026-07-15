@@ -7,8 +7,8 @@ client (Telegram bot, future phone app, curl) goes through this.
   Answer context and question are logged at INFO with their size.
 
 
-Multi-tenant: every request must identify the Telegram sender via
-  X-Telegram-User-Id: <numeric id|cli>
+Multi-tenant: every request must identify the caller via
+  X-User-Id: <tenant id|cli>
 and, when configured, prove bot identity via
   X-Internal-Token: <server.internal_token>
 The server auto-provisions a tenant (+ SELF node) on first sight and
@@ -52,7 +52,7 @@ from .answer import Synthesizer
 from .cli import slice_person
 from .engine import Engine
 
-TENANT_HEADER = "X-Telegram-User-Id"
+TENANT_HEADER = "X-User-Id"
 TOKEN_HEADER = "X-Internal-Token"
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             context, question)
 
     def _require_tenant(
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ) -> Engine:
         """Resolve/auto-provision the caller's tenant and return a scoped Engine.
@@ -116,18 +116,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if cfg.server.internal_token:
             if x_internal_token != cfg.server.internal_token:
                 raise HTTPException(401, "invalid or missing internal token")
-        if not x_telegram_user_id or not str(x_telegram_user_id).strip():
+        if not x_user_id or not str(x_user_id).strip():
             raise HTTPException(401, f"missing {TENANT_HEADER} header")
-        tid = db.ensure_tenant(con, str(x_telegram_user_id).strip())
+        tid = db.ensure_tenant(con, str(x_user_id).strip())
         return Engine(con, extractor, tid)
 
     def _eng(
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ) -> Engine:
         with lock:
             # ensure_tenant commits; Engine construction is pure.
-            return _require_tenant(x_telegram_user_id, x_internal_token)
+            return _require_tenant(x_user_id, x_internal_token)
 
     @app.get("/health")
     def health():
@@ -139,7 +139,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         """Render either a completed ingest or one pending reference choice."""
         nid = result["note_id"]
         facts = eng.con.execute(
-            "SELECT f.id, f.text, f.category, f.is_loop, p.canonical_name "
+            "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
+            "f.event_time, p.canonical_name "
             "FROM fact f JOIN person p ON p.id=f.person_id "
             "WHERE f.tenant_id=? AND f.source_note_id=?",
             (eng.tenant_id, nid)).fetchall()
@@ -160,22 +161,22 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/notes")
     def add_note(
             body: NoteIn,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             return _note_response(eng, eng.defer_or_ingest(body.text))
 
     @app.post("/references/{reference_id}/select")
     def select_reference(
             reference_id: int, body: ReferenceSelectionIn,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Choose one existing entity for a held contextual reference."""
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             try:
                 return _note_response(eng, eng.select_reference(
                     reference_id, body.candidate_id))
@@ -185,7 +186,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/message")
     def message(
             body: NoteIn,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Free-form utterance -> classified intent -> routed result.
@@ -201,19 +202,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return {"intent": intent.kind}
         if intent.kind == intent_mod.QUESTION:
             return {"intent": intent.kind,
-                    **_synthesize(intent.text, x_telegram_user_id, x_internal_token)}
+                    **_synthesize(intent.text, x_user_id, x_internal_token)}
         if intent.kind == intent_mod.CORRECTION:
             return {"intent": intent.kind,
                     **correct(NoteIn(text=intent.text),
-                              x_telegram_user_id, x_internal_token)}
+                              x_user_id, x_internal_token)}
         return {"intent": intent_mod.NOTE,
                 **add_note(NoteIn(text=intent.text),
-                           x_telegram_user_id, x_internal_token)}
+                           x_user_id, x_internal_token)}
 
     @app.post("/correct")
     def correct(
             body: NoteIn,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Retract what the correction contradicts, assert what it says.
@@ -221,12 +222,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         provenance. Uncertain targets come back as pending_retractions for the
         user to confirm; never silently retract."""
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             synth = Synthesizer(eng, llm) if llm else None
             corrector = cfg_mod.build_corrector(cfg, eng, synth)
             r = corrector.apply(body.text)
             facts = con.execute(
-                "SELECT f.id, f.text, p.canonical_name FROM fact f "
+                "SELECT f.id, f.text, f.event_date, f.event_time, "
+                "p.canonical_name FROM fact f "
                 "JOIN person p ON p.id=f.person_id "
                 "WHERE f.tenant_id=? AND f.source_note_id=?",
                 (eng.tenant_id, r.note_id)).fetchall()
@@ -248,12 +250,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/forget/{fact_id}")
     def forget(
             fact_id: int,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Unambiguous manual retraction — briefings already show fact ids."""
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             row = con.execute(
                 "SELECT id, text FROM fact WHERE id=? AND tenant_id=?",
                 (fact_id, eng.tenant_id)).fetchone()
@@ -265,13 +267,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/forget-edge/{edge_id}")
     def forget_edge(
             edge_id: int,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Manual edge retraction by id (GET /graph lists edge_id). Append-only:
         status flips to stale — never DELETE."""
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             names = con.execute(
                 "SELECT e.rowid AS id, e.relation, pa.canonical_name na, "
                 "pb.canonical_name nb FROM edge e "
@@ -290,7 +292,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/notes/audio")
     async def add_audio_note(
             file: UploadFile = File(...),
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         data = await file.read()
@@ -298,18 +300,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if not text:
             raise HTTPException(422, "empty transcription")
         return {"transcript": text,
-                **add_note(NoteIn(text=text), x_telegram_user_id, x_internal_token)}
+                **add_note(NoteIn(text=text), x_user_id, x_internal_token)}
 
     @app.post("/media")
     async def add_media(
             person: str = Form(...), tg_file_id: str | None = Form(None),
             caption: str | None = Form(None),
             file: UploadFile = File(...),
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             tenant_media = os.path.join(cfg.media_dir, str(eng.tenant_id))
             os.makedirs(tenant_media, exist_ok=True)
             ext = os.path.splitext(file.filename or "")[1] or ".jpg"
@@ -325,11 +327,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/media/{person}")
     def list_media(
             person: str,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             rows = eng.get_media(person)
         if not rows:
             raise HTTPException(404, f"no photos for: {person}")
@@ -341,11 +343,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/media/file/{media_id}")
     def media_file(
             media_id: int,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             r = con.execute(
                 "SELECT local_path FROM media WHERE id=? AND tenant_id=?",
                 (media_id, eng.tenant_id)).fetchone()
@@ -356,11 +358,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/confirm")
     def confirm(
             body: ConfirmIn,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             try:
                 eng.merge_person(body.dup_id, body.target_id)
             except ValueError as exc:
@@ -370,25 +372,27 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/ask")
     def ask(
             q: str, person: str | None = None, top: int = 5,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             rows = eng.ask(q, person=person, top=top)
         return {"results": [
             {"fact_id": r["id"], "person": r["canonical_name"],
              "category": r["category"], "text": r["text"],
-             "is_loop": bool(r["is_loop"])} for r in rows]}
+             "is_loop": bool(r["is_loop"]),
+             "event_date": r["event_date"], "event_time": r["event_time"]}
+            for r in rows]}
 
-    def _synthesize(q: str, x_telegram_user_id: str | None,
+    def _synthesize(q: str, x_user_id: str | None,
                     x_internal_token: str | None) -> dict:
         """Answer a question: DB reads under the lock, LLM call outside it."""
         if llm is None:
             raise HTTPException(
                 501, "synthesis needs llm.provider anthropic|groq in config.yaml")
         with lock:                       # detection+context read the DB
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             synth = Synthesizer(eng, llm)
             people = synth.detect_people(q)
             ctx = synth.context(q, people)
@@ -401,19 +405,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/answer")
     def answer(
             q: str,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
-        return _synthesize(q, x_telegram_user_id, x_internal_token)
+        return _synthesize(q, x_user_id, x_internal_token)
 
     @app.get("/brief/{person}")
     def brief(
             person: str,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             items = eng.briefing(person)
         if not items:
             raise HTTPException(404, f"unknown person: {person}")
@@ -426,20 +430,20 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/slice/{person}")
     def slc(
             person: str,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             return {"slice": slice_person(eng, person)}
 
     @app.get("/people")
     def people(
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             rows = con.execute(
                 "SELECT p.id, p.canonical_name, p.kind, "
                 "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
@@ -458,14 +462,15 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.get("/facts")
     def facts(
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Active facts with ids — the lookup list for POST /forget/{fact_id}."""
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             rows = con.execute(
-                "SELECT f.id, f.text, f.category, f.is_loop, p.canonical_name "
+                "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
+                "f.event_time, p.canonical_name "
                 "FROM fact f JOIN person p ON p.id=f.person_id "
                 "WHERE f.tenant_id=? AND f.status='active' "
                 "ORDER BY f.id DESC",
@@ -473,11 +478,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"facts": [
             {"fact_id": r["id"], "person": r["canonical_name"],
              "category": r["category"], "text": r["text"],
-             "is_loop": bool(r["is_loop"])} for r in rows]}
+             "is_loop": bool(r["is_loop"]),
+             "event_date": r["event_date"], "event_time": r["event_time"]}
+            for r in rows]}
 
     @app.get("/graph")
     def graph(
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Full tenant graph for inspection: every node + every active edge.
@@ -486,7 +493,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         human dump — including SELF as 'me' so friend-of-a-friend chains are
         visible."""
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             nodes = con.execute(
                 "SELECT id, canonical_name, kind, importance FROM person "
                 "WHERE tenant_id=? ORDER BY kind='self' DESC, kind='person' DESC, "
@@ -524,11 +531,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.post("/loops/{fact_id}/resolve")
     def resolve(
             fact_id: int,
-            x_telegram_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         with lock:
-            eng = _require_tenant(x_telegram_user_id, x_internal_token)
+            eng = _require_tenant(x_user_id, x_internal_token)
             if not eng._owns_fact(fact_id):
                 raise HTTPException(404, f"unknown fact: {fact_id}")
             eng.resolve_loop(fact_id)

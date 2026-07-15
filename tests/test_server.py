@@ -18,13 +18,24 @@ def test_note_ask_brief_flow(tmp_path):
         "person: Arjun; int: fountain pens; loop: ask about surgery @2026-08-15"},
                headers=h)
     assert r.status_code == 200 and len(r.json()["facts"]) == 2
+    note_facts = {f["text"]: f for f in r.json()["facts"]}
+    assert note_facts["ask about surgery"]["event_date"] == "2026-08-15"
+    assert note_facts["ask about surgery"]["event_time"] is None
 
     r = c.get("/ask", params={"q": "pens"}, headers=h)
-    assert any("pens" in x["text"] for x in r.json()["results"])
+    pens = next(x for x in r.json()["results"] if "pens" in x["text"])
+    assert "event_date" in pens and "event_time" in pens
 
     r = c.get("/brief/Arjun", headers=h)
     b = r.json()["briefing"]
     assert b[0]["is_loop"] is True and len(b) <= 3
+    assert b[0]["event_date"] == "2026-08-15"
+
+    listed = c.get("/facts", headers=h).json()["facts"]
+    surgery = next(f for f in listed if "surgery" in f["text"])
+    assert surgery["event_date"] == "2026-08-15"
+    pens_fact = next(f for f in listed if "pens" in f["text"])
+    assert pens_fact["event_date"] is None
 
     fid = b[0]["fact_id"]
     assert c.post(f"/loops/{fid}/resolve", headers=h).status_code == 200
@@ -84,7 +95,7 @@ def test_internal_token_required_when_configured(tmp_path):
     c, _ = client(tmp_path, internal_token="secret")
     # header without token
     r = c.post("/notes", json={"text": "person: X; int: y"},
-               headers={"X-Telegram-User-Id": "cli"})
+               headers={"X-User-Id": "cli"})
     assert r.status_code == 401
     r = c.post("/notes", json={"text": "person: X; int: y"},
                headers=tenant_headers(internal_token="secret"))
@@ -144,8 +155,15 @@ def test_bot_routes_commands(tmp_path, monkeypatch):
     assert "fountain pens" in bot.handle(1, "/ask pens", uid)
     assert "fountain pens" in bot.handle(1, "/brief Arjun", uid)
     assert "1 - Arjun — 1 facts" in bot.handle(1, "/entities", uid)
+    # Dated follow-up: gray-zone ER may fork a duplicate Arjun, so exercise the
+    # date suffix on note /facts /ask paths rather than assuming a single node.
+    note = bot.handle(
+        1, "person: Arjun; evt: met for coffee @2026-07-06 16:00", uid)
+    assert "met for coffee @2026-07-06 16:00" in note.text
     facts = bot.handle(1, "/facts", uid)
     assert "#1 [Arjun] fountain pens" in facts
+    assert "met for coffee @2026-07-06 16:00" in facts
+    assert "met for coffee @2026-07-06 16:00" in bot.handle(1, "/ask coffee", uid)
     graph = bot.handle(1, "/graph", uid)
     assert "P1 Arjun" in graph
     bot.handle(1, "person: Rashid; edge: Rashid flatmate user", uid)
