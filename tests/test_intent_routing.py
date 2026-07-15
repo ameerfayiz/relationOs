@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from secondbrain import db
 from secondbrain.config import Config
 from secondbrain.engine import Engine
+from tests.conftest import make_engine, tenant_headers
 from secondbrain.extract import RuleExtractor
 from secondbrain.intent import (CHITCHAT, NOTE, PHOTO, QUESTION, Intent,
                                 LLMIntentClassifier, RuleIntentClassifier)
@@ -33,8 +34,8 @@ class FakeLLM:
 
 # ---- 1. the confirm chip carries a real dup_id ----
 def test_pending_confirm_carries_dup_id():
-    con = db.connect(":memory:")
-    eng = Engine(con, RuleExtractor())
+    eng = make_engine()
+    con = eng.con
     eng.ingest("person: Rashid; wrk: works at Zoho")
     pending = eng.ingest("person: Rashed; fam: has a sister", auto_confirm=False)
     assert pending, "near-duplicate name should land in the gray zone"
@@ -50,12 +51,15 @@ def test_pending_confirm_carries_dup_id():
 
 def test_server_returns_dup_id_for_confirm_chip(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    c.post("/notes", json={"text": "person: Rashid; wrk: works at Zoho"})
-    r = c.post("/notes", json={"text": "person: Rashed; fam: has a sister"}).json()
+    h = tenant_headers()
+    c.post("/notes", json={"text": "person: Rashid; wrk: works at Zoho"}, headers=h)
+    r = c.post("/notes", json={"text": "person: Rashed; fam: has a sister"},
+               headers=h).json()
     chip = r["pending_confirms"][0]
     assert chip["dup_id"] and chip["person_id"]
     assert c.post("/confirm", json={"dup_id": chip["dup_id"],
-                                    "target_id": chip["person_id"]}).status_code == 200
+                                    "target_id": chip["person_id"]},
+                  headers=h).status_code == 200
 
 
 # ---- 2. the note-taker is never a NEW node; self-edges land on SELF ----
@@ -72,8 +76,9 @@ def test_speaker_maps_to_reserved_self_node():
                    "category": "fam", "event_date": None}],
         "open_loops": [],
         "edges": [{"a": "Rashid", "relation": "flatmate", "b": "speaker"}]})
-    con = db.connect(":memory:")
-    Engine(con, ex).ingest("Rashid is my flatmate")
+    eng = make_engine(extractor=ex)
+    con = eng.con
+    eng.ingest("Rashid is my flatmate")
 
     names = [r[0] for r in con.execute(
         "SELECT canonical_name FROM person WHERE kind != 'self'")]
@@ -135,38 +140,45 @@ def test_message_endpoint_routes_question_away_from_ingest(tmp_path):
     reaching /message must never create a person or a fact."""
     app = create_app(Config(db_path=str(tmp_path / "t.db")))   # provider=rule
     c = TestClient(app)
-    c.post("/notes", json={"text": "person: Rashid; fam: flatmate of the user"})
-    before = c.get("/people").json()["people"]
+    h = tenant_headers()
+    c.post("/notes", json={"text": "person: Rashid; fam: flatmate of the user"},
+           headers=h)
+    before = c.get("/people", headers=h).json()["people"]
 
     # classified as a question, so it is routed to synthesis (501 here: the rule
     # provider has no LLM) — crucially it is NOT ingested.
-    assert c.post("/message", json={"text": "who is rashid"}).status_code == 501
-    assert c.get("/people").json()["people"] == before   # nothing was saved
-    assert not [f for p in c.get("/people").json()["people"]
+    assert c.post("/message", json={"text": "who is rashid"},
+                  headers=h).status_code == 501
+    assert c.get("/people", headers=h).json()["people"] == before   # nothing was saved
+    assert not [f for p in c.get("/people", headers=h).json()["people"]
                 for f in [p] if p["open_loops"]], "no junk loop was invented"
 
 
 def test_message_endpoint_routes_whats_without_qmark(tmp_path):
     """'Whats X' without '?' must not land on the note path."""
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    h = tenant_headers()
     # synthesis needs an LLM provider — under rule this is 501, not an ingest
-    r = c.post("/message", json={"text": "Whats voicestavk"})
+    r = c.post("/message", json={"text": "Whats voicestavk"}, headers=h)
     assert r.status_code == 501
     # If it had been misrouted to note, we'd get 200 + saved 0 facts
-    assert c.get("/people").json()["people"] == []
+    assert c.get("/people", headers=h).json()["people"] == []
 
 
 def test_message_endpoint_ingests_a_statement(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    r = c.post("/message", json={"text": "person: Rashid; fam: flatmate"}).json()
+    h = tenant_headers()
+    r = c.post("/message", json={"text": "person: Rashid; fam: flatmate"},
+               headers=h).json()
     assert r["intent"] == NOTE and len(r["facts"]) == 1
 
 
 def test_message_endpoint_chitchat_stores_nothing(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    r = c.post("/message", json={"text": "Hi"}).json()
+    h = tenant_headers()
+    r = c.post("/message", json={"text": "Hi"}, headers=h).json()
     assert r["intent"] == CHITCHAT
-    assert c.get("/people").json()["people"] == []
+    assert c.get("/people", headers=h).json()["people"] == []
 
 
 # ---- relative dates: computed in Python, never by the model ----
@@ -214,8 +226,9 @@ def test_llm_extract_my_name_is_attaches_to_self():
         "facts": [{"person": "user", "text": "name is Ameer", "category": "pre",
                    "event_date": None, "event_time": None, "recurrence": None}],
         "open_loops": [], "edges": [], "contacts": [], "gifts": []})
-    con = db.connect(":memory:")
-    Engine(con, ex).ingest("My name is ameer")
+    eng = make_engine(extractor=ex)
+    con = eng.con
+    eng.ingest("My name is ameer")
 
     facts = con.execute("SELECT person_id, text FROM fact").fetchall()
     assert len(facts) == 1
@@ -233,8 +246,8 @@ def test_slice_by_id_picks_the_right_duplicate():
     """Two people both named 'Rashid'. Slicing by name resolves to one
     arbitrary fragment; slicing by id must return exactly the one asked for."""
     from secondbrain.cli import slice_person_id
-    con = db.connect(":memory:")
-    eng = Engine(con, RuleExtractor())
+    eng = make_engine()
+    con = eng.con
     eng.ingest("person: Rashid; evt: ask about who Rashid is")   # the junk one
     eng.ingest("person: Rashid; fam: Rashid is my flatmate", auto_confirm=False)
 
@@ -248,8 +261,8 @@ def test_slice_by_id_picks_the_right_duplicate():
 
 def test_detect_people_returns_every_duplicate_id():
     from secondbrain.answer import Synthesizer
-    con = db.connect(":memory:")
-    eng = Engine(con, RuleExtractor())
+    eng = make_engine()
+    con = eng.con
     eng.ingest("person: Rashid; evt: ask about who Rashid is")
     eng.ingest("person: Rashid; fam: Rashid is my flatmate", auto_confirm=False)
 

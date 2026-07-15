@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 
 from . import embed, er
-from .db import SELF_ID, now
+from .db import now, tenant_self_id
 from .extract import (CHANNELS, KINDS, Extraction, clean_edge_attrs,
                       is_self_mention, normalize_event, normalize_relation,
                       role_relation, role_walk)
@@ -77,9 +77,21 @@ class PendingReference:
 
 
 class Engine:
-    def __init__(self, con: sqlite3.Connection, extractor):
+    def __init__(self, con: sqlite3.Connection, extractor, tenant_id: int):
         self.con = con
         self.extractor = extractor
+        self.tenant_id = tenant_id
+        self.self_id = tenant_self_id(con, tenant_id)
+
+    def _owns_person(self, pid: int) -> bool:
+        return self.con.execute(
+            "SELECT 1 FROM person WHERE id=? AND tenant_id=?",
+            (pid, self.tenant_id)).fetchone() is not None
+
+    def _owns_fact(self, fact_id: int) -> bool:
+        return self.con.execute(
+            "SELECT 1 FROM fact WHERE id=? AND tenant_id=?",
+            (fact_id, self.tenant_id)).fetchone() is not None
 
     # ---------------- ingest ----------------
     def ingest(self, transcript: str, auto_confirm: bool = True,
@@ -93,8 +105,8 @@ class Engine:
         ts = now()
         if note_id is None:
             note_id = self.con.execute(
-                "INSERT INTO note(raw_transcript, created_at) VALUES(?,?)",
-                (transcript, ts)).lastrowid
+                "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
+                (self.tenant_id, transcript, ts)).lastrowid
         ext = extraction or self.extractor.extract(transcript, ts)
         bindings = bindings or {}
 
@@ -111,41 +123,41 @@ class Engine:
                 # for "user" (e.g. own name) land on the reserved SELF row.
                 for a in ext.aliases.get(ent.mention, []):
                     if a and not is_self_mention(a):
-                        er.add_alias(self.con, SELF_ID, a)
+                        er.add_alias(self.con, self.self_id, a, self.tenant_id)
                 continue
             kind = ent.kind if ent.kind in KINDS else "person"
-            r = er.resolve(self.con, ent.mention, transcript, kind)
+            r = er.resolve(self.con, ent.mention, transcript, kind, self.tenant_id)
             if r.decision == "match" or (r.decision == "confirm" and auto_confirm):
                 pid_of[ent.mention] = r.person_id
-                er.add_alias(self.con, r.person_id, ent.mention)
+                er.add_alias(self.con, r.person_id, ent.mention, self.tenant_id)
             elif r.decision == "confirm":
-                dup = er.create_person(self.con, ent.mention, kind)
+                dup = er.create_person(self.con, ent.mention, kind, self.tenant_id)
                 pid_of[ent.mention] = dup
                 pending.append(PendingConfirm(ent.mention, r.person_id, r.p, dup))
             else:
-                pid_of[ent.mention] = er.create_person(self.con, ent.mention, kind)
+                pid_of[ent.mention] = er.create_person(self.con, ent.mention, kind, self.tenant_id)
             for a in ext.aliases.get(ent.mention, []):
-                er.add_alias(self.con, pid_of[ent.mention], a)
+                er.add_alias(self.con, pid_of[ent.mention], a, self.tenant_id)
 
         for f in ext.facts:
             # Facts about the note-taker attach to the ONE reserved SELF row —
             # never to a newly created "speaker"/"I" node (invariant 10). This is
             # what makes "my name is Ameer" storable, and therefore correctable.
-            pid = (SELF_ID if is_self_mention(f.person)
+            pid = (self.self_id if is_self_mention(f.person)
                    else bindings.get(self._reference_key(f.person))
                    or pid_of.get(f.person)
                    or self._resolve_or_create(f.person, transcript))
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = "yearly" if (f.recurrence == "yearly" and date) else None
             fid = self.con.execute(
-                "INSERT INTO fact(person_id,text,category,event_date,event_time,"
+                "INSERT INTO fact(tenant_id,person_id,text,category,event_date,event_time,"
                 "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (pid, f.text, f.category, date, time_, recur, int(f.is_loop),
-                 None, note_id, ts)).lastrowid
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (self.tenant_id, pid, f.text, f.category, date, time_, recur,
+                 int(f.is_loop), None, note_id, ts)).lastrowid
             self.con.execute(
-                "INSERT INTO fact_vec(fact_id, embedding) VALUES(?,?)",
-                (fid, embed.to_blob(embed.embed(f.text))))
+                "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",
+                (fid, self.tenant_id, embed.to_blob(embed.embed(f.text))))
 
         for e in ext.edges:
             pa = self._edge_endpoint(e.a, pid_of, transcript, bindings)
@@ -154,9 +166,9 @@ class Engine:
                 continue
             attrs = clean_edge_attrs(e.attrs)
             self.con.execute(
-                "INSERT OR IGNORE INTO edge(person_a, person_b, relation, attrs,"
-                "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
-                (pa, pb, normalize_relation(e.relation),
+                "INSERT OR IGNORE INTO edge(tenant_id, person_a, person_b, relation, attrs,"
+                "source_note_id, created_at) VALUES(?,?,?,?,?,?,?)",
+                (self.tenant_id, pa, pb, normalize_relation(e.relation),
                  json.dumps(attrs, sort_keys=True) if attrs else None,
                  note_id, ts))
 
@@ -167,9 +179,9 @@ class Engine:
                    or pid_of.get(c.person)
                    or self._resolve_or_create(c.person, transcript))
             self.con.execute(
-                "INSERT OR IGNORE INTO contact(person_id, channel, value,"
-                "source_note_id, created_at) VALUES(?,?,?,?,?)",
-                (pid, c.channel if c.channel in CHANNELS else "other",
+                "INSERT OR IGNORE INTO contact(tenant_id, person_id, channel, value,"
+                "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, pid, c.channel if c.channel in CHANNELS else "other",
                  c.value.strip(), note_id, ts))
 
         for g in ext.gifts:
@@ -180,9 +192,9 @@ class Engine:
                    or self._resolve_or_create(g.person, transcript))
             date, _ = normalize_event(g.event_date)
             self.con.execute(
-                "INSERT INTO gift(person_id, item, direction, occasion, event_date,"
-                "source_note_id, created_at) VALUES(?,?,?,?,?,?,?)",
-                (pid, g.item.strip(),
+                "INSERT INTO gift(tenant_id, person_id, item, direction, occasion, event_date,"
+                "source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (self.tenant_id, pid, g.item.strip(),
                  g.direction if g.direction in ("given", "received") else "given",
                  g.occasion, date, note_id, ts))
 
@@ -196,7 +208,7 @@ class Engine:
         'Rashid is my flatmate' becomes an edge SELF-flatmate-Rashid, which is
         what makes 'friend of a friend' chains traversable from you."""
         if is_self_mention(mention):
-            return SELF_ID
+            return self.self_id
         if bindings and (pid := bindings.get(self._reference_key(mention))) is not None:
             return pid
         if mention in pid_of:
@@ -204,10 +216,10 @@ class Engine:
         return self._resolve_or_create(mention, transcript)
 
     def _resolve_or_create(self, mention: str, ctx: str, kind: str = "person") -> int:
-        r = er.resolve(self.con, mention, ctx, kind)
+        r = er.resolve(self.con, mention, ctx, kind, self.tenant_id)
         if r.person_id is not None and r.decision in ("match", "confirm"):
             return r.person_id
-        return er.create_person(self.con, mention, kind)
+        return er.create_person(self.con, mention, kind, self.tenant_id)
 
     # ---------------- reference disambiguation ----------------
     # Possessive mentions: "Disha's dad", "Zoho's employee", "Arjun's best friend".
@@ -227,40 +239,45 @@ class Engine:
         """
         return [r["id"] for r in self.con.execute(
             "SELECT DISTINCT p.id FROM person p JOIN alias a ON a.person_id=p.id "
-            "WHERE p.kind=? AND lower(a.name)=lower(?) ORDER BY p.id",
-            (kind, mention.strip()))]
+            "WHERE p.tenant_id=? AND p.kind=? AND lower(a.name)=lower(?) ORDER BY p.id",
+            (self.tenant_id, kind, mention.strip()))]
 
     def _walk_related(self, base_id: int, relation: str, walk: str) -> list[int]:
         """Active-edge candidates for a possessive role, directed correctly."""
         if walk == "parent_of_base":
             # X's dad/father: parents of X (also via inverted child edges)
             rows = self.con.execute(
-                "SELECT person_a AS id FROM edge WHERE person_b=? AND relation='parent' "
-                "AND status='active' "
-                "UNION SELECT person_b AS id FROM edge WHERE person_a=? AND "
-                "relation='child' AND status='active'", (base_id, base_id))
+                "SELECT person_a AS id FROM edge WHERE tenant_id=? AND person_b=? "
+                "AND relation='parent' AND status='active' "
+                "UNION SELECT person_b AS id FROM edge WHERE tenant_id=? AND person_a=? AND "
+                "relation='child' AND status='active'",
+                (self.tenant_id, base_id, self.tenant_id, base_id))
         elif walk == "child_of_base":
             # X's son/daughter: children of X
             rows = self.con.execute(
-                "SELECT person_b AS id FROM edge WHERE person_a=? AND relation='parent' "
-                "AND status='active' "
-                "UNION SELECT person_a AS id FROM edge WHERE person_b=? AND "
-                "relation='child' AND status='active'", (base_id, base_id))
+                "SELECT person_b AS id FROM edge WHERE tenant_id=? AND person_a=? "
+                "AND relation='parent' AND status='active' "
+                "UNION SELECT person_a AS id FROM edge WHERE tenant_id=? AND person_b=? AND "
+                "relation='child' AND status='active'",
+                (self.tenant_id, base_id, self.tenant_id, base_id))
         elif walk == "subject":
             # Org's employee / group's member: role-holder is person_a
             rows = self.con.execute(
-                "SELECT person_a AS id FROM edge WHERE person_b=? AND relation=? "
-                "AND status='active'", (base_id, relation))
+                "SELECT person_a AS id FROM edge WHERE tenant_id=? AND person_b=? "
+                "AND relation=? AND status='active'",
+                (self.tenant_id, base_id, relation))
         elif walk == "object":
             # Person's workplace / school: role-holder is person_b
             rows = self.con.execute(
-                "SELECT person_b AS id FROM edge WHERE person_a=? AND relation=? "
-                "AND status='active'", (base_id, relation))
+                "SELECT person_b AS id FROM edge WHERE tenant_id=? AND person_a=? "
+                "AND relation=? AND status='active'",
+                (self.tenant_id, base_id, relation))
         else:  # either — spouse, sibling, friend, flatmate, colleague, knows
             rows = self.con.execute(
                 "SELECT CASE WHEN person_a=? THEN person_b ELSE person_a END AS id "
-                "FROM edge WHERE (person_a=? OR person_b=?) AND relation=? "
-                "AND status='active'", (base_id, base_id, base_id, relation))
+                "FROM edge WHERE tenant_id=? AND (person_a=? OR person_b=?) AND relation=? "
+                "AND status='active'",
+                (base_id, self.tenant_id, base_id, base_id, relation))
         return [r["id"] for r in rows]
 
     def _role_candidates(self, mention: str, bindings: dict[str, int]) -> list[int] | None:
@@ -325,17 +342,25 @@ class Engine:
         ts = now()
         ext, reference, candidates, bindings = self._analyze_references(transcript, {}, ts)
         if reference is None:
-            pending = self.ingest(transcript, auto_confirm=False, extraction=ext)
-            note_id = self.con.execute("SELECT MAX(id) FROM note").fetchone()[0]
+            # _analyze_references may have deterministically resolved a
+            # possessive phrase such as "Disha's father". Preserve that
+            # binding so ingest attaches the fact to Abdul rather than
+            # creating a literal "Disha's father" person.
+            pending = self.ingest(transcript, auto_confirm=False, extraction=ext,
+                                  bindings=bindings)
+            note_id = self.con.execute(
+                "SELECT MAX(id) FROM note WHERE tenant_id=?",
+                (self.tenant_id,)).fetchone()[0]
             return {"note_id": note_id, "pending_confirms": pending,
                     "pending_reference": None}
         note_id = self.con.execute(
-            "INSERT INTO note(raw_transcript, created_at) VALUES(?,?)",
-            (transcript, ts)).lastrowid
+            "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
+            (self.tenant_id, transcript, ts)).lastrowid
         rid = self.con.execute(
-            "INSERT INTO pending_reference(note_id,reference,candidate_ids,bindings,created_at) "
-            "VALUES(?,?,?,?,?)",
-            (note_id, reference, json.dumps(candidates), json.dumps(bindings), ts)).lastrowid
+            "INSERT INTO pending_reference(tenant_id,note_id,reference,candidate_ids,"
+            "bindings,created_at) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, note_id, reference, json.dumps(candidates),
+             json.dumps(bindings), ts)).lastrowid
         self.con.commit()
         return {"note_id": note_id, "pending_confirms": [],
                 "pending_reference": PendingReference(rid, note_id, reference, candidates)}
@@ -343,27 +368,32 @@ class Engine:
     def select_reference(self, reference_id: int, candidate_id: int) -> dict:
         """Apply one user choice, then either ask the next one or ingest once."""
         row = self.con.execute(
-            "SELECT * FROM pending_reference WHERE id=? AND status='pending'",
-            (reference_id,)).fetchone()
+            "SELECT * FROM pending_reference WHERE id=? AND tenant_id=? AND status='pending'",
+            (reference_id, self.tenant_id)).fetchone()
         if row is None:
             raise ValueError("unknown or already resolved reference")
         candidates = json.loads(row["candidate_ids"])
         if candidate_id not in candidates:
             raise ValueError("candidate is not offered for this reference")
+        if not self._owns_person(candidate_id):
+            raise ValueError("candidate is not offered for this reference")
         bindings = json.loads(row["bindings"])
         bindings[self._reference_key(row["reference"])] = candidate_id
-        self.con.execute("UPDATE pending_reference SET status='resolved', bindings=? WHERE id=?",
-                         (json.dumps(bindings), reference_id))
-        note = self.con.execute("SELECT raw_transcript FROM note WHERE id=?",
-                                (row["note_id"],)).fetchone()
+        self.con.execute(
+            "UPDATE pending_reference SET status='resolved', bindings=? "
+            "WHERE id=? AND tenant_id=?",
+            (json.dumps(bindings), reference_id, self.tenant_id))
+        note = self.con.execute(
+            "SELECT raw_transcript FROM note WHERE id=? AND tenant_id=?",
+            (row["note_id"], self.tenant_id)).fetchone()
         ts = now()
         ext, reference, next_candidates, bindings = self._analyze_references(
             note["raw_transcript"], bindings, ts)
         if reference is not None:
             rid = self.con.execute(
-                "INSERT INTO pending_reference(note_id,reference,candidate_ids,bindings,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (row["note_id"], reference, json.dumps(next_candidates),
+                "INSERT INTO pending_reference(tenant_id,note_id,reference,candidate_ids,"
+                "bindings,created_at) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, row["note_id"], reference, json.dumps(next_candidates),
                  json.dumps(bindings), ts)).lastrowid
             self.con.commit()
             return {"note_id": row["note_id"], "pending_confirms": [],
@@ -372,8 +402,9 @@ class Engine:
         pending = self.ingest(note["raw_transcript"], auto_confirm=False,
                               note_id=row["note_id"], extraction=ext, bindings=bindings)
         self.con.execute(
-            "UPDATE pending_reference SET status='completed' WHERE note_id=?",
-            (row["note_id"],))
+            "UPDATE pending_reference SET status='completed' "
+            "WHERE note_id=? AND tenant_id=?",
+            (row["note_id"], self.tenant_id))
         self.con.commit()
         return {"note_id": row["note_id"], "pending_confirms": pending,
                 "pending_reference": None}
@@ -385,10 +416,13 @@ class Engine:
         fact is never rewritten or deleted, it just stops being read. History
         is the product: "why did it once think this?" stays answerable.
         """
-        self.con.execute("UPDATE fact SET status='stale' WHERE id=?", (old_fact_id,))
+        self.con.execute(
+            "UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
+            (old_fact_id, self.tenant_id))
         if new_fact_id is not None:
-            self.con.execute("UPDATE fact SET supersedes_fact_id=? WHERE id=?",
-                             (old_fact_id, new_fact_id))
+            self.con.execute(
+                "UPDATE fact SET supersedes_fact_id=? WHERE id=? AND tenant_id=?",
+                (old_fact_id, new_fact_id, self.tenant_id))
         self.con.commit()
 
     def retract_edge(self, person_a: int, person_b: int, relation: str,
@@ -398,15 +432,30 @@ class Engine:
         stops seeing it."""
         cur = self.con.execute(
             "UPDATE edge SET status='stale', retracted_note_id=? "
-            "WHERE person_a=? AND person_b=? AND relation=? AND status='active'",
-            (note_id, person_a, person_b, relation))
+            "WHERE tenant_id=? AND person_a=? AND person_b=? AND relation=? "
+            "AND status='active'",
+            (note_id, self.tenant_id, person_a, person_b, relation))
         self.con.commit()
         return cur.rowcount > 0
 
+    def retract_edge_by_id(self, edge_id: int,
+                           note_id: int | None = None) -> sqlite3.Row | None:
+        """Manual retraction by edge rowid (shown in GET /graph). Same append-
+        only flip as retract_edge — never DELETE."""
+        row = self.con.execute(
+            "SELECT rowid AS id, person_a, person_b, relation FROM edge "
+            "WHERE rowid=? AND tenant_id=? AND status='active'",
+            (edge_id, self.tenant_id)).fetchone()
+        if row is None:
+            return None
+        self.retract_edge(row["person_a"], row["person_b"], row["relation"],
+                          note_id=note_id)
+        return row
+
     def active_facts(self, person_id: int) -> list[sqlite3.Row]:
         return self.con.execute(
-            "SELECT * FROM fact WHERE person_id=? AND status='active' "
-            "ORDER BY created_at DESC", (person_id,)).fetchall()
+            "SELECT * FROM fact WHERE tenant_id=? AND person_id=? AND status='active' "
+            "ORDER BY created_at DESC", (self.tenant_id, person_id)).fetchall()
 
     # ---------------- graph traversal ----------------
     def _adjacency(self) -> dict[int, list[tuple[int, str, bool]]]:
@@ -414,8 +463,9 @@ class Engine:
         brute force is ms-fast at this scale (invariant 8), don't 'optimize'.
         Retracted edges are invisible to traversal."""
         adj: dict[int, list[tuple[int, str, bool]]] = {}
-        for e in self.con.execute("SELECT person_a, person_b, relation FROM edge "
-                                  "WHERE status='active'"):
+        for e in self.con.execute(
+                "SELECT person_a, person_b, relation FROM edge "
+                "WHERE tenant_id=? AND status='active'", (self.tenant_id,)):
             adj.setdefault(e["person_a"], []).append((e["person_b"], e["relation"], True))
             adj.setdefault(e["person_b"], []).append((e["person_a"], e["relation"], False))
         return adj
@@ -474,25 +524,27 @@ class Engine:
             f"SELECT e.*, pa.canonical_name na, pa.kind ka, "
             f"pb.canonical_name nb, pb.kind kb FROM edge e "
             f"JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
-            f"WHERE e.status='active' "
+            f"WHERE e.tenant_id=? AND e.status='active' "
             f"AND e.person_a IN ({ph}) AND e.person_b IN ({ph}) LIMIT {int(cap)}",
-            (*reach, *reach)).fetchall()
+            (self.tenant_id, *reach, *reach)).fetchall()
 
     def describe_entity(self, pid: int) -> dict:
         """Identify an entity well enough for a human to recognise it in a
         confirm chip: kind + the one fact that most distinguishes it.
         '/confirm 7 4' is unanswerable; 'the Zoho where Doshak works' is not."""
         p = self.con.execute(
-            "SELECT id, canonical_name, kind FROM person WHERE id=?", (pid,)).fetchone()
+            "SELECT id, canonical_name, kind FROM person WHERE id=? AND tenant_id=?",
+            (pid, self.tenant_id)).fetchone()
         if p is None:
             return {"id": pid, "name": "?", "kind": "person", "hint": None}
         # Candidate choices should first explain the person's relation to the
         # note-taker — "your spouse" distinguishes duplicate names better than
         # an arbitrary old fact.
         self_edge = self.con.execute(
-            "SELECT relation FROM edge WHERE status='active' AND "
+            "SELECT relation FROM edge WHERE tenant_id=? AND status='active' AND "
             "((person_a=? AND person_b=?) OR (person_a=? AND person_b=?)) "
-            "LIMIT 1", (pid, SELF_ID, SELF_ID, pid)).fetchone()
+            "LIMIT 1",
+            (self.tenant_id, pid, self.self_id, self.self_id, pid)).fetchone()
         if self_edge:
             hint = f"your {self_edge['relation'].replace('_', ' ')}"
         else:
@@ -505,8 +557,9 @@ class Engine:
                 "SELECT e.relation, pa.canonical_name na, pb.canonical_name nb, "
                 "e.person_a FROM edge e "
                 "JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
-                "WHERE e.status='active' AND (e.person_a=? OR e.person_b=?) LIMIT 1",
-                (pid, pid)).fetchone()
+                "WHERE e.tenant_id=? AND e.status='active' "
+                "AND (e.person_a=? OR e.person_b=?) LIMIT 1",
+                (self.tenant_id, pid, pid)).fetchone()
             if e:
                 other = e["nb"] if e["person_a"] == pid else e["na"]
                 hint = f"{e['relation'].replace('_', ' ')} {other}"
@@ -516,20 +569,31 @@ class Engine:
     def merge_person(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
         aliases and edges move; provenance untouched; dup row removed."""
+        if not (self._owns_person(dup_id) and self._owns_person(target_id)):
+            raise ValueError("merge targets must belong to this tenant")
+        if dup_id == self.self_id or target_id == self.self_id:
+            raise ValueError("cannot merge SELF")
         c = self.con
-        c.execute("UPDATE fact SET person_id=? WHERE person_id=?", (target_id, dup_id))
-        c.execute("UPDATE OR IGNORE contact SET person_id=? WHERE person_id=?",
-                  (target_id, dup_id))
-        c.execute("DELETE FROM contact WHERE person_id=?", (dup_id,))
-        c.execute("UPDATE gift SET person_id=? WHERE person_id=?", (target_id, dup_id))
-        c.execute("UPDATE media SET person_id=? WHERE person_id=?", (target_id, dup_id))
-        c.execute("UPDATE OR IGNORE alias SET person_id=? WHERE person_id=?",
-                  (target_id, dup_id))
-        c.execute("DELETE FROM alias WHERE person_id=?", (dup_id,))
-        c.execute("UPDATE OR IGNORE edge SET person_a=? WHERE person_a=?", (target_id, dup_id))
-        c.execute("UPDATE OR IGNORE edge SET person_b=? WHERE person_b=?", (target_id, dup_id))
-        c.execute("DELETE FROM edge WHERE person_a=? OR person_b=?", (dup_id, dup_id))
-        c.execute("DELETE FROM person WHERE id=?", (dup_id,))
+        tid = self.tenant_id
+        c.execute("UPDATE fact SET person_id=? WHERE person_id=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("UPDATE OR IGNORE contact SET person_id=? WHERE person_id=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("DELETE FROM contact WHERE person_id=? AND tenant_id=?", (dup_id, tid))
+        c.execute("UPDATE gift SET person_id=? WHERE person_id=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("UPDATE media SET person_id=? WHERE person_id=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("UPDATE OR IGNORE alias SET person_id=? WHERE person_id=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("DELETE FROM alias WHERE person_id=? AND tenant_id=?", (dup_id, tid))
+        c.execute("UPDATE OR IGNORE edge SET person_a=? WHERE person_a=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("UPDATE OR IGNORE edge SET person_b=? WHERE person_b=? AND tenant_id=?",
+                  (target_id, dup_id, tid))
+        c.execute("DELETE FROM edge WHERE tenant_id=? AND (person_a=? OR person_b=?)",
+                  (tid, dup_id, dup_id))
+        c.execute("DELETE FROM person WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
 
     def attach_media(self, person_mention: str, local_path: str,
@@ -537,40 +601,51 @@ class Engine:
                      caption: str | None = None) -> tuple[int, int]:
         """Attach a photo to a person (resolve mention, create if new).
         Returns (media_id, person_id)."""
-        pid = self._resolve_or_create(person_mention, caption or person_mention)
+        # Media follows the same reserved-SELF invariant as facts and edges:
+        # "me"/"my"/"myself"/"user" must never create a second user entity.
+        pid = (self.self_id if is_self_mention(person_mention)
+               else self._resolve_or_create(person_mention,
+                                            caption or person_mention))
         mid = self.con.execute(
-            "INSERT INTO media(person_id, local_path, tg_file_id, caption, created_at)"
-            " VALUES(?,?,?,?,?)",
-            (pid, local_path, tg_file_id, caption, now())).lastrowid
+            "INSERT INTO media(tenant_id, person_id, local_path, tg_file_id, caption, created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, pid, local_path, tg_file_id, caption, now())).lastrowid
         self.con.commit()
         return mid, pid
 
     def get_media(self, person: str) -> list[sqlite3.Row]:
-        r = er.resolve(self.con, person, person)
-        if r.person_id is None:
-            return []
+        if is_self_mention(person):
+            pid = self.self_id
+        else:
+            r = er.resolve(self.con, person, person, tenant_id=self.tenant_id)
+            if r.person_id is None:
+                return []
+            pid = r.person_id
         return self.con.execute(
             "SELECT m.*, p.canonical_name FROM media m JOIN person p ON p.id=m.person_id "
-            "WHERE m.person_id=? ORDER BY m.created_at DESC", (r.person_id,)).fetchall()
+            "WHERE m.tenant_id=? AND m.person_id=? ORDER BY m.created_at DESC",
+            (self.tenant_id, pid)).fetchall()
 
     def resolve_loop(self, fact_id: int) -> None:
-        self.con.execute("UPDATE fact SET status='resolved' WHERE id=?", (fact_id,))
+        self.con.execute(
+            "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=?",
+            (fact_id, self.tenant_id))
         self.con.commit()
 
     # ---------------- retrieval (§6) ----------------
     def ask(self, query: str, person: str | None = None, top: int = 5) -> list[sqlite3.Row]:
         pid = None
         if person:
-            r = er.resolve(self.con, person, query)
+            r = er.resolve(self.con, person, query, tenant_id=self.tenant_id)
             pid = r.person_id
         pfilter = "AND f.person_id=?" if pid else ""
-        pargs = (pid,) if pid else ()
+        pargs = (self.tenant_id, *( (pid,) if pid else () ))
 
         # Retriever 1: BM25 via FTS5
         fts_q = " OR ".join(t for t in query.lower().split() if t.isalnum()) or query
         lex = [r["id"] for r in self.con.execute(
             f"SELECT f.id FROM fact_fts ft JOIN fact f ON f.id=ft.rowid "
-            f"WHERE fact_fts MATCH ? AND f.status='active' {pfilter} "
+            f"WHERE fact_fts MATCH ? AND f.tenant_id=? AND f.status='active' {pfilter} "
             f"ORDER BY bm25(fact_fts) LIMIT 20", (fts_q, *pargs))]
 
         # Retriever 2: brute-force cosine
@@ -578,7 +653,7 @@ class Engine:
         scored = []
         for r in self.con.execute(
                 f"SELECT f.id, v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
-                f"WHERE f.status='active' {pfilter}", pargs):
+                f"WHERE f.tenant_id=? AND f.status='active' {pfilter}", pargs):
             scored.append((embed.cosine(qv, embed.from_blob(r["embedding"])), r["id"]))
         scored.sort(reverse=True)
         sem = [fid for _, fid in scored[:20]]
@@ -594,14 +669,15 @@ class Engine:
         ph = ",".join("?" * len(ordered))
         rows = self.con.execute(
             f"SELECT f.*, p.canonical_name FROM fact f JOIN person p ON p.id=f.person_id "
-            f"WHERE f.id IN ({ph})", ordered).fetchall()
+            f"WHERE f.tenant_id=? AND f.id IN ({ph})",
+            (self.tenant_id, *ordered)).fetchall()
         by_id = {r["id"]: r for r in rows}
         return [by_id[i] for i in ordered if i in by_id]
 
     # ---------------- briefing (§7) ----------------
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
-        r = er.resolve(self.con, person, person)
+        r = er.resolve(self.con, person, person, tenant_id=self.tenant_id)
         if r.person_id is None:
             return []
         return self.briefing_by_id(r.person_id, top, today)
@@ -610,14 +686,16 @@ class Engine:
                        today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
         today = today or time.time()
         row = self.con.execute(
-            "SELECT importance FROM person WHERE id=?", (person_id,)).fetchone()
+            "SELECT importance FROM person WHERE id=? AND tenant_id=?",
+            (person_id, self.tenant_id)).fetchone()
         if row is None:
             return []
         imp = row[0]
         out = []
         for f in self.con.execute(
                 "SELECT f.*, p.canonical_name FROM fact f JOIN person p ON p.id=f.person_id "
-                "WHERE f.person_id=? AND f.status='active'", (person_id,)):
+                "WHERE f.tenant_id=? AND f.person_id=? AND f.status='active'",
+                (self.tenant_id, person_id)):
             dt_days = max(0.0, (today - f["created_at"]) / 86400.0)
             score = W_LOOP * f["is_loop"] + W_REC * math.exp(-LAMBDA * dt_days) + W_IMP * imp
             ed = _event_epoch(f["event_date"], f["recurrence"], today)

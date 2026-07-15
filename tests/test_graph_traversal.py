@@ -10,11 +10,12 @@ from secondbrain.answer import Synthesizer
 from secondbrain.cli import render_path, slice_person_id
 from secondbrain.db import SELF_ID
 from secondbrain.engine import Engine
+from tests.conftest import make_engine
 from secondbrain.extract import RuleExtractor, normalize_relation
 
 
 def eng():
-    return Engine(db.connect(":memory:"), RuleExtractor())
+    return make_engine()
 
 
 def modiji_graph(e: Engine) -> None:
@@ -136,3 +137,30 @@ def test_answer_context_carries_paths_and_neighborhood():
     people = s.detect_people("whom do i know from MACE")
     ctx = s.context("whom do i know from MACE", people)
     assert "studied_at" in ctx and "Aravind" in ctx
+
+
+def test_answer_context_paths_between_two_named_people():
+    """'How can Davis connect with Mathew' needs the BFS chain between them,
+    not only SELF→each. Depth >4: colleague → spouse → knows → friend → knows."""
+    e = eng()
+    e.ingest("person: Davis; person: abhijith; edge: Davis colleague abhijith; "
+             "edge: Davis colleague user")
+    e.ingest("person: abhijith; person: Archana; edge: abhijith spouse Archana")
+    e.ingest("person: Archana; person: Modiji; edge: Archana knows Modiji")
+    e.ingest("person: Modiji; person: Trump; edge: Modiji friend Trump")
+    e.ingest("person: Trump; person: Obama; edge: Trump knows Obama")
+    e.ingest("person: Obama; person: Mathew; edge: Obama knows Mathew")
+
+    class FakeLLM:
+        def complete(self, prompt, max_tokens=1000, temperature=0.2):
+            return "x"
+
+    s = Synthesizer(e, FakeLLM())
+    people = s.detect_people("How can davis connect with mathew")
+    names = {n for _, n in people}
+    assert {"Davis", "Mathew"} <= names
+    ctx = s.context("How can davis connect with mathew", people)
+    assert "PATH P" in ctx and "(Davis)" in ctx and "(Mathew)" in ctx
+    # The authoritative corridor must be present — not inventable from scraps.
+    for hop in ("abhijith", "Archana", "Modiji", "Trump", "Obama"):
+        assert hop in ctx

@@ -1,12 +1,13 @@
 from secondbrain import db
 from secondbrain.answer import Synthesizer
 from secondbrain.engine import Engine
+from tests.conftest import make_engine, tenant_headers
 from secondbrain.extract import RuleExtractor
 from secondbrain.llm import LLMClient
 
 
 def engine():
-    e = Engine(db.connect(":memory:"), RuleExtractor())
+    e = make_engine()
     e.ingest("person: Arjun; alias: AJ; int: collects vintage fountain pens; "
              "fam: daughter got into medical school; "
              "hea: knee surgery, stressed @2026-08-15; "
@@ -88,11 +89,40 @@ def test_server_answer_endpoint(tmp_path, monkeypatch):
     from secondbrain.extract import RuleExtractor
     monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
     c = TestClient(create_app(cfg))
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"})
-    r = c.get("/answer", params={"q": "gift for Arjun?"})
+    h = tenant_headers()
+    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.get("/answer", params={"q": "gift for Arjun?"}, headers=h)
     assert r.status_code == 200
     assert r.json()["people"] == ["Arjun"]
     assert "fountain-pen" in r.json()["answer"]
+
+
+def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
+    import logging
+    from fastapi.testclient import TestClient
+    from secondbrain.config import Config, LLMConfig
+    from secondbrain.server import create_app
+    import secondbrain.config as cfg_mod
+    import secondbrain.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod.LLMClient, "complete",
+                        lambda self, p, max_tokens=1000, temperature=0.2: "A pen.")
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
+    cfg = Config(db_path=str(tmp_path / "t.db"),
+                 llm=LLMConfig(provider="groq", groq_api_key="x"))
+    c = TestClient(create_app(cfg))
+    h = tenant_headers()
+    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+
+    with caplog.at_level(logging.INFO, logger="secondbrain"):
+        r = c.get("/answer", params={"q": "gift for Arjun?"}, headers=h)
+
+    assert r.status_code == 200
+    assert "LLM input for question synthesis" in caplog.text
+    assert "Context:" in caplog.text
+    assert "fountain pens" in caplog.text
+    assert "Question:\ngift for Arjun?" in caplog.text
+    assert "You are the user's second brain" not in caplog.text
 
 
 def test_server_answer_501_without_llm(tmp_path):
@@ -100,7 +130,8 @@ def test_server_answer_501_without_llm(tmp_path):
     from secondbrain.config import Config
     from secondbrain.server import create_app
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    assert c.get("/answer", params={"q": "x?"}).status_code == 501
+    assert c.get("/answer", params={"q": "x?"},
+                 headers=tenant_headers()).status_code == 501
 
 
 def test_bot_delegates_plain_text_to_message_endpoint(monkeypatch):
@@ -110,21 +141,21 @@ def test_bot_delegates_plain_text_to_message_endpoint(monkeypatch):
     import secondbrain.telegram_bot as tb
     calls = []
 
-    def fake_http(method, url, payload=None):
+    def fake_http(method, url, payload=None, headers=None):
         calls.append(url)
         return {"intent": "question", "answer": "A pen.", "people": ["Arjun"]}
 
     monkeypatch.setattr(tb, "_http", fake_http)
     bot = tb.Bot(Config())
-    out = bot.handle(1, "What gift should I get Arjun?")
+    out = bot.handle(1, "What gift should I get Arjun?", user_id=1)
     assert "/message" in calls[0]
     assert "A pen." in out and "based on: Arjun" in out
 
     # /note is the explicit override: straight to /notes, never classified.
     calls.clear()
-    monkeypatch.setattr(tb, "_http", lambda m, u, p=None: calls.append(u) or
+    monkeypatch.setattr(tb, "_http", lambda m, u, p=None, headers=None: calls.append(u) or
                         {"facts": [], "pending_confirms": []})
-    bot.handle(1, "/note met someone new?")
+    bot.handle(1, "/note met someone new?", user_id=1)
     assert "/notes" in calls[0] and "/message" not in calls[0]
 
 
@@ -138,7 +169,7 @@ def test_edge_only_person_answerable():
         '"facts":[{"person":"Sara","text":"software developer at Infosys",'
         '"category":"wrk","event_date":null}],"open_loops":[],'
         '"edges":[{"a":"Arjun","relation":"spouse","b":"Sara"}]}')
-    e = Engine(db.connect(":memory:"), ex)
+    e = make_engine(extractor=ex)
     e.ingest("arjuns wife sara is working as software developer at infosys")
     s = synth(e)
 
@@ -164,7 +195,7 @@ def test_same_moment_enrichment():
         '{"person":"Disha","text":"went to the park with user","category":"evt","event_date":"2026-07-14"},'
         '{"person":"Aravind","text":"met at the park, was with his kids","category":"evt","event_date":"2026-07-14"}],'
         '"open_loops":[],"edges":[]}')
-    e = Engine(db.connect(":memory:"), ex)
+    e = make_engine(extractor=ex)
     e.ingest("me and disha went to park today, met aravind there, he was with his kids")
     s = synth(e)
     people = s.detect_people("when did i meet aravind for the last time?")

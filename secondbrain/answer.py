@@ -16,7 +16,6 @@ import time
 import jellyfish
 
 from .cli import event_suffix, render_path, slice_person_id
-from .db import SELF_ID
 from .engine import Engine
 from .llm import LLMClient
 
@@ -31,11 +30,12 @@ follow-up]; categories: fam=family wrk=work hea=health int=interest \
 pre=preference evt=event; k:org/place/event/group = the entity's kind when \
 not a person. E lines are relationships, read left to right ("A parent B" = \
 A is B's parent), with optional {{role=... since=... date=...}} attributes. \
-PATH lines are connection chains from the user ("me") through people they \
-know; use them to explain how the user can reach someone or who they know \
-at an organization. C lines are contact details the user was given. G lines \
-are the gift log — "given" means the user gave it, so never suggest \
-re-gifting a given item):
+PATH lines are connection chains (starting at "me" when from the user, or \
+at a named person when answering how two people connect); use them as the \
+authoritative route — phrase that chain, do not invent a different one. \
+Also use them to explain who the user knows at an organization. C lines \
+are contact details the user was given. G lines are the gift log — \
+"given" means the user gave it, so never suggest re-gifting a given item):
 
 {context}
 
@@ -56,6 +56,9 @@ Answer:"""
 
 MAX_PEOPLE = 3          # cap context: at most 3 slices per question
 GLOBAL_TOP_K = 8        # fallback context size when no person detected
+# Deep enough for "how can A connect with B" through multi-hop colleague/
+# spouse/org chains; BFS stays trivial at CRM scale (invariant 8).
+PATH_DEPTH = 8
 
 
 class Synthesizer:
@@ -80,7 +83,8 @@ class Synthesizer:
         for r in self.eng.con.execute(
                 "SELECT a.person_id, a.name, a.phonetic_key, p.canonical_name "
                 "FROM alias a JOIN person p ON p.id = a.person_id "
-                "WHERE p.kind != 'self'"):
+                "WHERE a.tenant_id=? AND p.kind != 'self'",
+                (self.eng.tenant_id,)):
             alias = r["name"].lower()
             def near(w: str) -> bool:
                 jw = jellyfish.jaro_winkler_similarity(alias, w)
@@ -101,10 +105,13 @@ class Synthesizer:
             f"SELECT DISTINCT f2.id, f2.category, f2.text, f2.event_date, "
             f"f2.event_time, p.canonical_name FROM fact f1 "
             f"JOIN fact f2 ON f2.source_note_id = f1.source_note_id "
+            f"AND f2.tenant_id = f1.tenant_id "
             f"AND f2.person_id NOT IN ({ph}) "
             f"JOIN person p ON p.id = f2.person_id "
-            f"WHERE f1.person_id IN ({ph}) AND f2.status='active' "
-            f"LIMIT 10", (*pids, *pids)).fetchall()
+            f"WHERE f1.tenant_id=? AND f1.person_id IN ({ph}) "
+            f"AND f2.status='active' "
+            f"LIMIT 10",
+            (*pids, self.eng.tenant_id, *pids)).fetchall()
         lines = [f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
                  + event_suffix(r)
                  for r in rows
@@ -113,20 +120,27 @@ class Synthesizer:
                 + "\n".join(lines)) if lines else ""
 
     def _graph_lines(self, pids: list[int], already: str) -> str:
-        """Traversal context: the 2-hop edge neighborhood of every detected
-        entity, plus connection chains from the user (SELF) to each. This is
-        what turns 'whom do I know from Zoho' and 'how do I reach X' into
-        graph questions instead of text-search questions. Deterministic BFS;
-        the LLM only reads the result."""
+        """Traversal context: edge neighborhood of every detected entity, plus
+        connection chains from SELF to each — and, when ≥2 people are named,
+        the chain *between* them. That is what answers 'how can Davis connect
+        with Mathew': deterministic BFS, the LLM only phrases the PATH line."""
         lines: list[str] = []
-        for e in self.eng.edges_within(pids, depth=2):
+        # Two named people usually sit farther apart than an org neighborhood;
+        # deepen + raise the cap so the corridor between them is visible too.
+        depth, cap = (3, 40) if len(pids) >= 2 else (2, 20)
+        for e in self.eng.edges_within(pids, depth=depth, cap=cap):
             line = (f"E P{e['person_a']}({e['na']}) {e['relation']} "
                     f"P{e['person_b']}({e['nb']})")
             if line not in already and line not in lines:
                 lines.append(line)
         for pid in pids:
-            for path in self.eng.paths(SELF_ID, pid):
+            for path in self.eng.paths(self.eng.self_id, pid,
+                                       max_depth=PATH_DEPTH):
                 lines.append(render_path(self.eng.con, path))
+        for i, a in enumerate(pids):
+            for b in pids[i + 1:]:
+                for path in self.eng.paths(a, b, max_depth=PATH_DEPTH):
+                    lines.append(render_path(self.eng.con, path, start_id=a))
         return ("\n# graph neighborhood and connection chains:\n"
                 + "\n".join(lines)) if lines else ""
 
@@ -148,9 +162,9 @@ class Synthesizer:
                     f"SELECT e.relation, pa.canonical_name na, pb.canonical_name nb "
                     f"FROM edge e JOIN person pa ON pa.id=e.person_a "
                     f"JOIN person pb ON pb.id=e.person_b "
-                    f"WHERE e.status='active' "
+                    f"WHERE e.tenant_id=? AND e.status='active' "
                     f"AND (e.person_a IN ({ph}) OR e.person_b IN ({ph}))",
-                    (*pids, *pids)):
+                    (self.eng.tenant_id, *pids, *pids)):
                 lines.append(f"E {e['na']} {e['relation']} {e['nb']}")
         return "\n".join(dict.fromkeys(lines)) or "(no matching facts)"
 

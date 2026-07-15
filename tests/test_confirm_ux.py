@@ -10,13 +10,14 @@ from fastapi.testclient import TestClient
 from secondbrain import db
 from secondbrain.config import Config
 from secondbrain.engine import Engine
+from tests.conftest import make_engine, tenant_headers
 from secondbrain.extract import RuleExtractor
 from secondbrain.server import create_app
 from secondbrain.telegram_bot import Bot, Reply, describe
 
 
 def test_describe_entity_gives_a_recognisable_hint():
-    e = Engine(db.connect(":memory:"), RuleExtractor())
+    e = make_engine()
     e.ingest("org: Zohi; wrk: Doshak works here")
     e.ingest("person: Riswan; fam: was a hostelmate of user")
     zohi = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
@@ -33,7 +34,7 @@ def test_describe_entity_gives_a_recognisable_hint():
 
 def test_describe_entity_falls_back_to_a_relationship():
     """An entity with no facts is still identifiable by who it's linked to."""
-    e = Engine(db.connect(":memory:"), RuleExtractor())
+    e = make_engine()
     e.ingest("person: Aravind; org: MACE; edge: Aravind studied_at MACE")
     mace = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
     d = e.describe_entity(mace)
@@ -52,8 +53,10 @@ def test_describe_label_names_the_kind_for_non_people():
 
 def test_server_confirm_chip_carries_identity(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    c.post("/notes", json={"text": "org: Zohi; wrk: Doshak works here"})
-    r = c.post("/notes", json={"text": "org: Zoho; wrk: Sreedar Vembu is CEO"}).json()
+    h = tenant_headers()
+    c.post("/notes", json={"text": "org: Zohi; wrk: Doshak works here"}, headers=h)
+    r = c.post("/notes", json={"text": "org: Zoho; wrk: Sreedar Vembu is CEO"},
+               headers=h).json()
     chip = r["pending_confirms"][0]
     assert chip["target"]["kind"] == "org"        # not "person"
     assert chip["target"]["name"] == "Zohi"
@@ -63,14 +66,14 @@ def test_server_confirm_chip_carries_identity(tmp_path):
 
 def test_bot_renders_confirm_as_tappable_buttons(monkeypatch):
     """No more '/confirm 7 4': the chip is a button naming what it will merge."""
-    monkeypatch.setattr(tb, "_http", lambda m, u, p=None: {
+    monkeypatch.setattr(tb, "_http", lambda m, u, p=None, headers=None: {
         "intent": "note", "facts": [],
         "pending_confirms": [{
             "mention": "Zoho", "person_id": 4, "dup_id": 7, "p": 0.66,
             "target": {"id": 4, "name": "Zohi", "kind": "org",
                        "hint": "Doshak works here"},
             "dup": {"id": 7, "name": "Zoho", "kind": "org", "hint": None}}]})
-    reply = Bot(Config()).handle(1, "Doshak knows Sreedar Vembu")
+    reply = Bot(Config()).handle(1, "Doshak knows Sreedar Vembu", user_id=1)
 
     assert isinstance(reply, Reply)
     assert "Zohi (org, Doshak works here)" in reply.text
@@ -81,7 +84,7 @@ def test_bot_renders_confirm_as_tappable_buttons(monkeypatch):
 
 
 def test_bot_renders_reference_choices_one_per_row(monkeypatch):
-    monkeypatch.setattr(tb, "_http", lambda m, u, p=None: {
+    monkeypatch.setattr(tb, "_http", lambda m, u, p=None, headers=None: {
         "intent": "note", "facts": [], "pending_confirms": [],
         "pending_references": [{
             "id": 12, "reference": "Disha",
@@ -90,7 +93,7 @@ def test_bot_renders_reference_choices_one_per_row(monkeypatch):
                 {"id": 9, "name": "Disha", "kind": "person", "hint": "works at Zoho"},
             ],
         }]})
-    reply = Bot(Config()).handle(1, "Disha's father has a brother")
+    reply = Bot(Config()).handle(1, "Disha's father has a brother", user_id=1)
 
     assert isinstance(reply, Reply)
     assert "Which Disha did you mean?" in reply.text
@@ -107,21 +110,21 @@ def test_callback_data_within_telegram_64_byte_cap():
 def test_bot_handles_button_tap(monkeypatch):
     calls = []
 
-    def fake_http(method, url, payload=None):
+    def fake_http(method, url, payload=None, headers=None):
         calls.append((url, payload))
         return {"merged": 7, "into": 4}
 
     monkeypatch.setattr(tb, "_http", fake_http)
     bot = Bot(Config())
 
-    out = bot.handle_callback({"id": "cq1", "data": "m:7:4"})
+    out = bot.handle_callback({"id": "cq1", "data": "m:7:4", "from": {"id": 99}})
     assert "merged" in out
     assert any("answerCallbackQuery" in u for u, _ in calls)   # stop the spinner
     assert ("http://127.0.0.1:8321/confirm",
             {"dup_id": 7, "target_id": 4}) in calls
 
     calls.clear()
-    out = bot.handle_callback({"id": "cq2", "data": "k:7"})
+    out = bot.handle_callback({"id": "cq2", "data": "k:7", "from": {"id": 99}})
     assert "separate" in out
     assert not any("/confirm" in u for u, _ in calls)   # 'no' merges nothing
 
@@ -129,7 +132,7 @@ def test_bot_handles_button_tap(monkeypatch):
 def test_bot_reference_choice_calls_server_and_renders_next_state(monkeypatch):
     calls = []
 
-    def fake_http(method, url, payload=None):
+    def fake_http(method, url, payload=None, headers=None):
         calls.append((url, payload))
         if "answerCallbackQuery" in url:
             return {}
@@ -137,7 +140,8 @@ def test_bot_reference_choice_calls_server_and_renders_next_state(monkeypatch):
                 "pending_confirms": [], "pending_references": []}
 
     monkeypatch.setattr(tb, "_http", fake_http)
-    out = Bot(Config()).handle_callback({"id": "cq1", "data": "r:12:4"})
+    out = Bot(Config()).handle_callback(
+        {"id": "cq1", "data": "r:12:4", "from": {"id": 99}})
     assert isinstance(out, Reply)
     assert "pharmacist" in out.text
     assert ("http://127.0.0.1:8321/references/12/select",
@@ -151,7 +155,7 @@ def test_run_loop_no_longer_discards_button_taps(monkeypatch):
     class Stop(Exception):
         pass
 
-    def fake_http(method, url, payload=None):
+    def fake_http(method, url, payload=None, headers=None):
         if "getUpdates" in url:
             if sent:
                 raise Stop()

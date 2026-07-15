@@ -6,13 +6,15 @@ db:
   media_dir: media        # photos stored here
 
 llm:
-  provider: rule          # rule | anthropic | groq
+  provider: rule          # rule | anthropic | groq | gemini
                           # 'rule' = deterministic grammar parser, no API needed
   model: null             # null -> provider default
                           # anthropic: claude-haiku-4-5-20251001
                           # groq:      llama-3.3-70b-versatile
+                          # gemini:    gemini-flash-lite-latest
   anthropic_api_key: ""
   groq_api_key: ""
+  gemini_api_key: ""
 
 stt:
   provider: groq          # whisper-large-v3-turbo runs on Groq; uses llm.groq_api_key
@@ -21,9 +23,10 @@ stt:
 server:
   host: 127.0.0.1
   port: 8321
+  internal_token: ""      # shared with the bot (X-Internal-Token); empty = localhost trust
 
 telegram:
   bot_token: ""           # from @BotFather
-  allowed_user_ids: []    # Telegram numeric user ids; empty = allow everyone
+  allowed_user_ids: []    # Telegram numeric user ids; empty = allow everyone (each gets own graph)
   server_url: http://127.0.0.1:8321
   poll_timeout: 30

@@ -1,4 +1,4 @@
-"""Provider-agnostic LLM completion client (Anthropic | Groq).
+"""Provider-agnostic LLM completion client (Anthropic | Groq | Gemini).
 
 Shared by extraction (llm_extract) and synthesis (answer). Configured from
 config.yaml only. Also owns the shared HTTP POST used by stt.py.
@@ -9,11 +9,13 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_MODEL = {
     "anthropic": "claude-haiku-4-5-20251001",
     "groq": "llama-3.3-70b-versatile",
+    "gemini": "gemini-flash-lite-latest",
 }
 # Groq sits behind Cloudflare, which blocks urllib's default UA with a bare
 # "error code: 1010" 403. Any identifiable UA gets through.
@@ -89,7 +91,7 @@ class LLMClient:
                 {"anthropic-version": "2023-06-01",
                  **({"x-api-key": self.api_key} if self.api_key else {})})
             text = "".join(b.get("text", "") for b in data["content"])
-        else:
+        elif self.provider == "groq":
             data = self._post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 {"model": self.model, "max_completion_tokens": max_tokens,
@@ -97,4 +99,36 @@ class LLMClient:
                  "messages": [{"role": "user", "content": prompt}]},
                 {"Authorization": f"Bearer {self.api_key}"})
             text = data["choices"][0]["message"]["content"] or ""
+        else:  # Gemini Generative Language API
+            # Keep the provider-specific shape from the Gemini REST example.
+            # streamGenerateContent without alt=sse returns JSON and lets the
+            # shared retrying `post()` implementation remain transport-agnostic.
+            model = urllib.parse.quote(self.model, safe="-_.")
+            key = urllib.parse.quote(self.api_key, safe="")
+            data = self._post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model}:streamGenerateContent?key={key}",
+                {
+                    "contents": [{
+                        "role": "user",
+                        "parts": [{"text": prompt}],
+                    }],
+                    "generationConfig": {
+                        "maxOutputTokens": max_tokens,
+                        "temperature": temperature,
+                        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                    },
+                },
+                {},
+            )
+            # The endpoint normally returns one GenerateContentResponse. Be
+            # permissive about a response array so a proxy/SDK stream wrapper
+            # still produces a usable completion.
+            chunks = data if isinstance(data, list) else [data]
+            text = "".join(
+                part.get("text", "")
+                for chunk in chunks
+                for candidate in chunk.get("candidates", [])[:1]
+                for part in candidate.get("content", {}).get("parts", [])
+            )
         return _THINK.sub("", text).strip()

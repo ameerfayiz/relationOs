@@ -11,12 +11,13 @@ pip install jellyfish pyyaml fastapi uvicorn pytest httpx
 cp config.example.yaml config.yaml   # all settings + API keys (no env vars)
 python -m secondbrain.server         # HTTP API on :8321
 python -m secondbrain.telegram_bot   # needs telegram.bot_token; empty allowed_user_ids = allow all
-# bot: send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
+# bot: each Telegram sender gets an isolated graph (X-Telegram-User-Id);
+#      send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
 #      send a photo captioned with the person's name to attach it;
 #      "/photo Arjun" or "show me picture of Arjun" to get it back;
 #      end any message with "?" and the LLM answers by reasoning over the graph:
 #      "What gift should I get Arjun?" -> grounded in pens + surgery + daughter
-python -m pytest tests/            # 8 tests
+python -m pytest tests/            # must stay green
 
 python -m secondbrain.cli note  "person: Arjun; alias: AJ; int: fountain pens"
 python -m secondbrain.cli note  "person: Arjoon; loop: ask about surgery @2026-08-15"
@@ -37,7 +38,7 @@ python -m secondbrain.cli slice AJ                 # ~15-token/line LLM context
 | `extract.py` | 4 | Extractor interface + deterministic grammar mock |
 | `embed.py` | 2 | Embedding interface + hashing embedder |
 | `cli.py` | 11 | Product loop + token-lean slice serializer |
-| `llm_extract.py` | 4 | Real sentence→graph: Anthropic API adapter, constrained-JSON prompt (set ANTHROPIC_API_KEY; on Android swap `_call` for MediaPipe/Gemma) |
+| `llm_extract.py` | 4 | Real sentence→graph: Anthropic, Groq, or Gemini adapter, constrained-JSON prompt (configure the selected API key in `config.yaml`; on Android swap `_call` for MediaPipe/Gemma) |
 
 ## The two intentional stubs
 

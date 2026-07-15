@@ -23,7 +23,6 @@ import json
 from dataclasses import dataclass, field
 
 from . import embed
-from .db import SELF_ID
 from .extract import Extraction, is_self_mention, normalize_relation
 
 # A relation with ONE current target: a new value replaces the old one.
@@ -78,9 +77,12 @@ class RuleCorrector:
 
         # 1. Assert the new truth first: a correction still says something true.
         self.eng.ingest(text, auto_confirm=True)
-        note_id = con.execute("SELECT MAX(id) FROM note").fetchone()[0]
+        note_id = con.execute(
+            "SELECT MAX(id) FROM note WHERE tenant_id=?",
+            (self.eng.tenant_id,)).fetchone()[0]
         new_rows = con.execute(
-            "SELECT * FROM fact WHERE source_note_id=?", (note_id,)).fetchall()
+            "SELECT * FROM fact WHERE tenant_id=? AND source_note_id=?",
+            (self.eng.tenant_id, note_id)).fetchall()
 
         res = CorrectionResult(note_id=note_id,
                                new_facts=[r["id"] for r in new_rows])
@@ -92,8 +94,9 @@ class RuleCorrector:
                     self.eng.supersede_fact(old_id, new["id"])
                     res.retracted_facts.append(old_id)
                 elif score >= T_ASK:
-                    old = con.execute("SELECT text FROM fact WHERE id=?",
-                                      (old_id,)).fetchone()
+                    old = con.execute(
+                        "SELECT text FROM fact WHERE id=? AND tenant_id=?",
+                        (old_id, self.eng.tenant_id)).fetchone()
                     res.pending.append(PendingRetraction(
                         old_id, old["text"], round(score, 2), new["id"]))
 
@@ -103,19 +106,22 @@ class RuleCorrector:
     # ---- target selection ----
     def _active_fact_ids(self) -> set[int]:
         return {r["id"] for r in self.eng.con.execute(
-            "SELECT id FROM fact WHERE status='active'")}
+            "SELECT id FROM fact WHERE tenant_id=? AND status='active'",
+            (self.eng.tenant_id,))}
 
     def _conflicts(self, new_fact, before: set[int]) -> list[tuple[int, float]]:
         """Stored facts the new one restates: same entity, same category,
         topically close. Ranked; only pre-existing facts are candidates."""
         nv = embed.from_blob(self.eng.con.execute(
-            "SELECT embedding FROM fact_vec WHERE fact_id=?",
-            (new_fact["id"],)).fetchone()["embedding"])
+            "SELECT embedding FROM fact_vec WHERE fact_id=? AND tenant_id=?",
+            (new_fact["id"], self.eng.tenant_id)).fetchone()["embedding"])
         out = []
         for r in self.eng.con.execute(
                 "SELECT f.id, v.embedding FROM fact f JOIN fact_vec v ON v.fact_id=f.id "
-                "WHERE f.person_id=? AND f.category=? AND f.status='active' AND f.id!=?",
-                (new_fact["person_id"], new_fact["category"], new_fact["id"])):
+                "WHERE f.tenant_id=? AND f.person_id=? AND f.category=? "
+                "AND f.status='active' AND f.id!=?",
+                (self.eng.tenant_id, new_fact["person_id"], new_fact["category"],
+                 new_fact["id"])):
             if r["id"] not in before:            # never retract a sibling from
                 continue                         # this same correction note
             score = embed.cosine(nv, embed.from_blob(r["embedding"]))
@@ -127,18 +133,20 @@ class RuleCorrector:
         """A functional relation has one current target: asserting a new one
         retracts the old. 'me works_at Voicestack' kills 'me works_at Voicetech'."""
         con = self.eng.con
+        tid = self.eng.tenant_id
         gone: list[tuple[int, str, int]] = []
         fresh = con.execute(
             "SELECT person_a, person_b, relation FROM edge "
-            "WHERE source_note_id=? AND status='active'", (note_id,)).fetchall()
+            "WHERE tenant_id=? AND source_note_id=? AND status='active'",
+            (tid, note_id)).fetchall()
         for e in fresh:
             if e["relation"] not in FUNCTIONAL_RELATIONS:
                 continue
             for old in con.execute(
                     "SELECT person_a, person_b, relation FROM edge "
-                    "WHERE person_a=? AND relation=? AND person_b!=? "
+                    "WHERE tenant_id=? AND person_a=? AND relation=? AND person_b!=? "
                     "AND status='active'",
-                    (e["person_a"], e["relation"], e["person_b"])):
+                    (tid, e["person_a"], e["relation"], e["person_b"])):
                 if self.eng.retract_edge(old["person_a"], old["person_b"],
                                          old["relation"], note_id):
                     gone.append((old["person_a"], old["relation"], old["person_b"]))
@@ -178,7 +186,8 @@ class LLMCorrector:
         people = self.synth.detect_people(text)
         context = self.synth.context(text, people) if people else ""
         before = {r["id"] for r in self.eng.con.execute(
-            "SELECT id FROM fact WHERE status='active'")}
+            "SELECT id FROM fact WHERE tenant_id=? AND status='active'",
+            (self.eng.tenant_id,))}
 
         try:
             j = json.loads(clean_json(self.client.complete(
@@ -191,9 +200,12 @@ class LLMCorrector:
         # Assert the new truth.
         self.eng.ingest(text, auto_confirm=True)
         con = self.eng.con
-        note_id = con.execute("SELECT MAX(id) FROM note").fetchone()[0]
+        note_id = con.execute(
+            "SELECT MAX(id) FROM note WHERE tenant_id=?",
+            (self.eng.tenant_id,)).fetchone()[0]
         new_rows = con.execute(
-            "SELECT id FROM fact WHERE source_note_id=?", (note_id,)).fetchall()
+            "SELECT id FROM fact WHERE tenant_id=? AND source_note_id=?",
+            (self.eng.tenant_id, note_id)).fetchall()
         new_ids = [r["id"] for r in new_rows]
         res = CorrectionResult(note_id=note_id, new_facts=new_ids)
 

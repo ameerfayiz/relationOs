@@ -12,10 +12,11 @@ import yaml
 
 @dataclass
 class LLMConfig:
-    provider: str = "rule"          # rule | anthropic | groq
+    provider: str = "rule"          # rule | anthropic | groq | gemini
     model: str | None = None
     anthropic_api_key: str = ""
     groq_api_key: str = ""
+    gemini_api_key: str = ""
 
 
 @dataclass
@@ -28,6 +29,10 @@ class STTConfig:
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8321
+    # Shared secret the bot sends as X-Internal-Token. Empty = trust any
+    # caller that supplies X-Telegram-User-Id (localhost/dev). Set a token
+    # whenever the server is reachable beyond the bot process.
+    internal_token: str = ""
 
 
 @dataclass
@@ -74,8 +79,7 @@ def build_extractor(cfg: Config):
         from .extract import RuleExtractor
         return RuleExtractor()
     from .llm_extract import LLMExtractor
-    key = (cfg.llm.anthropic_api_key if cfg.llm.provider == "anthropic"
-           else cfg.llm.groq_api_key)
+    key = _llm_key(cfg)
     return LLMExtractor(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
 
 
@@ -107,6 +111,14 @@ def build_llm(cfg: Config):
     if cfg.llm.provider == "rule":
         return None
     from .llm import LLMClient
-    key = (cfg.llm.anthropic_api_key if cfg.llm.provider == "anthropic"
-           else cfg.llm.groq_api_key)
+    key = _llm_key(cfg)
     return LLMClient(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
+
+
+def _llm_key(cfg: Config) -> str:
+    """Return the configured provider's API key; config.yaml is the only source."""
+    return {
+        "anthropic": cfg.llm.anthropic_api_key,
+        "groq": cfg.llm.groq_api_key,
+        "gemini": cfg.llm.gemini_api_key,
+    }.get(cfg.llm.provider, "")

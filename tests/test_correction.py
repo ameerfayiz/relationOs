@@ -14,13 +14,14 @@ from secondbrain.config import Config
 from secondbrain.correct import (T_ASK, T_RETRACT, LLMCorrector, RuleCorrector)
 from secondbrain.db import SELF_ID
 from secondbrain.engine import Engine
+from tests.conftest import make_engine, tenant_headers
 from secondbrain.extract import RuleExtractor
 from secondbrain.intent import CORRECTION, NOTE, RuleIntentClassifier
 from secondbrain.server import create_app
 
 
 def eng():
-    return Engine(db.connect(":memory:"), RuleExtractor())
+    return make_engine()
 
 
 def facts(e, status=None):
@@ -126,6 +127,17 @@ def test_retracted_edge_vanishes_from_traversal():
     assert e.edges_within([bjp], depth=2) == []
 
 
+def test_retract_edge_by_id():
+    e = eng()
+    e.ingest("person: Rashid; edge: Rashid flatmate user")
+    eid = e.con.execute(
+        "SELECT rowid FROM edge WHERE status='active'").fetchone()[0]
+    assert e.retract_edge_by_id(eid) is not None
+    assert e.con.execute(
+        "SELECT status FROM edge WHERE rowid=?", (eid,)).fetchone()[0] == "stale"
+    assert e.retract_edge_by_id(eid) is None
+
+
 # ---- the corrector: gray zone, never silent ----
 def test_corrector_supersedes_confident_match():
     e = eng()
@@ -219,9 +231,12 @@ def test_message_endpoint_routes_correction(tmp_path):
     # read as a correction ("not X" trips the rule classifier). With an LLM
     # provider this is plain speech: "actually he works at Voicestack".
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"})
+    h = tenant_headers()
+    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers=h)
     r = c.post("/message", json={
-        "text": "person: Arjun; wrk: works at Voicestack not Infosys"}).json()
+        "text": "person: Arjun; wrk: works at Voicestack not Infosys"},
+               headers=h).json()
     assert r["intent"] == CORRECTION
     assert r["retracted_facts"], "the wrong fact must be retracted"
     assert r["facts"], "the new truth must be asserted"
@@ -229,8 +244,15 @@ def test_message_endpoint_routes_correction(tmp_path):
 
 def test_forget_endpoint(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"})
-    fid = c.get("/brief/Arjun").json()["briefing"][0]["fact_id"]
-    assert c.post(f"/forget/{fid}").json()["forgotten"] == fid
-    assert c.get("/brief/Arjun").status_code == 404      # nothing active left
-    assert c.post("/forget/9999").status_code == 404
+    h = tenant_headers()
+    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers=h)
+    listed = c.get("/facts", headers=h).json()["facts"]
+    assert len(listed) == 1
+    assert listed[0]["text"] == "works at Infosys"
+    assert listed[0]["person"] == "Arjun"
+    fid = listed[0]["fact_id"]
+    assert c.post(f"/forget/{fid}", headers=h).json()["forgotten"] == fid
+    assert c.get("/brief/Arjun", headers=h).status_code == 404      # nothing active left
+    assert c.get("/facts", headers=h).json()["facts"] == []         # stale hidden
+    assert c.post("/forget/9999", headers=h).status_code == 404

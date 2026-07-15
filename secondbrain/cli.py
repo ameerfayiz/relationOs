@@ -18,12 +18,24 @@ from .extract import RuleExtractor
 DB_PATH = "secondbrain.db"
 
 
-def render_path(con, path: list[tuple[str, bool, int]]) -> str:
-    """§11 PATH line: a traversal chain from the user outward.
+def render_path(con, path: list[tuple[str, bool, int]],
+                start_id: int | None = None) -> str:
+    """§11 PATH line: a traversal chain.
       PATH me -friend-> P3(Aravind) -member_of-> P7(BJP) <-leads- P9(Modiji)
-    Arrow direction preserves the stored edge direction ('<-parent-' reads
-    'previous node has this relation FROM the next node')."""
-    out = "PATH me"
+      PATH P10(Davis) -colleague-> P11(abhijith) -spouse-> P16(Archana) ...
+    `start_id` is the BFS origin (None or kind=self → "me"). Arrow direction
+    preserves the stored edge direction ('<-parent-' reads 'previous node has
+    this relation FROM the next node')."""
+    if start_id is None:
+        head = "me"
+    else:
+        r = con.execute("SELECT id, canonical_name, kind FROM person WHERE id=?",
+                        (start_id,)).fetchone()
+        if r is None or r["kind"] == "self":
+            head = "me"
+        else:
+            head = f"P{r['id']}({r['canonical_name']})"
+    out = f"PATH {head}"
     for rel, fwd, node in path:
         r = con.execute("SELECT canonical_name FROM person WHERE id=?",
                         (node,)).fetchone()
@@ -63,7 +75,7 @@ def slice_person(eng: Engine, person: str, k: int = 15) -> str:
     """Serialize the §11 line format for a person named by string.
     Resolves the name, then defers to slice_person_id."""
     from . import er
-    r = er.resolve(eng.con, person, person)
+    r = er.resolve(eng.con, person, person, tenant_id=eng.tenant_id)
     if r.person_id is None:
         return f"(unknown person: {person})"
     return slice_person_id(eng, r.person_id, k)
@@ -79,10 +91,14 @@ def slice_person_id(eng: Engine, pid: int, k: int = 15) -> str:
     slice — relationships are facts too."""
     items = eng.briefing_by_id(pid, top=k)
     con = eng.con
-    p = con.execute("SELECT * FROM person WHERE id=?", (pid,)).fetchone()
+    p = con.execute(
+        "SELECT * FROM person WHERE id=? AND tenant_id=?",
+        (pid, eng.tenant_id)).fetchone()
+    if p is None:
+        return f"(unknown person id: {pid})"
     aliases = ",".join(r["name"] for r in con.execute(
-        "SELECT name FROM alias WHERE person_id=? AND name<>?",
-        (pid, p["canonical_name"])))
+        "SELECT name FROM alias WHERE tenant_id=? AND person_id=? AND name<>?",
+        (eng.tenant_id, pid, p["canonical_name"])))
     lines = [f"P{pid} {p['canonical_name']}"
              + (f" | k:{p['kind']}" if p["kind"] != "person" else "")
              + (f" | a:{aliases}" if aliases else "")
@@ -98,14 +114,19 @@ def slice_person_id(eng: Engine, pid: int, k: int = 15) -> str:
     for e in con.execute(
             "SELECT e.*, pa.canonical_name na, pb.canonical_name nb FROM edge e "
             "JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
-            "WHERE e.status='active' AND (e.person_a=? OR e.person_b=?)", (pid, pid)):
+            "WHERE e.tenant_id=? AND e.status='active' "
+            "AND (e.person_a=? OR e.person_b=?)",
+            (eng.tenant_id, pid, pid)):
         lines.append(f"E P{e['person_a']}({e['na']}) {e['relation']} "
                      f"P{e['person_b']}({e['nb']}){edge_attr_suffix(e)}")
-    for c in con.execute("SELECT channel, value FROM contact WHERE person_id=? "
-                         "ORDER BY created_at DESC LIMIT 5", (pid,)):
+    for c in con.execute(
+            "SELECT channel, value FROM contact WHERE tenant_id=? AND person_id=? "
+            "ORDER BY created_at DESC LIMIT 5", (eng.tenant_id, pid)):
         lines.append(f"C P{pid} {c['channel']} {c['value']}")
-    for g in con.execute("SELECT item, direction, occasion, event_date FROM gift "
-                         "WHERE person_id=? ORDER BY created_at DESC LIMIT 8", (pid,)):
+    for g in con.execute(
+            "SELECT item, direction, occasion, event_date FROM gift "
+            "WHERE tenant_id=? AND person_id=? ORDER BY created_at DESC LIMIT 8",
+            (eng.tenant_id, pid)):
         lines.append(f"G P{pid} {g['direction']} {g['item']}"
                      + (f" ({g['occasion']})" if g["occasion"] else "")
                      + (f" @{g['event_date']}" if g["event_date"] else ""))
@@ -117,7 +138,8 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 1
     con = db.connect(DB_PATH)
-    eng = Engine(con, RuleExtractor())
+    tid = db.ensure_tenant(con, "cli")
+    eng = Engine(con, RuleExtractor(), tid)
     cmd, arg = argv[1], " ".join(argv[2:])
 
     if cmd == "note":

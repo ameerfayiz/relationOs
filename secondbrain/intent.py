@@ -37,6 +37,9 @@ class RuleIntentClassifier:
     """Deterministic fallback. No network — safe for tests and provider=rule."""
 
     _PHOTO = re.compile(r"(?:photo|picture|pic|image)s?\s+of\s+(.+)", re.I)
+    _SELF_PHOTO = re.compile(
+        r"\bshow\s+(?:me\s+)?(?:my|myself)\s+"
+        r"(?:photo|picture|pic|image)s?\b", re.I)
     _ASKS = ("who", "what", "when", "where", "why", "how", "which",
              "is", "are", "was", "were", "do", "does", "did", "can",
              "should", "tell me", "list", "show")
@@ -65,6 +68,8 @@ class RuleIntentClassifier:
         low = s.lower().rstrip("?.!")
         if not low:
             return Intent(CHITCHAT, s)
+        if self._SELF_PHOTO.search(s):
+            return Intent(PHOTO, s, "user")
         m = self._PHOTO.search(s)
         if m and len(s) < 60:
             return Intent(PHOTO, s, m.group(1).rstrip("?. "))
@@ -95,7 +100,8 @@ Kinds:
 - question: they are ASKING about what you already know
   ("who is rashid", "when did I last meet Arjun", "what does Priya do")
   A question does NOT need a question mark.
-- photo: they want to see a stored picture ("show me a picture of Arjun")
+- photo: they want to see a stored picture ("show me a picture of Arjun",
+  "show my photos"). For their own photo, set person to literal "user".
 - chitchat: greeting, thanks, or anything with nothing to store and nothing to
   answer ("hi", "thanks", "ok")
 
@@ -116,6 +122,10 @@ class LLMIntentClassifier:
     def classify(self, text: str) -> Intent:
         from .llm import clean_json
         s = text.strip()
+        # This is a deterministic routing rule, not a semantic judgement:
+        # "show my photos" always means the reserved note-taker entity.
+        if self.fallback._SELF_PHOTO.search(s):
+            return Intent(PHOTO, s, "user")
         try:
             j = json.loads(clean_json(
                 self.client.complete(PROMPT.format(text=s), max_tokens=100)))

@@ -1,6 +1,6 @@
 """LLM extractor: free-form sentence -> graph entities (design doc §4).
 
-Provider-agnostic: Anthropic or Groq, selected by constructor arg or env.
+Provider-agnostic: Anthropic, Groq, or Gemini, selected from config.yaml.
 
 Configured via config.yaml (see config.py) — provider, model, api key are
 constructor args; no environment variables.
@@ -11,10 +11,12 @@ replace `_call` with MediaPipe LLM Inference using the identical prompt.
 from __future__ import annotations
 
 import json
+import re
 
 from .extract import (CHANNELS, KINDS, RELATIONS, ContactOut, EdgeOut,
                       EntityOut, Extraction, FactOut, GiftOut,
-                      clean_edge_attrs, date_anchors, normalize_event)
+                      clean_edge_attrs, date_anchors, normalize_event,
+                      role_relation)
 from .llm import DEFAULT_MODEL, LLMClient, clean_json
 
 PROMPT = """Extract entities, facts and relationships from this spoken note into JSON.
@@ -48,6 +50,11 @@ Rules:
 - edges: every stated relationship, reading a->b left to right
   ("A parent B" = A is B's parent; "A works_at B" = A works at B).
   Prefer these relations: {relations}.
+  Possessive family statements MUST emit an edge, not only a text fact:
+  "Disha's father is Abdul Gafoor" =
+  entities Disha and Abdul Gafoor + edge
+  {{"a":"Abdul Gafoor","relation":"parent","b":"Disha","attrs":null}}.
+  "Abdul Gafoor is a rubber farmer" remains a fact about Abdul Gafoor.
   Optional attrs object per edge: role ("engineer"), since ("2024"),
   date ("2026-07-14" for one-off meetings). Omit attrs when nothing is stated.
   Route connections matter: "Aravind is a BJP worker" = edge member_of;
@@ -126,7 +133,44 @@ class LLMExtractor:
                     g.get("direction") if g.get("direction") in
                     ("given", "received") else "given",
                     g.get("occasion"), date))
+        self._recover_possessive_relation_edges(out)
         return out
+
+    @staticmethod
+    def _recover_possessive_relation_edges(out: Extraction) -> None:
+        """Recover a relationship the model rendered as a fact.
+
+        Some models return ``fact(person="Disha", text="father is Abdul")``
+        for "Disha's father is Abdul" despite the edge instruction. It is safe
+        to add an edge only when the asserted target exactly matches another
+        extracted entity; a claim such as "Disha's father is a farmer" cannot
+        accidentally create a person node called "a farmer".
+        """
+        entity_by_key = {
+            " ".join(entity.mention.casefold().split()): entity.mention
+            for entity in out.entities
+        }
+        existing = {(edge.a.casefold(), edge.relation, edge.b.casefold())
+                    for edge in out.edges}
+        pattern = re.compile(
+            r"^(?P<role>[A-Za-z ]+?)\s+(?:is|was)\s+(?P<target>.+?)[.!]?$",
+            re.I)
+
+        for fact in out.facts:
+            match = pattern.match(fact.text.strip())
+            if not match:
+                continue
+            relation = role_relation(match.group("role"))
+            if relation is None:
+                continue
+            target_key = " ".join(match.group("target").casefold().split())
+            target = entity_by_key.get(target_key)
+            if target is None:
+                continue
+            edge_key = (target.casefold(), relation, fact.person.casefold())
+            if edge_key not in existing:
+                out.edges.append(EdgeOut(target, relation, fact.person))
+                existing.add(edge_key)
 
     @staticmethod
     def _fact(j: dict, category: str, is_loop: bool = False) -> FactOut:

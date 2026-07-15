@@ -40,6 +40,30 @@ def test_llm_sends_user_agent(monkeypatch):
     assert seen["req"].get_header("User-agent") == llm.USER_AGENT
 
 
+def test_gemini_stream_generate_content_request(monkeypatch):
+    """Gemini uses the Generative Language REST payload and config key query."""
+    seen = capture(monkeypatch, {
+        "candidates": [{"content": {"parts": [{"text": "gemini answer"}]}}],
+    })
+
+    result = LLMClient(provider="gemini", api_key="key with space").complete(
+        "hello Gemini", max_tokens=123, temperature=0.1)
+
+    req = seen["req"]
+    payload = json.loads(req.data)
+    assert result == "gemini answer"
+    assert req.full_url == (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        "gemini-flash-lite-latest:streamGenerateContent?key=key%20with%20space")
+    assert payload["contents"] == [{
+        "role": "user", "parts": [{"text": "hello Gemini"}],
+    }]
+    assert payload["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "MINIMAL",
+    }
+    assert payload["generationConfig"]["maxOutputTokens"] == 123
+
+
 def test_stt_sends_user_agent(monkeypatch):
     seen = capture(monkeypatch, {"text": "hello"})
     assert GroqTranscriber(api_key="k").transcribe(b"audio") == "hello"

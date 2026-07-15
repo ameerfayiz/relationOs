@@ -3,11 +3,12 @@ import time
 
 from secondbrain import db
 from secondbrain.engine import Engine
+from tests.conftest import make_engine
 from secondbrain.extract import RuleExtractor
 
 
 def make():
-    return Engine(db.connect(":memory:"), RuleExtractor())
+    return make_engine()
 
 
 def test_ingest_creates_graph():
@@ -113,6 +114,11 @@ def test_extractor_from_yaml_config(tmp_path):
     assert isinstance(ex, LLMExtractor)
     assert ex.provider == "groq" and ex.api_key == "gk"
     assert ex.model == "llama-3.3-70b-versatile"
+
+    p.write_text("llm:\n  provider: gemini\n  gemini_api_key: gem-key\n")
+    ex = build_extractor(load(str(p)))
+    assert ex.provider == "gemini" and ex.api_key == "gem-key"
+    assert ex.model == "gemini-flash-lite-latest"
 
     p.write_text("llm:\n  provider: rule\n")
     assert isinstance(build_extractor(load(str(p))), RuleExtractor)

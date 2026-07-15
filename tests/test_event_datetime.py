@@ -7,12 +7,13 @@ import pytest
 from secondbrain import db
 from secondbrain.cli import slice_person
 from secondbrain.engine import Engine
+from tests.conftest import make_engine
 from secondbrain.extract import RuleExtractor, normalize_event
 from secondbrain.llm_extract import PROMPT, LLMExtractor
 
 
 def engine():
-    return Engine(db.connect(":memory:"), RuleExtractor())
+    return make_engine()
 
 
 # ---- boundary guard: model output is untrusted ----
@@ -55,7 +56,7 @@ def test_unparseable_event_date_does_not_break_briefing():
 
 def test_ingest_never_persists_unparseable_event_date(monkeypatch):
     """Even if the model emits junk, it is normalized to NULL before insert."""
-    eng = Engine(db.connect(":memory:"), LLMExtractor(provider="groq", api_key="k"))
+    eng = make_engine(extractor=LLMExtractor(provider="groq", api_key="k"))
     monkeypatch.setattr(LLMExtractor, "_call", lambda self, p: (
         '{"people":[{"mention":"Rashid","aliases":[]}],'
         '"facts":[{"person":"Rashid","text":"met for coffee","category":"evt",'
@@ -109,5 +110,19 @@ def test_migration_adds_event_time_to_legacy_db(tmp_path):
 
     con = db.connect(path)                          # connect() migrates
     assert "event_time" in {r["name"] for r in con.execute("PRAGMA table_info(fact)")}
-    Engine(con, RuleExtractor()).ingest("person: Rashid; evt: coffee @2026-07-06 16:00")
+    from tests.conftest import make_engine
+    eng = make_engine(con=con)
+    eng.ingest("person: Rashid; evt: coffee @2026-07-06 16:00")
     assert con.execute("SELECT event_time FROM fact").fetchone()["event_time"] == "16:00"
+
+
+def test_pre_tenant_db_is_rejected(tmp_path):
+    """Clean-start gate: an untenanted person table must not open silently."""
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE person(id INTEGER PRIMARY KEY, canonical_name TEXT)")
+    con.commit()
+    con.close()
+    import pytest
+    with pytest.raises(RuntimeError, match="pre-multi-tenant"):
+        db.connect(path)

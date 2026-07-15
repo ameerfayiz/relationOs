@@ -1,13 +1,17 @@
 """Contextual references must be selected before they reach append-only storage."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from secondbrain import db, er
 from secondbrain.engine import Engine
+from tests.conftest import make_engine
 from secondbrain.extract import (EdgeOut, EntityOut, Extraction, FactOut,
                                  ROLE_RELATION, RELATIONS, role_relation,
                                  role_walk)
+from secondbrain.llm_extract import LLMExtractor
 
 
 class FamilyExtractor:
@@ -24,20 +28,22 @@ class FamilyExtractor:
         )
 
 
-def _seed(con):
+def _seed(eng):
     """Two Dishas, each with a distinct father; only one is selected."""
-    d1 = er.create_person(con, "Disha")
-    d2 = er.create_person(con, "Disha")
-    abdul = er.create_person(con, "Abdul Gafoor")
-    other = er.create_person(con, "Raman")
+    con, tid = eng.con, eng.tenant_id
+    d1 = er.create_person(con, "Disha", tenant_id=tid)
+    d2 = er.create_person(con, "Disha", tenant_id=tid)
+    abdul = er.create_person(con, "Abdul Gafoor", tenant_id=tid)
+    other = er.create_person(con, "Raman", tenant_id=tid)
     note = con.execute(
-        "INSERT INTO note(raw_transcript, created_at) VALUES(?,?)", ("seed", 0)).lastrowid
+        "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
+        (tid, "seed", 0)).lastrowid
     con.execute(
-        "INSERT INTO edge(person_a,person_b,relation,source_note_id,created_at) "
-        "VALUES(?,?,?,?,?)", (abdul, d1, "parent", note, 0))
+        "INSERT INTO edge(tenant_id,person_a,person_b,relation,source_note_id,created_at) "
+        "VALUES(?,?,?,?,?,?)", (tid, abdul, d1, "parent", note, 0))
     con.execute(
-        "INSERT INTO edge(person_a,person_b,relation,source_note_id,created_at) "
-        "VALUES(?,?,?,?,?)", (other, d2, "parent", note, 0))
+        "INSERT INTO edge(tenant_id,person_a,person_b,relation,source_note_id,created_at) "
+        "VALUES(?,?,?,?,?,?)", (tid, other, d2, "parent", note, 0))
     con.commit()
     return d1, d2, abdul
 
@@ -57,9 +63,9 @@ def test_role_relation_covers_every_relations_synonym():
 
 
 def test_ambiguous_named_reference_is_held_then_resolved_one_choice_at_a_time():
-    con = db.connect(":memory:")
-    d1, d2, abdul = _seed(con)
-    eng = Engine(con, FamilyExtractor())
+    eng = make_engine(extractor=FamilyExtractor())
+    con = eng.con
+    d1, d2, abdul = _seed(eng)
 
     held = eng.defer_or_ingest(
         "Disha's father has a younger brother Sameer who is a pharmacist")
@@ -85,9 +91,9 @@ def test_ambiguous_named_reference_is_held_then_resolved_one_choice_at_a_time():
 ])
 def test_informal_parent_role_phrases_resolve(role_phrase):
     """The live bug: 'Disha's dad' was not in ROLE_RELATION and became a person."""
-    con = db.connect(":memory:")
-    d1, _, abdul = _seed(con)
-    eng = Engine(con, FamilyExtractor(role_endpoint=role_phrase))
+    eng = make_engine(extractor=FamilyExtractor(role_endpoint=role_phrase))
+    con = eng.con
+    d1, _, abdul = _seed(eng)
     held = eng.defer_or_ingest(f"{role_phrase} has a younger brother Sameer")
     pending = held["pending_reference"]
     assert pending.reference == "Disha"
@@ -104,10 +110,54 @@ def test_informal_parent_role_phrases_resolve(role_phrase):
 
 
 def test_reference_choice_rejects_a_candidate_not_presented():
-    con = db.connect(":memory:")
-    _, _, abdul = _seed(con)
-    eng = Engine(con, FamilyExtractor())
+    eng = make_engine(extractor=FamilyExtractor())
+    con = eng.con
+    _, _, abdul = _seed(eng)
     held = eng.defer_or_ingest("Disha's father has a younger brother Sameer")
 
     with pytest.raises(ValueError, match="not offered"):
         eng.select_reference(held["pending_reference"].id, abdul)
+
+
+def test_possessive_fact_recovers_parent_edge_for_later_resolution():
+    """A common LLM omission must not turn a relationship into dead text."""
+    ex = LLMExtractor(provider="groq", api_key="x")
+    responses = iter([
+        {
+            # Model mistake: it omitted the required parent edge.
+            "entities": [{"mention": "Disha", "kind": "person"},
+                         {"mention": "Abdul Gafoor", "kind": "person"}],
+            "facts": [{"person": "Disha", "text": "father is Abdul Gafoor",
+                       "category": "fam", "event_date": None,
+                       "event_time": None, "recurrence": None}],
+            "open_loops": [], "edges": [], "contacts": [], "gifts": [],
+        },
+        {
+            "entities": [],
+            "facts": [{"person": "Disha's father", "text": "is a rubber farmer",
+                       "category": "wrk", "event_date": None,
+                       "event_time": None, "recurrence": None}],
+            "open_loops": [], "edges": [], "contacts": [], "gifts": [],
+        },
+    ])
+    ex._call = lambda _: json.dumps(next(responses))
+    eng = make_engine(extractor=ex)
+
+    eng.defer_or_ingest("Disha's father is Abdul Gafoor")
+    eng.defer_or_ingest("Disha's father is a rubber farmer")
+
+    con = eng.con
+    abdul = con.execute(
+        "SELECT id FROM person WHERE tenant_id=? AND canonical_name='Abdul Gafoor'",
+        (eng.tenant_id,)).fetchone()["id"]
+    disha = con.execute(
+        "SELECT id FROM person WHERE tenant_id=? AND canonical_name='Disha'",
+        (eng.tenant_id,)).fetchone()["id"]
+    assert con.execute(
+        "SELECT 1 FROM edge WHERE tenant_id=? AND person_a=? AND person_b=? "
+        "AND relation='parent' AND status='active'",
+        (eng.tenant_id, abdul, disha)).fetchone()
+    assert con.execute(
+        "SELECT 1 FROM fact WHERE tenant_id=? AND person_id=? "
+        "AND text='is a rubber farmer'",
+        (eng.tenant_id, abdul)).fetchone()

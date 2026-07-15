@@ -10,10 +10,11 @@ from secondbrain.db import SELF_ID
 from secondbrain.engine import DATE_TAU_DAYS, W_DATE, Engine, _event_epoch
 from secondbrain.extract import RuleExtractor, clean_edge_attrs
 from secondbrain.llm_extract import LLMExtractor
+from tests.conftest import make_engine
 
 
 def eng():
-    return Engine(db.connect(":memory:"), RuleExtractor())
+    return make_engine()
 
 
 def pid_by_name(e, name):
@@ -51,7 +52,7 @@ def test_llm_edge_attrs_persisted():
         "facts": [], "open_loops": [], "contacts": [], "gifts": [],
         "edges": [{"a": "Suresh", "relation": "works for", "b": "Zoho",
                    "attrs": {"role": "engineer", "since": "2024"}}]})
-    e = Engine(db.connect(":memory:"), ex)
+    e = make_engine(extractor=ex)
     e.ingest("Suresh works for Zoho as an engineer since 2024")
     edge = e.con.execute("SELECT * FROM edge").fetchone()
     assert edge["relation"] == "works_at"          # synonym normalized
@@ -175,7 +176,7 @@ def test_llm_gift_direction_guarded():
         "facts": [], "open_loops": [], "edges": [], "contacts": [],
         "gifts": [{"person": "Arjun", "item": "watch", "direction": "stolen",
                    "occasion": "birthday", "event_date": "2026-01-05"}]})
-    e = Engine(db.connect(":memory:"), ex)
+    e = make_engine(extractor=ex)
     e.ingest("gave Arjun a watch for his birthday")
     g = e.con.execute("SELECT * FROM gift").fetchone()
     assert g["direction"] == "given"       # junk direction coerced, not stored
