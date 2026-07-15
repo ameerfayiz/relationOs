@@ -11,12 +11,14 @@ whole graph. Answers must be grounded: the prompt forbids inventing facts.
 """
 from __future__ import annotations
 
+import re
 import time
 
 import jellyfish
 
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_person_id
 from .engine import Engine
+from .extract import RELATIONS, mentions_self
 from .llm import LLMClient
 
 PROMPT = """You are relationOs: a private memory of facts they \
@@ -61,6 +63,34 @@ GLOBAL_TOP_K = 8        # fallback context size when no person detected
 # Deep enough for "how can A connect with B" through multi-hop colleague/
 # spouse/org chains; BFS stays trivial at CRM scale (invariant 8).
 PATH_DEPTH = 8
+# Verbs that phrase a traversal without naming a role ("how am I connected to
+# X", "who introduced me"). These aren't graph relations, so they live here and
+# not in RELATIONS; spelled out with inflections since there is no stemmer.
+_CONNECTION_TERMS = {
+    "connect", "connected", "connects", "connecting", "connection",
+    "know", "knows", "related", "relation", "relationship",
+    "relative", "relatives", "introduce", "introduced", "introduces",
+}
+# Every role word the extractor can turn into an edge is a signal that the
+# answer lives in an edge, not a self fact. Sourced straight from RELATIONS
+# (the single source of truth for the graph's relation vocabulary) so a synonym
+# added there — "roommate", "coworker", "boyfriend" — is recognised here for
+# free instead of silently drifting out of a hand-kept copy. Underscored
+# synonyms (works_for, part_of) are dropped: the matcher is single-token.
+_GRAPH_QUERY_TERMS = _CONNECTION_TERMS | {
+    w for words in RELATIONS.values() for w in words if "_" not in w
+} | {canon for canon in RELATIONS if "_" not in canon}
+
+
+def _is_graph_question(question: str) -> bool:
+    """Whether a question needs relationship traversal rather than a self-fact
+    scope. A first-person question whose answer is an edge ('who is my
+    roommate', 'how am I connected to Priya') must not be narrowed to SELF's
+    own facts — the edge is stored on the other person. Singularize tokens so
+    'coworkers'/'friends' match the singular vocabulary."""
+    terms = set(re.findall(r"[a-z]+", question.lower()))
+    terms |= {t[:-1] for t in terms if t.endswith("s")}
+    return bool(terms & _GRAPH_QUERY_TERMS)
 
 
 class Synthesizer:
@@ -177,6 +207,15 @@ class Synthesizer:
             slices = "\n\n".join(slice_person_id(self.eng, pid) for pid in pids)
             return (slices + self._graph_lines(pids, slices)
                     + self._same_moment(slices, pids))
+        if mentions_self(question) and not _is_graph_question(question):
+            # A first-person-only question should search the tenant's reserved
+            # SELF node, not fall back to unrelated whole-graph retrieval.
+            rows = self.eng.ask(question, top=GLOBAL_TOP_K,
+                                person_id=self.eng.self_id)
+            return "\n".join(
+                f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
+                + (" !loop" if r["is_loop"] else "")
+                for r in rows) or "(no matching facts)"
         rows = self.eng.ask(question, top=GLOBAL_TOP_K)
         lines = [
             f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"

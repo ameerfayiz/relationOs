@@ -699,16 +699,20 @@ class Engine:
         self.con.commit()
 
     # ---------------- retrieval (§6) ----------------
-    def ask(self, query: str, person: str | None = None, top: int = 5) -> list[sqlite3.Row]:
-        pid = None
+    def ask(self, query: str, person: str | None = None, top: int = 5,
+            *, person_id: int | None = None) -> list[sqlite3.Row]:
+        """Retrieve facts, optionally scoped to an already-resolved entity id."""
+        if person and person_id is not None:
+            raise ValueError("pass either person or person_id, not both")
+        pid = person_id
         if person:
             r = er.resolve(self.con, person, query, tenant_id=self.tenant_id)
             pid = r.person_id
         pfilter = (
             "AND (f.person_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
             "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.person_id=?))"
-            if pid else "")
-        pargs = (self.tenant_id, *((pid, pid) if pid else ()))
+            if pid is not None else "")
+        pargs = (self.tenant_id, *((pid, pid) if pid is not None else ()))
 
         # Retriever 1: BM25 via FTS5
         fts_q = " OR ".join(t for t in query.lower().split() if t.isalnum()) or query

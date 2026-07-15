@@ -204,6 +204,14 @@ _CATS = {"fam", "wrk", "hea", "int", "pre", "evt"}
 # merge against. Filtered engine-side so the guard holds for any extractor.
 _SELF = {"i", "me", "my", "myself", "we", "us", "our",
          "speaker", "the speaker", "user", "the user", "narrator"}
+_SELF_QUERY_TOKENS = {"i", "me", "my", "mine", "myself",
+                      "we", "us", "our", "ours", "ourselves"}
+
+
+def mentions_self(text: str) -> bool:
+    """Whether a user question explicitly refers to the note-taker."""
+    tokens = set(re.findall(r"[a-z]+", text.lower()))
+    return bool(tokens & _SELF_QUERY_TOKENS)
 
 
 def is_self_mention(mention: str) -> bool:

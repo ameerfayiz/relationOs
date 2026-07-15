@@ -58,6 +58,61 @@ def test_context_falls_back_to_rrf():
     assert "Infosys" in ctx and "[Meera]" in ctx
 
 
+def test_context_scopes_first_person_question_to_self():
+    e = engine()
+    e.ingest("person: user; evt: had a haircut at Naturals @2026-07-14")
+    s = synth(e)
+
+    assert s.detect_people("When did I have a haircut lately?") == []
+    ctx = s.context("When did I have a haircut lately?", [])
+
+    assert "haircut at Naturals" in ctx
+    assert "fountain pens" not in ctx
+    assert "works at Infosys" not in ctx
+    assert "\nE " not in ctx
+
+
+def test_first_person_scope_does_not_add_self_slice_to_named_question():
+    e = engine()
+    e.ingest("person: user; evt: had a haircut at Naturals @2026-07-14")
+    s = synth(e)
+    people = s.detect_people("What gift did I give Arjun?")
+
+    assert names(people) == ["Arjun"]
+    ctx = s.context("What gift did I give Arjun?", people)
+    assert ctx.startswith("P1 Arjun")
+    assert "P0 me" not in ctx
+
+
+def test_mentions_self_uses_pronouns_not_extractor_labels():
+    from relation_os.extract import mentions_self
+
+    assert mentions_self("When did I get my haircut?")
+    assert mentions_self("What did we decide?")
+    assert not mentions_self("Which bluetooth speaker did Arjun buy?")
+
+
+def test_graph_question_tracks_full_relation_vocabulary():
+    """The graph/fact split must key off the whole relation vocabulary, not a
+    hand-kept subset that silently drops 'roommate'/'coworker'/'boyfriend' and
+    routes those relationship questions to a self-fact scope that has no edge.
+    Inflections (plurals, 'connected') must match too."""
+    from relation_os.answer import _is_graph_question
+    from relation_os.extract import RELATIONS
+
+    for q in ("Who is my roommate?", "Who are my coworkers?",
+              "Who is my boyfriend?", "Where am I from?",
+              "How am I connected to Priya?", "Who are my relatives?"):
+        assert _is_graph_question(q), q
+    for q in ("When did I have a haircut lately?", "What are my interests?"):
+        assert not _is_graph_question(q), q
+
+    # No single-token role word the extractor recognizes may be unreachable.
+    vocab = {w for words in RELATIONS.values() for w in words if "_" not in w}
+    for word in vocab:
+        assert _is_graph_question(f"who is my {word}"), word
+
+
 def test_answer_grounded_prompt_and_response():
     e = engine()
     c = LLMClient(provider="groq", api_key="x")
