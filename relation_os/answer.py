@@ -48,6 +48,16 @@ Question: {question}
 Rules:
 - Ground every claim in the facts above; never invent details.
 - Reason across facts when useful (interests + upcoming events + family).
+- For "how many" or "who" questions, silently enumerate every unique matching
+  person from all relevant E lines before answering; do not stop at the first
+  matching line. Exclude "me" and non-person entities from a people count.
+- For siblings specifically, follow the full connected chain of `sibling` E
+  lines in either direction: siblings of a sibling are part of the same sibling
+  group. For example, `A sibling me`, `B sibling A`, and `C sibling B` means
+  the user has three recorded siblings: A, B, and C. State the count and their
+  names when the question asks how many siblings the user has.
+- Do not apply that sibling-chain rule to unrelated relationship types; only
+  infer connections explicitly supported by the displayed E/PATH lines.
 - Answer in 1-2 short sentences. Lead with the answer itself.
 - Speak plainly, as a friend recalling something. The line format is internal
   scaffolding: never mention fact ids, person ids, categories, or when a fact

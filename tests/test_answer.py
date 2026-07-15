@@ -50,6 +50,8 @@ def test_prompt_demands_brief_plain_answers():
     assert "never mention fact ids, person ids, categories" in PROMPT
     assert "no restating the question" in PROMPT
     assert "Do not pad" in PROMPT
+    assert "siblings of a sibling" in PROMPT
+    assert "do not stop at the first" in PROMPT
 
 
 def test_context_falls_back_to_rrf():
