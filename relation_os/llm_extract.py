@@ -14,10 +14,20 @@ import json
 import re
 
 from .extract import (CHANNELS, KINDS, RELATIONS, ContactOut, EdgeOut,
-                      EntityOut, Extraction, FactOut, FactParticipantOut, GiftOut,
-                      clean_edge_attrs, date_anchors, normalize_event,
-                      normalize_relation, role_relation)
+                      EntityOut, Extraction, ExtractionError, FactOut,
+                      FactParticipantOut, GiftOut, clean_edge_attrs,
+                      date_anchors, normalize_event, normalize_relation,
+                      role_relation)
 from .llm import DEFAULT_MODEL, LLMClient, clean_json
+
+# Extraction output scales with the number of entities/facts/edges in a note,
+# unlike the fixed-size intent (100) and correction (200) calls. The old shared
+# 1000-token default truncated a single note naming ~10 people mid-JSON, so the
+# parse crashed. 4096 gives a realistic voice note generous headroom (a note
+# does not name dozens of people) while staying bounded and within every
+# provider's output ceiling (Anthropic/Groq/Gemini all accept >=4096). The model
+# still emits only what the note needs — this is a cap, not a target.
+EXTRACT_MAX_TOKENS = 4096
 
 PROMPT = """Extract entities, facts and relationships from this spoken note into JSON.
 
@@ -30,12 +40,31 @@ Rules:
 - entities: every person, organization (company/party/school), place, named
   gathering, or named circle the note says something about.
   kind: person | org | place | event | group.
+  new: true ONLY when the note EXPLICITLY introduces the entity as a distinct
+  new acquaintance — indefinite introductions like "met ANOTHER Sahal",
+  "a DIFFERENT Sahal", "met A GUY NAMED Sahal", "a NEW client Sahal",
+  "my OTHER friend Sahal". A bare name ("Sahal called me") is NOT new, even if
+  the topic is unfamiliar — never infer newness from topic change. The mention
+  itself must stay the clean name: "met another Sahal" -> mention "Sahal",
+  new true. Default false.
+  aliases: other names the note says the SAME entity goes by — nicknames and
+  spoken names ("my wife is Dishana, I call her Disha" ->
+  {{"mention":"Dishana","kind":"person","aliases":["Disha"]}};
+  "Rajeev, who everyone calls Raju" -> aliases ["Raju"]). Only names the note
+  states are the same person; never guess variants.
   event = a specific gathering ("Disha's wedding", "the park meetup") — people
   who were there get an attended edge to it.
   group = a NAMED circle ("the gym crew") — only when the note names one;
   members get member_of edges. Never invent a group from family words.
   Titles and roles (MLA, Dr, CEO, uncle) are NOT entities — "MLA Krishnan" is
   one person, Krishnan; fold the title into a fact ("is an MLA").
+- Unnamed people: when the note refers to a person only by a third-person
+  pronoun ("she works at Voicestack", "call him"), put the LITERAL pronoun
+  (she/he/they/her/him/them) as the person — NEVER guess or substitute a name,
+  and NEVER emit a pronoun as an entity. The engine resolves who it means from
+  recent context. This applies especially to CORRECTIONS ("actually she moved
+  to Zoho"): person="she", not a name you inferred. If the same note names the
+  person and then uses a pronoun for them, use the NAME (ordinary coreference).
 - The note-taker is NEVER a *new* person/org/place entity. Self-references
   ("I"/"me"/"my"/"I'm"/"my name is") use the literal string "user":
   • facts about the note-taker: person="user" — DO record these
@@ -77,7 +106,10 @@ Rules:
   direction: "given" (user gave it) | "received".
 - Only record what the note actually states. If it states nothing (a greeting,
   a question, small talk), return all lists empty. Never invent an open loop
-  just to have something to save.
+  just to have something to save. BUT a present-tense first-person activity the
+  note-taker is doing or about to do ("heading into shopping now", "at the gym",
+  "making dinner for Meera") IS worth saving — an evt or int fact on "user",
+  not small talk.
 - category: fam(family) wrk(work) hea(health) int(interest) pre(preference) evt(event)
 - Resolve relative dates using the calendar above -> event_date "YYYY-MM-DD", else null.
   Copy the listed value; do not do date arithmetic. For a month with no day
@@ -86,7 +118,7 @@ Rules:
   Never put a time inside event_date.
 - open_loops: things to ask/do later (follow-ups on future events, promises made).
 - Respond with ONLY this JSON, no markdown, no commentary:
-{{"entities":[{{"mention":"Name","kind":"person","aliases":[]}}],
+{{"entities":[{{"mention":"Name","kind":"person","aliases":[],"new":false}}],
  "facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null,"participants":[{{"person":"Other Name","role":"spouse"}}],"relation":null}}],
 "open_loops":[{{"person":"Name","text":"ask about ...","event_date":null,"event_time":null}}],
 "edges":[{{"a":"Name","relation":"spouse","b":"Name","attrs":null}}],
@@ -103,20 +135,33 @@ class LLMExtractor:
 
     # ---- provider call (delegated) ----
     def _call(self, prompt: str) -> str:
-        return self.client.complete(prompt)
+        return self.client.complete(prompt, max_tokens=EXTRACT_MAX_TOKENS)
 
     # ---- shared parsing ----
     _clean = staticmethod(clean_json)
 
-    def extract(self, transcript: str, note_ts: float) -> Extraction:
-        prompt = PROMPT.format(anchors=date_anchors(note_ts), text=transcript,
+    def extract(self, transcript: str, note_ts: float, tz=None) -> Extraction:
+        prompt = PROMPT.format(anchors=date_anchors(note_ts, tz), text=transcript,
                                relations=", ".join(sorted(RELATIONS)))
-        j = json.loads(self._clean(self._call(prompt)))
+        try:
+            j = json.loads(self._clean(self._call(prompt)))
+        except json.JSONDecodeError as e:
+            # The model's output was not the agreed JSON — almost always a
+            # response cut off at the token cap when the note names enough
+            # entities to overrun it. Raise the typed contract failure so the
+            # write path answers with a user-actionable message instead of
+            # letting a JSONDecodeError escape as a 500 (invariant: model output
+            # never crashes the pipeline).
+            raise ExtractionError(
+                "couldn't process that — try a shorter note") from e
 
         out = Extraction()
         for p in j.get("entities", j.get("people", [])):
             kind = p.get("kind") if p.get("kind") in KINDS else "person"
-            out.entities.append(EntityOut(p["mention"], kind))
+            # `new` is absent from older outputs and the rule fallback — bool()
+            # of a missing key keeps every existing behavior byte-identical.
+            out.entities.append(EntityOut(p["mention"], kind,
+                                          is_new=bool(p.get("new"))))
             if p.get("aliases"):
                 out.aliases[p["mention"]] = p["aliases"]
         for f in j.get("facts", []):

@@ -33,11 +33,11 @@ CREATE TABLE IF NOT EXISTS tenant(
   created_at REAL NOT NULL
 );
 
--- The entity table (named `person` for historical reasons; holds every node
--- kind). kind='self' is reserved per tenant: the note-taker — extraction and
--- ER must never create or match it (invariant 10). Person ids are globally
--- unique; tenant_id scopes every query.
-CREATE TABLE IF NOT EXISTS person(
+-- The entity table: holds every node kind (person | org | place | event |
+-- group | self). kind='self' is reserved per tenant: the note-taker —
+-- extraction and ER must never create or match it (invariant 10). Entity ids
+-- are globally unique; tenant_id scopes every query.
+CREATE TABLE IF NOT EXISTS entity(
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
   canonical_name TEXT NOT NULL,
@@ -46,19 +46,36 @@ CREATE TABLE IF NOT EXISTS person(
   importance REAL NOT NULL DEFAULT 1.0,
   created_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS person_tenant ON person(tenant_id);
-CREATE UNIQUE INDEX IF NOT EXISTS person_tenant_self
-  ON person(tenant_id) WHERE kind='self';
+CREATE INDEX IF NOT EXISTS entity_tenant ON entity(tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS entity_tenant_self
+  ON entity(tenant_id) WHERE kind='self';
 
 CREATE TABLE IF NOT EXISTS alias(
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  person_id INTEGER NOT NULL REFERENCES person(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
   name TEXT NOT NULL,
-  phonetic_key TEXT NOT NULL,
-  UNIQUE(person_id, name)
+  UNIQUE(entity_id, name)
 );
-CREATE INDEX IF NOT EXISTS alias_phon ON alias(phonetic_key);
 CREATE INDEX IF NOT EXISTS alias_tenant ON alias(tenant_id);
+
+-- One row per (alias, token). Keying a whole alias on its FIRST token is what
+-- this replaced: "Ma Clg Arun", "Ma Clg Sahala", ... all keyed to 'M', so the
+-- label was indexed and the name was not, and no mention ever found them
+-- (er.py §5). Tokens are indexed individually -- `key` is the per-token
+-- metaphone blocking looks up -- and `df` over this table is what tells ER that
+-- 'ma'/'clg' are labels and 'keerthana' is a name: measured per tenant, never
+-- a hardcoded stopword list.
+CREATE TABLE IF NOT EXISTS alias_token(
+  tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
+  name TEXT NOT NULL,                           -- the alias this token came from
+  token TEXT NOT NULL,                          -- casefolded, script-agnostic
+  key TEXT NOT NULL,                            -- metaphone(token), or token itself
+  UNIQUE(entity_id, name, token)
+);
+CREATE INDEX IF NOT EXISTS alias_token_key ON alias_token(tenant_id, key);
+CREATE INDEX IF NOT EXISTS alias_token_entity ON alias_token(tenant_id, entity_id);
+CREATE INDEX IF NOT EXISTS alias_token_tok ON alias_token(tenant_id, token);
 
 CREATE TABLE IF NOT EXISTS note(
   id INTEGER PRIMARY KEY,
@@ -71,7 +88,7 @@ CREATE INDEX IF NOT EXISTS note_tenant ON note(tenant_id);
 CREATE TABLE IF NOT EXISTS fact(
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  person_id INTEGER NOT NULL REFERENCES person(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
   text TEXT NOT NULL,
   category TEXT NOT NULL CHECK(category IN ('fam','wrk','hea','int','pre','evt')),
   event_date TEXT,              -- ISO yyyy-mm-dd or NULL
@@ -84,11 +101,11 @@ CREATE TABLE IF NOT EXISTS fact(
   source_note_id INTEGER NOT NULL REFERENCES note(id),
   created_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS fact_person ON fact(person_id, status);
+CREATE INDEX IF NOT EXISTS fact_entity ON fact(entity_id, status);
 CREATE INDEX IF NOT EXISTS fact_tenant ON fact(tenant_id, status);
 
 -- A fact may describe a shared event/claim: both spouses' wedding date, the
--- people at a meeting, co-founders of a company, and so on. `fact.person_id`
+-- people at a meeting, co-founders of a company, and so on. `fact.entity_id`
 -- remains its primary subject for compatibility; this table records every
 -- participant, including that primary subject, at ingest time. Participant
 -- rows inherit their fact's status, so they are never separately deleted or
@@ -96,14 +113,14 @@ CREATE INDEX IF NOT EXISTS fact_tenant ON fact(tenant_id, status);
 CREATE TABLE IF NOT EXISTS fact_participant(
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
   fact_id INTEGER NOT NULL REFERENCES fact(id),
-  person_id INTEGER NOT NULL REFERENCES person(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
   role TEXT,
   source_note_id INTEGER NOT NULL REFERENCES note(id),
   created_at REAL NOT NULL,
-  PRIMARY KEY(fact_id, person_id)
+  PRIMARY KEY(fact_id, entity_id)
 );
-CREATE INDEX IF NOT EXISTS fact_participant_person
-  ON fact_participant(tenant_id, person_id, fact_id);
+CREATE INDEX IF NOT EXISTS fact_participant_entity
+  ON fact_participant(tenant_id, entity_id, fact_id);
 
 -- Edges carry the same provenance guarantee as facts (invariant 2): every
 -- edge can answer "why does it think this?". attrs is a small JSON object
@@ -114,34 +131,34 @@ CREATE INDEX IF NOT EXISTS fact_participant_person
 -- status='active' — see engine._ADJ_SQL / edges_within / slice.
 CREATE TABLE IF NOT EXISTS edge(
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  person_a INTEGER NOT NULL REFERENCES person(id),
-  person_b INTEGER NOT NULL REFERENCES person(id),
+  entity_a INTEGER NOT NULL REFERENCES entity(id),
+  entity_b INTEGER NOT NULL REFERENCES entity(id),
   relation TEXT NOT NULL,
   attrs TEXT,                                   -- JSON or NULL
   status TEXT NOT NULL DEFAULT 'active',        -- active|stale
   source_note_id INTEGER REFERENCES note(id),
   retracted_note_id INTEGER REFERENCES note(id),   -- the note that corrected it
   created_at REAL,
-  UNIQUE(person_a, person_b, relation)
+  UNIQUE(entity_a, entity_b, relation)
 );
 CREATE INDEX IF NOT EXISTS edge_tenant ON edge(tenant_id, status);
 
 CREATE TABLE IF NOT EXISTS contact(             -- other people's shared channels
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  person_id INTEGER NOT NULL REFERENCES person(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
   channel TEXT NOT NULL,                        -- phone|email|handle|other
   value TEXT NOT NULL,
   source_note_id INTEGER NOT NULL REFERENCES note(id),
   created_at REAL NOT NULL,
-  UNIQUE(person_id, channel, value)
+  UNIQUE(entity_id, channel, value)
 );
 CREATE INDEX IF NOT EXISTS contact_tenant ON contact(tenant_id);
 
 CREATE TABLE IF NOT EXISTS gift(                -- exchange log: never re-gift
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  person_id INTEGER NOT NULL REFERENCES person(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
   item TEXT NOT NULL,
   direction TEXT NOT NULL DEFAULT 'given' CHECK(direction IN ('given','received')),
   occasion TEXT,
@@ -168,34 +185,38 @@ CREATE INDEX IF NOT EXISTS fact_vec_tenant ON fact_vec(tenant_id);
 CREATE TABLE IF NOT EXISTS media(
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  person_id INTEGER NOT NULL REFERENCES person(id),
+  entity_id INTEGER NOT NULL REFERENCES entity(id),
   kind TEXT NOT NULL DEFAULT 'photo',
   local_path TEXT NOT NULL,
   tg_file_id TEXT,                                -- Telegram file_id: resend without re-upload
   caption TEXT,
   created_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS media_person ON media(person_id);
+CREATE INDEX IF NOT EXISTS media_entity ON media(entity_id);
 CREATE INDEX IF NOT EXISTS media_tenant ON media(tenant_id);
 
 CREATE TABLE IF NOT EXISTS er_log(          -- calibration data for §5 weights
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
-  mention TEXT, candidate_person INTEGER, s_name REAL, s_phon REAL,
+  mention TEXT, candidate_entity INTEGER, s_name REAL, s_phon REAL,
   s_ctx REAL, p REAL, decision TEXT, created_at REAL
 );
 CREATE INDEX IF NOT EXISTS er_log_tenant ON er_log(tenant_id);
 
--- A note with an ambiguous reference is retained for provenance but is not
--- ingested until the user chooses a concrete existing entity.  This is
--- deliberately separate from ER's pending duplicate confirmation: no
--- speculative person is created for a contextual phrase such as "Disha's
--- father".
+-- A note whose mention does not resolve to exactly one entity is retained for
+-- provenance but is NOT ingested until the user chooses. Nothing speculative is
+-- written: no entity, no fact, no alias. This is the ONE deferral mechanism the
+-- server path uses -- for a contextual phrase ("Disha's father") and for an
+-- ambiguous name alike. Materializing a duplicate first and offering to merge it
+-- later is the alternative, and it loses: an unanswered chip leaves a junk node
+-- behind forever, and that node then becomes the only candidate the NEXT note is
+-- asked about.
 CREATE TABLE IF NOT EXISTS pending_reference(
   id INTEGER PRIMARY KEY,
   tenant_id INTEGER NOT NULL REFERENCES tenant(id),
   note_id INTEGER NOT NULL REFERENCES note(id),
   reference TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'person',  -- entity kind to create if "someone else"
   candidate_ids TEXT NOT NULL,       -- JSON integer list, frozen for this prompt
   bindings TEXT NOT NULL DEFAULT '{}',
   status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','resolved','completed')),
@@ -203,11 +224,50 @@ CREATE TABLE IF NOT EXISTS pending_reference(
 );
 CREATE INDEX IF NOT EXISTS pending_reference_note ON pending_reference(note_id, status);
 CREATE INDEX IF NOT EXISTS pending_reference_tenant ON pending_reference(tenant_id, status);
+
+-- Proactive briefing de-duplication (Phase 4.1): one row per fact per local day
+-- it was pushed, so repeated /due-briefings polls never re-notify. Append-only.
+CREATE TABLE IF NOT EXISTS notification_log(
+  id INTEGER PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+  fact_id INTEGER NOT NULL REFERENCES fact(id),
+  sent_date TEXT NOT NULL,                        -- tenant-local YYYY-MM-DD
+  created_at REAL NOT NULL,
+  UNIQUE(tenant_id, fact_id, sent_date)
+);
+CREATE INDEX IF NOT EXISTS notification_log_tenant
+  ON notification_log(tenant_id, sent_date);
+
+-- Conversational working memory for synthesis follow-ups ("how do you
+-- know?"). One row per Q/A exchange; readers apply a TTL — this is a
+-- follow-up window, not a transcript archive. Session state, not graph:
+-- deliberately absent from /export (a restore starts a new conversation)
+-- but present in _WIPE_ORDER (a wipe leaves nothing behind).
+CREATE TABLE IF NOT EXISTS conversation_turn(
+  id INTEGER PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  scope TEXT,               -- resolved QueryScope JSON (ids + window) the
+                            -- answer was built from; what a follow-up inherits
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversation_turn_tenant
+  ON conversation_turn(tenant_id, id);
+
+-- Process-wide store metadata (not tenant-scoped). meta('embedder') records the
+-- tag of the embedder that produced every fact_vec blob; vectors from different
+-- embedders are not comparable, so a tag change triggers a re-embed backfill
+-- (embed.reconcile_embedder). One embedder space per database file.
+CREATE TABLE IF NOT EXISTS meta(
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
 """
 
 
 @dataclass
-class Person:
+class Entity:
     id: int
     canonical_name: str
     importance: float
@@ -219,8 +279,8 @@ class Person:
 # tenant_id is NOT migrated here — a pre-tenant DB must be deleted (reset_db).
 MIGRATIONS = [
     ("fact", "event_time", "ALTER TABLE fact ADD COLUMN event_time TEXT"),
-    ("person", "kind",
-     "ALTER TABLE person ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'"),
+    ("entity", "kind",
+     "ALTER TABLE entity ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'"),
     ("fact", "recurrence", "ALTER TABLE fact ADD COLUMN recurrence TEXT"),
     ("edge", "attrs", "ALTER TABLE edge ADD COLUMN attrs TEXT"),
     ("edge", "source_note_id",
@@ -232,6 +292,40 @@ MIGRATIONS = [
      "ALTER TABLE edge ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"),
     ("edge", "retracted_note_id",
      "ALTER TABLE edge ADD COLUMN retracted_note_id INTEGER REFERENCES note(id)"),
+    # Per-tenant IANA timezone (stdlib zoneinfo). NULL = server-local, so every
+    # pinned date/math test stays byte-identical.
+    ("tenant", "tz", "ALTER TABLE tenant ADD COLUMN tz TEXT"),
+    # Fellegi-Sunter token evidence, in bits — the signal the ER decision now
+    # rides on. s_name/s_phon stay for continuity of the calibration history.
+    ("er_log", "bits", "ALTER TABLE er_log ADD COLUMN bits REAL"),
+    # The kind to create when the user answers a parked reference with "someone
+    # else". Rows written before this default to 'person', which is what every
+    # pre-existing parked row already meant.
+    ("pending_reference", "kind",
+     "ALTER TABLE pending_reference ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'"),
+    # The resolved query scope (entity ids + date window, JSON) an answer was
+    # built from. A follow-up inherits THIS — the anchors actually reasoned
+    # about — never a re-detection over the answer's prose, where one roster
+    # reply ("dinner with om prakash, davis, …") minted ten anchors. NULL
+    # (pre-migration rows) falls back to prose detection for the row's TTL.
+    ("conversation_turn", "scope",
+     "ALTER TABLE conversation_turn ADD COLUMN scope TEXT"),
+]
+
+# Subtractive migrations: DDL that runs while the column is still PRESENT.
+# `alias.phonetic_key` was the first-token metaphone blocking key. `alias_token.
+# key` replaced it per-token (that first-token key is what bucketed all 20
+# "Ma Clg …" contacts under 'M'), after which nothing read the column — export
+# selected it only to hand it back to import, and the `alias_phon` index served
+# zero queries. A NOT NULL column next to an index named `alias_phon` reads like
+# the blocking key it stopped being, which is how the label bug gets wired back
+# in. Phonetics live entirely in er.token_key now.
+# SQLite refuses DROP COLUMN while an index covers it, so order matters (>=3.35).
+DROP_MIGRATIONS = [
+    ("alias", "phonetic_key", (
+        "DROP INDEX IF EXISTS alias_phon",
+        "ALTER TABLE alias DROP COLUMN phonetic_key",
+    )),
 ]
 
 LEGACY_ERROR = (
@@ -246,6 +340,11 @@ def migrate(con: sqlite3.Connection) -> None:
         cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
         if column not in cols:
             con.execute(ddl)
+    for table, column, ddls in DROP_MIGRATIONS:
+        cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        if column in cols:
+            for ddl in ddls:
+                con.execute(ddl)
     con.commit()
 
 
@@ -262,6 +361,49 @@ def _is_legacy_db(con: sqlite3.Connection) -> bool:
         return False
     cols = {r["name"] for r in con.execute("PRAGMA table_info(person)")}
     return "tenant_id" not in cols
+
+
+# Rename for DBs created before the person->entity rename. Must run BEFORE
+# executescript(SCHEMA): SCHEMA's `CREATE TABLE IF NOT EXISTS entity(...)`
+# would otherwise see no "entity" table and create a fresh empty one,
+# stranding all existing rows under the old "person" name. SQLite's ALTER
+# TABLE RENAME (legacy_alter_table stays OFF, the default) rewrites REFERENCES
+# person(id) in every other table's schema automatically, so this is the only
+# rewrite step needed for the foreign keys themselves.
+_ENTITY_COLUMN_RENAMES = (
+    ("alias", "person_id", "entity_id"),
+    ("alias_token", "person_id", "entity_id"),
+    ("fact", "person_id", "entity_id"),
+    ("fact_participant", "person_id", "entity_id"),
+    ("edge", "person_a", "entity_a"),
+    ("edge", "person_b", "entity_b"),
+    ("contact", "person_id", "entity_id"),
+    ("gift", "person_id", "entity_id"),
+    ("media", "person_id", "entity_id"),
+    ("er_log", "candidate_person", "candidate_entity"),
+)
+
+# Old index names that embedded "person" — dropped so the fresh SCHEMA below
+# recreates them under their entity_* names instead of leaving both around.
+_ENTITY_INDEX_RENAMES = (
+    "person_tenant", "person_tenant_self", "fact_person", "media_person",
+    "alias_token_person", "fact_participant_person",
+)
+
+
+def _rename_person_to_entity(con: sqlite3.Connection) -> None:
+    tables = {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if "person" not in tables or "entity" in tables:
+        return
+    con.execute("ALTER TABLE person RENAME TO entity")
+    for table, old, new in _ENTITY_COLUMN_RENAMES:
+        cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        if old in cols:
+            con.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
+    for index in _ENTITY_INDEX_RENAMES:
+        con.execute(f"DROP INDEX IF EXISTS {index}")
+    con.commit()
 
 
 def reset_db(path: str, media_dir: str | None = None) -> None:
@@ -289,6 +431,7 @@ def connect(path: str = ":memory:", check_same_thread: bool = True) -> sqlite3.C
     if _is_legacy_db(con):
         con.close()
         raise RuntimeError(LEGACY_ERROR)
+    _rename_person_to_entity(con)
     con.executescript(SCHEMA)
     migrate(con)
     # SELF is NOT seeded here — ensure_tenant() creates one SELF per tenant.
@@ -311,23 +454,46 @@ def ensure_tenant(con: sqlite3.Connection, telegram_user_id: str | int) -> int:
         "INSERT INTO tenant(telegram_user_id, created_at) VALUES(?,?)",
         (uid, now())).lastrowid
     # One reserved SELF node per tenant (invariant 10).
-    taken = con.execute("SELECT 1 FROM person WHERE id=?",
+    taken = con.execute("SELECT 1 FROM entity WHERE id=?",
                         (DEFAULT_SELF_ID,)).fetchone()
     if taken is None:
         con.execute(
-            "INSERT INTO person(id, tenant_id, canonical_name, kind, importance, created_at)"
+            "INSERT INTO entity(id, tenant_id, canonical_name, kind, importance, created_at)"
             " VALUES(?, ?, 'me', 'self', 1.0, 0)", (DEFAULT_SELF_ID, tid))
     else:
         con.execute(
-            "INSERT INTO person(tenant_id, canonical_name, kind, importance, created_at)"
+            "INSERT INTO entity(tenant_id, canonical_name, kind, importance, created_at)"
             " VALUES(?, 'me', 'self', 1.0, 0)", (tid,))
     con.commit()
     return tid
 
 
+def get_meta(con: sqlite3.Connection, key: str) -> str | None:
+    row = con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_meta(con: sqlite3.Connection, key: str, value: str) -> None:
+    con.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    con.commit()
+
+
+def tenant_tz(con: sqlite3.Connection, tenant_id: int) -> str | None:
+    """The tenant's IANA timezone name, or None for server-local."""
+    row = con.execute("SELECT tz FROM tenant WHERE id=?", (tenant_id,)).fetchone()
+    return row["tz"] if row else None
+
+
+def set_tenant_tz(con: sqlite3.Connection, tenant_id: int, tz: str | None) -> None:
+    con.execute("UPDATE tenant SET tz=? WHERE id=?", (tz, tenant_id))
+    con.commit()
+
+
 def tenant_self_id(con: sqlite3.Connection, tenant_id: int) -> int:
     row = con.execute(
-        "SELECT id FROM person WHERE tenant_id=? AND kind='self'",
+        "SELECT id FROM entity WHERE tenant_id=? AND kind='self'",
         (tenant_id,)).fetchone()
     if row is None:
         raise RuntimeError(f"tenant {tenant_id} has no SELF row — call ensure_tenant")

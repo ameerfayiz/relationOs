@@ -5,7 +5,7 @@ import json
 import time
 
 from relation_os import db
-from relation_os.cli import slice_person_id
+from relation_os.cli import slice_entity_id
 from relation_os.db import SELF_ID
 from relation_os.engine import DATE_TAU_DAYS, W_DATE, Engine, _event_epoch
 from relation_os.extract import RuleExtractor, clean_edge_attrs
@@ -18,7 +18,7 @@ def eng():
 
 
 def pid_by_name(e, name):
-    return e.con.execute("SELECT id FROM person WHERE canonical_name=?",
+    return e.con.execute("SELECT id FROM entity WHERE canonical_name=?",
                          (name,)).fetchone()[0]
 
 
@@ -59,7 +59,7 @@ def test_llm_edge_attrs_persisted():
     assert json.loads(edge["attrs"]) == {"role": "engineer", "since": "2024"}
     # attrs appear in the slice so synthesis can answer "since when"
     zoho = pid_by_name(e, "Zoho")
-    assert "{role=engineer since=2024}" in slice_person_id(e, zoho)
+    assert "{role=engineer since=2024}" in slice_entity_id(e, zoho)
 
 
 # ---- #5 recurrence ----
@@ -84,7 +84,7 @@ def test_birthday_never_ages_out_of_briefing():
               e.briefing_by_id(pid_by_name(e, "Arjun"), today=today)}
     # decades-old date, yet date_prox contributes ~ W_DATE * e^(-14/14)
     assert scores["birthday"] - scores["fountain pens"] > W_DATE * 0.2
-    assert "!yearly" in slice_person_id(e, pid_by_name(e, "Arjun"))
+    assert "!yearly" in slice_entity_id(e, pid_by_name(e, "Arjun"))
 
 
 def test_feb29_birthday_survives_non_leap_years():
@@ -103,13 +103,13 @@ def test_event_node_with_attendees():
              "edge: Aravind attended park meetup; "
              "edge: user attended park meetup")
     ev = pid_by_name(e, "park meetup")
-    assert e.con.execute("SELECT kind FROM person WHERE id=?",
+    assert e.con.execute("SELECT kind FROM entity WHERE id=?",
                          (ev,)).fetchone()[0] == "event"
-    who = {r["person_a"] for r in e.con.execute(
-        "SELECT person_a FROM edge WHERE person_b=? AND relation='attended'",
+    who = {r["entity_a"] for r in e.con.execute(
+        "SELECT entity_a FROM edge WHERE entity_b=? AND relation='attended'",
         (ev,))}
     assert who == {pid_by_name(e, "Disha"), pid_by_name(e, "Aravind"), SELF_ID}
-    assert "k:event" in slice_person_id(e, ev)
+    assert "k:event" in slice_entity_id(e, ev)
 
 
 def test_event_dedup_within_kind():
@@ -117,7 +117,7 @@ def test_event_dedup_within_kind():
     e = eng()
     e.ingest("event: park meetup; person: Disha; edge: Disha attended park meetup")
     e.ingest("event: park meetup; person: Aravind; edge: Aravind attended park meetup")
-    n = e.con.execute("SELECT COUNT(*) FROM person WHERE kind='event'").fetchone()[0]
+    n = e.con.execute("SELECT COUNT(*) FROM entity WHERE kind='event'").fetchone()[0]
     assert n == 1
 
 
@@ -126,7 +126,7 @@ def test_contact_roundtrip_to_slice():
     e = eng()
     e.ingest("person: Aravind; contact: phone 9847012345; "
              "contact: email aravind@mace.edu")
-    s = slice_person_id(e, pid_by_name(e, "Aravind"))
+    s = slice_entity_id(e, pid_by_name(e, "Aravind"))
     assert "C P1 phone 9847012345" in s
     assert "C P1 email aravind@mace.edu" in s
     # duplicate shares are idempotent
@@ -146,10 +146,10 @@ def test_named_group_membership():
     e.ingest("group: gym crew; person: Rashid; person: Aravind; "
              "edge: Rashid member_of gym crew; edge: Aravind member_of gym crew")
     g = pid_by_name(e, "gym crew")
-    assert e.con.execute("SELECT kind FROM person WHERE id=?",
+    assert e.con.execute("SELECT kind FROM entity WHERE id=?",
                          (g,)).fetchone()[0] == "group"
     members = e.con.execute(
-        "SELECT COUNT(*) FROM edge WHERE person_b=? AND relation='member_of'",
+        "SELECT COUNT(*) FROM edge WHERE entity_b=? AND relation='member_of'",
         (g,)).fetchone()[0]
     assert members == 2
 
@@ -158,15 +158,15 @@ def test_named_group_membership():
 def test_gift_log_roundtrip_and_merge():
     e = eng()
     e.ingest("person: Arjun; gift: fountain pen @2025-12-25")
-    s = slice_person_id(e, pid_by_name(e, "Arjun"))
+    s = slice_entity_id(e, pid_by_name(e, "Arjun"))
     assert "G P1 given fountain pen @2025-12-25" in s
 
     # gifts (and contacts) follow the person through a gray-zone merge
     e.ingest("person: Arjoon; contact: phone 111", auto_confirm=False)
     dup = pid_by_name(e, "Arjoon")
-    e.merge_person(dup, pid_by_name(e, "Arjun"))
-    assert e.con.execute("SELECT person_id FROM gift").fetchone()[0] == 1
-    assert e.con.execute("SELECT person_id FROM contact").fetchone()[0] == 1
+    e.merge_entity(dup, pid_by_name(e, "Arjun"))
+    assert e.con.execute("SELECT entity_id FROM gift").fetchone()[0] == 1
+    assert e.con.execute("SELECT entity_id FROM contact").fetchone()[0] == 1
 
 
 def test_llm_gift_direction_guarded():

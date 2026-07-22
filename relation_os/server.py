@@ -25,36 +25,59 @@ Endpoints:
   GET  /ask?q=...&person=...&top=5
   GET  /brief/{person}
   GET  /slice/{person}
-  GET  /people
-  GET  /facts                                    -> active facts with ids (for /forget)
-  GET  /graph                                    -> nodes + active edges (with edge ids)
+  GET  /entities?limit=50&offset=0               -> one page + total (limit caps at 100)
+  GET  /facts[?person=X]                         -> active facts with ids (for /forget)
+  GET  /graph[?person=X]                         -> nodes + active edges (with edge ids);
+                                                     scoped to one person's connected
+                                                     neighborhood, same as /facts
   POST /loops/{fact_id}/resolve
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import secrets
 import sys
 import threading
-import time
+import zoneinfo
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from . import answer as answer_mod
 from . import config as cfg_mod
 from . import db
+from . import importer
 from . import intent as intent_mod
 from .answer import Synthesizer
-from .cli import slice_person
+from .cli import slice_entity
 from .engine import Engine
+from .extract import ExtractionError
 
 TENANT_HEADER = "X-User-Id"
 TOKEN_HEADER = "X-Internal-Token"
+ENTITIES_PAGE = 50        # GET /entities default page size
+ENTITIES_MAX_PAGE = 100   # ...and its hard ceiling, whatever the caller asks for
 logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _tz_index() -> dict[str, str]:
+    """lower-cased IANA name -> canonical name.
+
+    IANA zones are case-sensitive ('asia/kolkata' is not a zone), and nobody
+    types exact case into a chat — so resolve case-insensitively and store the
+    canonical spelling. available_timezones() scans the tz database, so cache it
+    rather than paying for it on every request.
+    """
+    return {t.lower(): t for t in zoneinfo.available_timezones()}
+
+
+def resolve_tz(raw: str) -> str | None:
+    """User input -> canonical IANA name, or None if it isn't a real zone."""
+    return _tz_index().get(raw.strip().lower())
 
 
 class NoteIn(BaseModel):
@@ -67,7 +90,28 @@ class ConfirmIn(BaseModel):
 
 
 class ReferenceSelectionIn(BaseModel):
-    candidate_id: int
+    # None = "none of these": the mention names someone new, created on select.
+    candidate_id: int | None = None
+
+
+class TzIn(BaseModel):
+    tz: str
+
+
+class AliasIn(BaseModel):
+    name: str        # existing entity: exact alias or "#<id>"
+    alias: str       # the new spelling to teach
+
+
+class ClearIn(BaseModel):
+    confirm: str
+
+
+# What POST /clear demands in its body. /import/graph at least has to be handed a
+# valid dump; a wipe takes no payload at all, so without this an empty stray POST
+# is enough to destroy a graph. Not security (the caller is already authenticated)
+# — it makes the destructive call impossible to make by accident.
+CLEAR_CONFIRM = "delete everything"
 
 
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
@@ -75,12 +119,27 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     con = db.connect(cfg.db_path, check_same_thread=False)
     con.execute("PRAGMA busy_timeout=5000")
     extractor = cfg_mod.build_extractor(cfg)
+    embedder = cfg_mod.build_embedder(cfg)
+    # Space identity: re-embed every fact if the configured embedder differs from
+    # what produced the stored vectors. Runs once at startup, before serving — a
+    # mismatched store must never be queried (Phase 2). No-op when tags match.
+    from . import embed as embed_mod
+    n_reembedded = embed_mod.reconcile_embedder(con, embedder)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
     classifier = cfg_mod.build_intent_classifier(cfg)
     os.makedirs(cfg.media_dir, exist_ok=True)
     lock = threading.Lock()          # single SQLite conn, serialized access
     app = FastAPI(title="relationOs", version="0.1")
+
+    @app.exception_handler(ExtractionError)
+    def _extraction_failed(request, exc: ExtractionError):
+        """One boundary for every route that extracts (/notes, /message,
+        /correct, /references/*/select all reach the extractor). Unparseable
+        model output is not a server fault the user is helpless against — it is
+        an over-long note, so answer 422 with the extractor's own user-facing
+        sentence, never a 500."""
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
     # logger so the answer context is always visible in the server terminal.
@@ -89,6 +148,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         _h.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
         logger.addHandler(_h)
     logger.setLevel(logging.INFO)
+    if n_reembedded:
+        logger.info("re-embedded %d fact vectors into %s space",
+                    n_reembedded, embedder.tag)
 
     def _log_llm_input(operation: str, context: str, question: str) -> None:
         """Log only the dynamic answer input, not the static prompt instructions."""
@@ -119,7 +181,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if not x_user_id or not str(x_user_id).strip():
             raise HTTPException(401, f"missing {TENANT_HEADER} header")
         tid = db.ensure_tenant(con, str(x_user_id).strip())
-        return Engine(con, extractor, tid)
+        return Engine(con, extractor, tid, embedder=embedder)
 
     def _eng(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -136,26 +198,42 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"ok": True, "tenants": n, "provider": cfg.llm.provider}
 
     def _note_response(eng: Engine, result: dict):
-        """Render either a completed ingest or one pending reference choice."""
+        """Render either a completed ingest or one pending reference choice.
+
+        The write set is the FULL receipt of the note — facts (as before) plus
+        the gifts, edges, contacts and declared aliases written under it — so a
+        saved gift is never invisible (B6) and a fact-less save never reads as
+        "saved 0 fact(s):" (B8). A parked note wrote nothing, so its set is empty.
+        """
         nid = result["note_id"]
-        facts = eng.con.execute(
-            "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
-            "f.event_time, p.canonical_name "
-            "FROM fact f JOIN person p ON p.id=f.person_id "
-            "WHERE f.tenant_id=? AND f.source_note_id=?",
-            (eng.tenant_id, nid)).fetchall()
+        writeset = eng.note_writeset(nid, result.get("applied_aliases", []))
         confirms = [                           # describe_entity reads the DB
-            {"mention": p.mention, "person_id": p.person_id,
+            {"mention": p.mention, "entity_id": p.entity_id,
              "p": round(p.p, 2), "dup_id": p.dup_id,
-             "target": eng.describe_entity(p.person_id),
+             "target": eng.describe_entity(p.entity_id),
              "dup": eng.describe_entity(p.dup_id)}
             for p in result["pending_confirms"]]
         ref = result["pending_reference"]
         references = ([] if ref is None else [{
-            "id": ref.id, "reference": ref.reference,
+            "id": ref.id, "reference": ref.reference, "kind": ref.kind,
+            # A role phrase ("Disha's father") can only be answered with an
+            # entity the graph already holds — offering "someone else" there
+            # would create a person literally called "Disha's father".
+            "allow_new": ref.allow_new,
             "candidates": [eng.describe_entity(pid) for pid in ref.candidate_ids],
+            # Why the question is being asked, so the bot can phrase it: the
+            # note explicitly introduced a new namesake, contradicts a one-value
+            # relation the candidate holds (job change vs collision), or used a
+            # pronoun with more than one recent person it could mean.
+            "suspected_new": ref.suspected_new,
+            "pronoun": ref.pronoun,
+            "conflict": (None if ref.conflict is None else {
+                "relation": ref.conflict["relation"],
+                "existing": eng.describe_entity(ref.conflict["existing_id"]),
+                "claimed": ref.conflict.get("claimed"),
+            }),
         }])
-        return {"note_id": nid, "facts": [dict(f) for f in facts],
+        return {"note_id": nid, **writeset,
                 "pending_confirms": confirms, "pending_references": references}
 
     @app.post("/notes")
@@ -166,7 +244,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return _note_response(eng, eng.defer_or_ingest(body.text))
+        # Extraction + embedding are (post-Phase-2) network calls: do them OUTSIDE
+        # the lock, then ingest the prepared note under it (CLAUDE.md invariant).
+        prepared = eng.prepare_note(body.text)
+        with lock:
+            return _note_response(eng, eng.defer_or_ingest(body.text, prepared=prepared))
 
     @app.post("/references/{reference_id}/select")
     def select_reference(
@@ -175,11 +257,20 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
         """Choose one existing entity for a held contextual reference."""
+        # (a) short lock: validate the pending row, read its note text.
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
             try:
+                transcript = eng.reference_transcript(reference_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        # (b) no lock: re-extract (network).
+        prepared = eng.prepare_note(transcript)
+        # (c) lock: re-check status='pending' (inside select_reference), ingest.
+        with lock:
+            try:
                 return _note_response(eng, eng.select_reference(
-                    reference_id, body.candidate_id))
+                    reference_id, body.candidate_id, prepared=prepared))
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
@@ -221,15 +312,21 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         Nothing is deleted — superseded facts flip to 'stale' and keep their
         provenance. Uncertain targets come back as pending_retractions for the
         user to confirm; never silently retract."""
+        # Phase A (lock): slice context + the pre-note active-fact snapshot.
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
             synth = Synthesizer(eng, llm) if llm else None
             corrector = cfg_mod.build_corrector(cfg, eng, synth)
-            r = corrector.apply(body.text)
+            ctx = corrector.phase_a(body.text)
+        # Phase B (no lock): the target-selection LLM call AND extraction.
+        plan = corrector.phase_b(body.text, ctx)
+        # Phase C (lock): assert the new truth + supersede still-valid targets.
+        with lock:
+            r = corrector.phase_c(body.text, plan)
             facts = con.execute(
                 "SELECT f.id, f.text, f.event_date, f.event_time, "
                 "p.canonical_name FROM fact f "
-                "JOIN person p ON p.id=f.person_id "
+                "JOIN entity p ON p.id=f.entity_id "
                 "WHERE f.tenant_id=? AND f.source_note_id=?",
                 (eng.tenant_id, r.note_id)).fetchall()
             retracted = [dict(x) for x in con.execute(
@@ -245,6 +342,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "pending_retractions": [
                 {"fact_id": p.fact_id, "text": p.text, "score": p.score,
                  "new_fact_id": p.new_fact_id} for p in r.pending],
+            # wrong-person correction: facts MOVED (split_fact summary), none
+            # died. hint = understood but not safely applicable (ambiguity).
+            "reattributed": r.reattributed,
+            "hint": r.hint,
         }
 
     @app.post("/forget/{fact_id}")
@@ -277,8 +378,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             names = con.execute(
                 "SELECT e.rowid AS id, e.relation, pa.canonical_name na, "
                 "pb.canonical_name nb FROM edge e "
-                "JOIN person pa ON pa.id=e.person_a "
-                "JOIN person pb ON pb.id=e.person_b "
+                "JOIN entity pa ON pa.id=e.entity_a "
+                "JOIN entity pb ON pb.id=e.entity_b "
                 "WHERE e.rowid=? AND e.tenant_id=? AND e.status='active'",
                 (edge_id, eng.tenant_id)).fetchone()
             if names is None or eng.retract_edge_by_id(edge_id) is None:
@@ -320,9 +421,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 f.write(await file.read())
             mid, pid = eng.attach_media(person, path, tg_file_id, caption)
             name = con.execute(
-                "SELECT canonical_name FROM person WHERE id=? AND tenant_id=?",
+                "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
                 (pid, eng.tenant_id)).fetchone()[0]
-        return {"media_id": mid, "person_id": pid, "person": name}
+        return {"media_id": mid, "entity_id": pid, "person": name}
 
     @app.get("/media/{person}")
     def list_media(
@@ -364,10 +465,43 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
             try:
-                eng.merge_person(body.dup_id, body.target_id)
+                eng.merge_entity(body.dup_id, body.target_id)
             except ValueError as exc:
                 raise HTTPException(404, str(exc)) from exc
         return {"merged": body.dup_id, "into": body.target_id}
+
+    @app.post("/split/{fact_id}")
+    def split(
+            fact_id: int,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """merge's inverse: 'that fact is about a DIFFERENT person of the same
+        name'. Moves everything that fact's note said about that person onto a
+        newly created namesake (supersede-and-recreate — history stays). Pure
+        DB surgery, no network — safe under the lock."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            try:
+                return eng.split_fact(fact_id)
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/alias")
+    def add_alias(
+            body: AliasIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Declare a nickname: both spellings then resolve to the same entity
+        and neither ever asks. An ambiguous base name comes back as
+        `candidates` (invariant 3 — never guess), retry with '#<id>'."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            try:
+                return eng.add_alias_explicit(body.name, body.alias)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
 
     @app.get("/ask")
     def ask(
@@ -377,9 +511,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            rows = eng.ask(q, person=person, top=top)
+        # Embed the query OUTSIDE the lock (a network call under a semantic
+        # embedder — Phase 2 query path), then retrieve under it.
+        query_vec = eng.embedder.embed(q)
+        with lock:
+            rows = eng.ask(q, person=person, top=top, query_vec=query_vec)
         return {"results": [
-            {"fact_id": r["id"], "person": r["canonical_name"],
+            {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
              "event_date": r["event_date"], "event_time": r["event_time"]}
@@ -387,20 +525,24 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     def _synthesize(q: str, x_user_id: str | None,
                     x_internal_token: str | None) -> dict:
-        """Answer a question: DB reads under the lock, LLM call outside it."""
+        """Answer a question: DB reads under the lock, LLM call outside it,
+        then the Q/A turn recorded under the lock again — the recorded turn
+        is what lets the NEXT question ("how do you know?") inherit this
+        one's anchors instead of falling to whole-graph retrieval."""
         if llm is None:
             raise HTTPException(
                 501, "synthesis needs llm.provider anthropic|groq in config.yaml")
         with lock:                       # detection+context read the DB
             eng = _require_tenant(x_user_id, x_internal_token)
-            synth = Synthesizer(eng, llm)
-            people = synth.detect_people(q)
-            ctx = synth.context(q, people)
-        prompt = answer_mod.PROMPT.format(
-            date=time.strftime("%Y-%m-%d"), context=ctx, question=q)
-        _log_llm_input("question synthesis", ctx, q)
-        text = llm.complete(prompt, temperature=0.3)  # LLM call outside the db lock
-        return {"answer": text, "people": [name for _, name in people]}
+            prep = Synthesizer(eng, llm).prepare(q)
+        _log_llm_input("question synthesis", prep.history + prep.context, q)
+        text = llm.complete(prep.prompt, temperature=0.3)  # outside the db lock
+        with lock:                       # record_turn is a DB write
+            eng.record_turn(q, text, prep.scope.to_json())
+        # scope makes a wrong answer diagnosable at a glance: which ids and
+        # which date window the context was actually built from.
+        return {"answer": text, "people": [name for _, name in prep.people],
+                "scope": prep.scope.as_dict()}
 
     @app.get("/answer")
     def answer(
@@ -435,48 +577,100 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return {"slice": slice_person(eng, person)}
+            return {"slice": slice_entity(eng, person)}
 
-    @app.get("/people")
-    def people(
+    @app.get("/entities")
+    def entities(
+            limit: int = ENTITIES_PAGE,
+            offset: int = 0,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
+        """One page of entities, people first then by name. A 10k-entity graph
+        must not become a 10k-row response: `limit` is clamped to
+        1..ENTITIES_MAX_PAGE and `total` lets the caller walk the rest. The sort
+        ends in `p.id` because names are not unique (invariant 12) — without a
+        tiebreak, equal names could reorder between pages and a walker would
+        see one twice and miss another."""
+        limit = max(1, min(limit, ENTITIES_MAX_PAGE))
+        offset = max(0, offset)
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
+            total = con.execute(
+                "SELECT COUNT(*) FROM entity "
+                "WHERE tenant_id=? AND kind != 'self'",
+                (eng.tenant_id,)).fetchone()[0]
             rows = con.execute(
                 "SELECT p.id, p.canonical_name, p.kind, "
                 "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
-                "AND f.status='active' AND (f.person_id=p.id OR EXISTS ("
+                "AND f.status='active' AND (f.entity_id=p.id OR EXISTS ("
                 "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-                "AND fp.fact_id=f.id AND fp.person_id=p.id))) facts, "
+                "AND fp.fact_id=f.id AND fp.entity_id=p.id))) facts, "
                 "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
-                "AND f.status='active' AND f.is_loop=1 AND (f.person_id=p.id OR EXISTS ("
+                "AND f.status='active' AND f.is_loop=1 AND (f.entity_id=p.id OR EXISTS ("
                 "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-                "AND fp.fact_id=f.id AND fp.person_id=p.id))) open_loops "
-                "FROM person p "
+                "AND fp.fact_id=f.id AND fp.entity_id=p.id))) open_loops "
+                "FROM entity p "
                 "WHERE p.tenant_id=? AND p.kind != 'self' "
-                "ORDER BY p.kind='person' DESC, p.canonical_name",
-                (eng.tenant_id,)).fetchall()
-        return {"people": [dict(r) for r in rows]}
+                "ORDER BY p.kind='person' DESC, p.canonical_name, p.id "
+                "LIMIT ? OFFSET ?",
+                (eng.tenant_id, limit, offset)).fetchall()
+        return {"entities": [dict(r) for r in rows], "total": total,
+                "limit": limit, "offset": offset}
 
     @app.get("/facts")
     def facts(
+            person: str | None = None,
+            entity_id: int | None = None,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
-        """Active facts with ids — the lookup list for POST /forget/{fact_id}."""
+        """Active facts with ids — the lookup list for POST /forget/{fact_id}.
+
+        `person` narrows to one entity's facts (subject OR participant, the same
+        ownership rule as briefing_by_id): "/facts arjun" is a lookup, and a
+        whole-graph dump is not one. An ambiguous name answers 200 with
+        `ambiguous` (candidates, each `describe_entity`) and NO facts — invariant
+        3 on the read path: two people called Arjun have no safe winner, and
+        listing one of them silently is a wrong answer that looks like a right
+        one. `entity_id` is how the answer comes back — the chosen id, no
+        re-resolution, no server-side pending state.
+        """
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
+        # Same seam as /ask: embed the name OUTSIDE the lock (a network call
+        # under a semantic embedder), then resolve + read under it.
+        name_vec = (eng.embedder.embed(person)
+                    if person is not None and entity_id is None else None)
+        with lock:
+            where, args = "", ()
+            if entity_id is None and person is not None:
+                decision, pid, cands = eng.resolve_lookup(person,
+                                                          note_vec=name_vec)
+                if decision == eng.ASK:
+                    return {"facts": [], "ambiguous": {
+                        "reference": person,
+                        "candidates": [eng.describe_entity(i) for i in cands]}}
+                if pid is None:
+                    raise HTTPException(404, f"unknown person: {person}")
+                entity_id = pid
+            if entity_id is not None:
+                if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
+                               (entity_id, eng.tenant_id)).fetchone() is None:
+                    raise HTTPException(404, f"unknown person: #{entity_id}")
+                where = ("AND (f.entity_id=? OR EXISTS (SELECT 1 FROM "
+                         "fact_participant fp WHERE fp.tenant_id=f.tenant_id "
+                         "AND fp.fact_id=f.id AND fp.entity_id=?)) ")
+                args = (entity_id, entity_id)
             rows = con.execute(
                 "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
                 "f.event_time, p.canonical_name "
-                "FROM fact f JOIN person p ON p.id=f.person_id "
-                "WHERE f.tenant_id=? AND f.status='active' "
-                "ORDER BY f.id DESC",
-                (eng.tenant_id,)).fetchall()
+                "FROM fact f JOIN entity p ON p.id=f.entity_id "
+                "WHERE f.tenant_id=? AND f.status='active' " + where
+                + "ORDER BY f.id DESC",
+                (eng.tenant_id, *args)).fetchall()
         return {"facts": [
-            {"fact_id": r["id"], "person": r["canonical_name"],
+            {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
              "event_date": r["event_date"], "event_time": r["event_time"]}
@@ -484,30 +678,75 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.get("/graph")
     def graph(
+            person: str | None = None,
+            entity_id: int | None = None,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
-        """Full tenant graph for inspection: every node + every active edge.
+        """Nodes + active edges for inspection.
 
-        Unlike /slice (token-lean LLM context for one person), this is the
-        human dump — including SELF as 'me' so friend-of-a-friend chains are
-        visible."""
+        Unscoped, this is the full tenant dump — including SELF as 'me' so
+        friend-of-a-friend chains are visible. `person` (or a resolved
+        `entity_id`) narrows this to just that entity's connected
+        neighborhood (`Engine.edges_within`, 1 hop): "/graph arjun" is a
+        lookup of Arjun's own graph, not a whole-tenant dump — the same
+        distinction `GET /facts?person=` already draws.
+
+        This is the SAME resolution seam as `/facts` (invariant 3 on the read
+        path): an ambiguous name answers 200 with `ambiguous` (candidates via
+        `describe_entity`) and no nodes/edges — two people called Arjun have
+        no safe winner, and drawing one of their graphs silently is a wrong
+        answer wearing a right one's clothes. `entity_id` is how the answer
+        comes back: the chosen id, no re-resolution, no pending row.
+        """
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            nodes = con.execute(
-                "SELECT id, canonical_name, kind, importance FROM person "
-                "WHERE tenant_id=? ORDER BY kind='self' DESC, kind='person' DESC, "
-                "canonical_name",
-                (eng.tenant_id,)).fetchall()
-            edges = con.execute(
-                "SELECT e.rowid AS id, e.person_a, e.person_b, e.relation, e.attrs, "
-                "pa.canonical_name na, pb.canonical_name nb "
-                "FROM edge e "
-                "JOIN person pa ON pa.id=e.person_a "
-                "JOIN person pb ON pb.id=e.person_b "
-                "WHERE e.tenant_id=? AND e.status='active' "
-                "ORDER BY e.person_a, e.relation, e.person_b",
-                (eng.tenant_id,)).fetchall()
+        # Same seam as /facts: embed the name OUTSIDE the lock (a network call
+        # under a semantic embedder), then resolve + read under it.
+        name_vec = (eng.embedder.embed(person)
+                    if person is not None and entity_id is None else None)
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            if entity_id is None and person is not None:
+                decision, pid, cands = eng.resolve_lookup(person,
+                                                          note_vec=name_vec)
+                if decision == eng.ASK:
+                    return {"nodes": [], "edges": [], "ambiguous": {
+                        "reference": person,
+                        "candidates": [eng.describe_entity(i) for i in cands]}}
+                if pid is None:
+                    raise HTTPException(404, f"unknown person: {person}")
+                entity_id = pid
+            if entity_id is not None:
+                if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
+                               (entity_id, eng.tenant_id)).fetchone() is None:
+                    raise HTTPException(404, f"unknown person: #{entity_id}")
+                edges = eng.edges_within([entity_id], depth=1)
+                node_ids = {entity_id}
+                for e in edges:
+                    node_ids.add(e["entity_a"])
+                    node_ids.add(e["entity_b"])
+                ph = ",".join("?" * len(node_ids))
+                nodes = con.execute(
+                    f"SELECT id, canonical_name, kind, importance FROM entity "
+                    f"WHERE tenant_id=? AND id IN ({ph}) "
+                    f"ORDER BY kind='self' DESC, kind='person' DESC, canonical_name",
+                    (eng.tenant_id, *node_ids)).fetchall()
+            else:
+                nodes = con.execute(
+                    "SELECT id, canonical_name, kind, importance FROM entity "
+                    "WHERE tenant_id=? ORDER BY kind='self' DESC, kind='person' DESC, "
+                    "canonical_name",
+                    (eng.tenant_id,)).fetchall()
+                edges = con.execute(
+                    "SELECT e.rowid AS id, e.entity_a, e.entity_b, e.relation, e.attrs, "
+                    "pa.canonical_name na, pb.canonical_name nb "
+                    "FROM edge e "
+                    "JOIN entity pa ON pa.id=e.entity_a "
+                    "JOIN entity pb ON pb.id=e.entity_b "
+                    "WHERE e.tenant_id=? AND e.status='active' "
+                    "ORDER BY e.entity_a, e.relation, e.entity_b",
+                    (eng.tenant_id,)).fetchall()
         out_edges = []
         for e in edges:
             try:
@@ -516,9 +755,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 attrs = None
             out_edges.append({
                 "edge_id": e["id"],
-                "a": e["person_a"], "a_name": e["na"],
+                "a": e["entity_a"], "a_name": e["na"],
                 "relation": e["relation"],
-                "b": e["person_b"], "b_name": e["nb"],
+                "b": e["entity_b"], "b_name": e["nb"],
                 "attrs": attrs or None,
             })
         return {
@@ -527,6 +766,148 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                        "importance": n["importance"]} for n in nodes],
             "edges": out_edges,
         }
+
+    @app.get("/export")
+    def export(
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Full tenant JSON dump (the backup story). Includes stale facts and
+        retracted edges — history is the product."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            return eng.export()
+
+    @app.post("/import/contacts")
+    async def import_contacts(
+            file: UploadFile = File(...),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Bulk contact import (CSV/vCard): ADDS people to the existing graph.
+        Nothing is removed — see /import/graph for the destructive restore.
+        Parsing is pure and happens outside the lock; only the write is
+        serialized."""
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        entries = importer.parse(raw, file.filename or "")
+        if not entries:
+            raise HTTPException(422, "no contacts found in file")
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            return eng.import_contacts(entries, source=file.filename or "upload")
+
+    @app.post("/import/graph")
+    async def import_graph(
+            file: UploadFile = File(...),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """DESTRUCTIVE restore from an /export dump: the caller's entire graph is
+        REPLACED, not merged — merging two id spaces would either duplicate every
+        entity or silently reconcile them, which invariant 3 forbids. The caller
+        must have confirmed with the user first; this endpoint does not ask.
+
+        Re-embedding the dump's facts is a network call under a semantic embedder,
+        so preparation runs outside the lock (invariant 16); only the wipe+restore
+        transaction is serialized."""
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise HTTPException(
+                422, "not a relation_os export: the file isn't valid JSON") from exc
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+        try:
+            prepared = eng.prepare_import(payload)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        with lock:
+            try:
+                return eng.import_graph(prepared)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/clear")
+    def clear(
+            body: ClearIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """DESTRUCTIVE: delete the caller's entire graph. Irreversible — there is
+        no snapshot behind it, so the client must have confirmed with the user
+        first (the bot does; this endpoint does not ask). Scoped to the caller's
+        tenant like every other route: one user's wipe never touches another's.
+
+        The tenant and its timezone survive; SELF is re-seeded empty.
+        """
+        if body.confirm != CLEAR_CONFIRM:
+            raise HTTPException(
+                422, f"clear needs confirm={CLEAR_CONFIRM!r} — refusing to wipe "
+                     f"a graph on an unconfirmed request")
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            return eng.clear()
+
+    @app.get("/due-briefings")
+    def due_briefings(
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """What's coming due for this tenant — a PURE read (no recording), so a
+        manual peek never consumes that day's proactive push. Repeatable."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            return {"due": eng.due_briefings(within_days=cfg.briefing.within_days)}
+
+    @app.post("/due-briefings/claim")
+    def claim_due_briefings(
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Claim what's due FOR PUSHING: returns only facts not yet notified today
+        and records them (notification_log), so repeated polls never re-notify.
+        Separate from the GET so reading is free of side effects."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            due = eng.due_briefings(within_days=cfg.briefing.within_days)
+            sent_date = eng.today_date().isoformat()
+            result = []
+            for entity in due:
+                fresh = [f for f in entity["briefing"]
+                         if eng.mark_notified(f["fact_id"], sent_date)]
+                if fresh:
+                    result.append({"entity_id": entity["entity_id"],
+                                   "entity": entity["entity"], "briefing": fresh})
+        return {"due": result}
+
+    @app.post("/tenant/tz")
+    def set_tz(
+            body: TzIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Set the caller's IANA timezone (empty clears it -> server-local). This
+        fixes 'yesterday'/'today' resolution for offset users before a wrong
+        event_date is written into the append-only graph.
+
+        Input is matched case-insensitively and stored canonically, so
+        'asia/kolkata' works as well as 'Asia/Kolkata'."""
+        raw = body.tz.strip()
+        if not raw:                                    # explicit clear
+            with lock:
+                eng = _require_tenant(x_user_id, x_internal_token)
+                db.set_tenant_tz(con, eng.tenant_id, None)
+            return {"tz": None}
+        tz = resolve_tz(raw)
+        if tz is None:
+            raise HTTPException(
+                422, f"unknown timezone: {raw!r} — use an IANA name "
+                     f"like Asia/Kolkata or Europe/London")
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            db.set_tenant_tz(con, eng.tenant_id, tz)
+        return {"tz": tz}
 
     @app.post("/loops/{fact_id}/resolve")
     def resolve(

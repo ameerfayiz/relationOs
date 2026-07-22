@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime as _dt
 import re
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 # Extractors may emit these; 'self' is reserved. 'event' = a gathering as a
 # node (attendees are edges); 'group' = a named circle ("the gym crew") — only
@@ -41,6 +42,11 @@ CHANNELS = {"phone", "email", "handle"}     # contact channels; else 'other'
 class EntityOut:
     mention: str
     kind: str = "person"
+    # The note EXPLICITLY introduces this as a new acquaintance distinct from
+    # anyone already known ("met ANOTHER Sahal", "a guy named Sahal"). Identity
+    # is otherwise undecidable from text when a same-name entity exists — this
+    # is the one reliable signal, so the resolver must not silently bind it.
+    is_new: bool = False
 
 
 @dataclass
@@ -102,6 +108,21 @@ class Extraction:
     gifts: list[GiftOut] = field(default_factory=list)
 
 
+class ExtractionError(RuntimeError):
+    """An extractor could not produce an Extraction from the model's output.
+
+    The one honest failure of the LLM extraction contract: the model returned
+    text that is not the agreed JSON — almost always a response truncated at the
+    token cap when a note names enough entities to overrun it. RuleExtractor is
+    deterministic and never raises this; LLMExtractor raises it (instead of
+    leaking a json.JSONDecodeError) so the write path can surface a
+    user-actionable message rather than a 500. The message is itself the
+    user-facing sentence. Callers do NOT fall back to the grammar parser: a
+    free-form transcript is not grammar, so a silent RuleExtractor pass would
+    store a wrong or empty extraction — worse than asking the user to retry.
+    """
+
+
 def clean_edge_attrs(raw) -> dict[str, str]:
     """Boundary guard for edge attributes: whitelisted keys, string values,
     length-capped. Model output never reaches storage unfiltered."""
@@ -138,9 +159,31 @@ RELATIONS = {
               "founder", "founder_of", "president", "president_of", "mla",
               "mla_of", "represents"},
     "located_in": {"based_in", "lives_in", "from", "hometown", "home_town"},
+    # Business / professional relations. reports_to is functional (one line
+    # manager); the rest are multi-valued (a person has many clients, backers, …).
+    "reports_to": {"reports_to", "reporting_to", "reports", "manager", "boss",
+                   "supervisor", "line_manager"},
+    "manages": {"manages", "manager_of", "supervises", "manages_team",
+                "leads_team", "account_manager", "account_manager_of"},
+    "client_of": {"client_of", "client", "customer", "customer_of", "buys_from"},
+    "vendor_of": {"vendor_of", "vendor", "supplier", "supplier_of", "sells_to",
+                  "provider_to"},
+    "invested_in": {"invested_in", "investor", "investor_in", "invests_in",
+                    "backer", "backer_of", "funded", "funds"},
+    "advises": {"advises", "advisor", "adviser", "advisor_of", "advisor_to",
+                "mentor", "mentor_of", "consultant_for"},
 }
 _REL_LOOKUP = {syn: canon for canon, syns in RELATIONS.items() for syn in syns}
 _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
+
+# One-value-at-a-time relations: a person has ONE employer, spouse, home city,
+# line manager. Two active edges of the same slot are a contradiction, never a
+# second truth — the corrector retracts the old one on a correction, and ingest
+# supersedes it on a plain note (after the identity question is settled: a
+# conflicting value is also the strongest same-name-different-person signal the
+# text can carry). Lives here with RELATIONS because functional-ness is a
+# property of the vocabulary; correct.py re-exports it for its callers.
+FUNCTIONAL_RELATIONS = {"works_at", "spouse", "located_in", "leads", "reports_to"}
 
 # Possessive role phrases ("Disha's dad", "Zoho's employee") → graph relation.
 # Every canon + synonym is a valid role word; keeps role-ref in lockstep with
@@ -148,8 +191,8 @@ _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
 ROLE_RELATION = dict(_REL_LOOKUP)
 
 # How to walk an active edge when resolving "base's <role>":
-#   subject  — the role-holder is person_a  ("Zoho's employee" via works_at)
-#   object   — the role-holder is person_b  ("Disha's workplace" via works_at)
+#   subject  — the role-holder is entity_a  ("Zoho's employee" via works_at)
+#   object   — the role-holder is entity_b  ("Disha's workplace" via works_at)
 #   either   — undirected / symmetric
 #   parent_of_base / child_of_base — kinship uses parent/child with inverses
 ROLE_WALK = {
@@ -161,11 +204,18 @@ ROLE_WALK = {
     "flatmate": "either",
     "colleague": "either",
     "knows": "either",
-    "works_at": "subject",       # default: "org's employee" → person_a
+    "works_at": "subject",       # default: "org's employee" → entity_a
     "studied_at": "subject",
     "member_of": "subject",
     "leads": "subject",
     "located_in": "object",      # "Kochi's resident" rare; "person's city" → place
+    # Business relations. "X's <role>" walks to the role-holder:
+    "reports_to": "object",      # "X's manager/boss" → the person X reports to (entity_b)
+    "manages": "subject",        # "X's account manager" → the person who manages X (entity_a)
+    "client_of": "subject",      # "X's client" → entity_a of "client client_of X"
+    "vendor_of": "subject",      # "X's vendor/supplier" → entity_a
+    "invested_in": "subject",    # "X's investor" → entity_a
+    "advises": "subject",        # "X's advisor" → entity_a
 }
 
 # Role words that flip the default org/place walk (object vs subject).
@@ -197,6 +247,24 @@ def role_walk(role: str, relation: str) -> str:
     return _ROLE_WALK_OVERRIDE.get(key, ROLE_WALK.get(relation, "either"))
 
 
+# "<base>'s <role>" possessive reference ("Disha's dad", "Arjun's daughter").
+# The single source shared by the extractor boundary and the engine's role
+# machinery: normalize_extraction demotes such a mention from entities
+# (invariant 10 — a role phrase is a REFERENCE, never a node), and the engine
+# imports this same regex to resolve the holder. Kept in lockstep with
+# ROLE_RELATION so "dad" cannot fall through as a literal person name.
+ROLE_REF = re.compile(r"^\s*(?P<base>.+?)['’]s\s+(?P<role>.+?)\s*$", re.I)
+
+
+def is_role_phrase(mention: str) -> bool:
+    """True for a possessive role reference whose role maps to a known relation
+    ("Disha's father", "Zoho's employee") — a mention that describes an entity
+    by its relationship instead of naming it. Pure; the predicate the demotion
+    (extract) and the resolver (engine) share."""
+    m = ROLE_REF.match(mention or "")
+    return bool(m) and role_relation(m.group("role")) is not None
+
+
 _CATS = {"fam", "wrk", "hea", "int", "pre", "evt"}
 
 # The note-taker is not a node in their own graph. An extractor that emits
@@ -216,6 +284,21 @@ def mentions_self(text: str) -> bool:
 
 def is_self_mention(mention: str) -> bool:
     return mention.strip().strip(".,'\"").lower() in _SELF
+
+
+# Third-person pronouns stand in for a person the note does NOT name — "she
+# works at Voicestack", "call him". They are REFERENCES (like "Disha's father"),
+# never names: resolved against who was recently talked about, and never allowed
+# to mint an entity literally called "she". Possessives ("his", "their") are
+# excluded — they head a role phrase ("her father") the LLM renders as an edge,
+# not a bare person mention. "we"/"us"/"our" are first-person and belong to
+# _SELF, never here.
+_PRONOUNS = {"he", "him", "she", "her", "they", "them"}
+
+
+def is_pronoun_mention(mention: str) -> bool:
+    """A bare third-person pronoun standing in for an unnamed person."""
+    return mention.strip().strip(".,'\"").lower() in _PRONOUNS
 
 # Grammar/model date token: ISO date, optionally followed by a time.
 _DATE = re.compile(r"@(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?")
@@ -262,7 +345,7 @@ _WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
              "Saturday", "Sunday"]
 
 
-def date_anchors(note_ts: float) -> str:
+def date_anchors(note_ts: float, tz=None) -> str:
     """Pre-computed calendar for the extraction prompt.
 
     LLMs cannot reliably do day-of-week arithmetic: asked for "last Monday" on
@@ -271,20 +354,28 @@ def date_anchors(note_ts: float) -> str:
     one thing it is good at, mapping a phrase onto a listed value.
 
     "last <weekday>" = the most recent <weekday> strictly before the note date.
+    "this <weekday>" / "next <weekday>" = the current Mon–Sun week's occurrence
+    vs the following week's — two distinct listed values, so a speaker's own
+    disambiguation ("next Friday, not this week") has an anchor to land on
+    (see _relative_day_map, the single home of this arithmetic).
+
+    `tz` (a tzinfo, or None for server-local) decides which calendar day the note
+    timestamp falls on — a user 10 hours offset must get their own "today", not
+    the server's, or a wrong `event_date` is written into an append-only graph.
+    None reproduces the previous server-local behavior exactly.
     """
-    today = _dt.date.fromtimestamp(note_ts)
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date()
     iso = _dt.date.isoformat
-
-    def shift(days: int) -> str:
-        return iso(today + _dt.timedelta(days=days))
-
+    m = _relative_day_map(today)
     lines = [f"today={iso(today)} ({_WEEKDAYS[today.weekday()]})",
-             f"yesterday={shift(-1)}, tomorrow={shift(1)}"]
-    for i, name in enumerate(_WEEKDAYS):
-        back = (today.weekday() - i) % 7 or 7      # strictly before today
-        fwd = (i - today.weekday()) % 7 or 7       # strictly after today
-        lines.append(f"last {name}={shift(-back)}, next {name}={shift(fwd)}")
-    lines.append(f"last week={shift(-7)}, next week={shift(7)}")
+             f"yesterday={iso(m['yesterday'])}, tomorrow={iso(m['tomorrow'])}"]
+    for name in _WEEKDAYS:
+        nm = name.lower()
+        lines.append(f"last {name}={iso(m[f'last {nm}'])}, "
+                     f"this {name}={iso(m[f'this {nm}'])}, "
+                     f"next {name}={iso(m[f'next {nm}'])}")
+    lines.append(f"last week={iso(m['last week'])}, "
+                 f"next week={iso(m['next week'])}")
     return "\n".join(lines)
 
 
@@ -306,17 +397,28 @@ def _parse_time(s: str) -> str | None:
     return f"{h:02d}:{mi:02d}" if 0 <= h <= 23 and 0 <= mi <= 59 else None
 
 
+# Explicit novelty markers the grammar understands: "person: another Sahal"
+# introduces a NEW Sahal, distinct from any existing one. The prefix is
+# stripped — "another" is never part of the name, so it must never become an
+# alias or a canonical_name. Deterministic mirror of the LLM's `new` field.
+_NEW_PREFIX = re.compile(r"^(?:another|a\s+different|different)\s+", re.I)
+
+
 class RuleExtractor:
-    def extract(self, transcript: str, note_ts: float) -> Extraction:
+    def extract(self, transcript: str, note_ts: float, tz=None) -> Extraction:
+        # Grammar mode does no date-anchor arithmetic, so tz is accepted (uniform
+        # contract) but unused.
         out = Extraction()
         subject: str | None = None
         for clause in [c.strip() for c in transcript.split(";") if c.strip()]:
             head, _, body = clause.partition(":")
             head, body = head.strip().lower(), body.strip()
             if head in KINDS:
+                is_new = bool(_NEW_PREFIX.match(body))
+                body = _NEW_PREFIX.sub("", body).strip() or body
                 subject = body
                 if body not in [e.mention for e in out.entities]:
-                    out.entities.append(EntityOut(body, head))
+                    out.entities.append(EntityOut(body, head, is_new=is_new))
             elif head == "alias" and subject:
                 out.aliases.setdefault(subject, []).append(body)
             elif head == "edge":
@@ -360,3 +462,267 @@ class RuleExtractor:
         return FactOut(subject, _DATE.sub("", body).strip(), category,
                        date, is_loop=is_loop, event_time=time_,
                        recurrence=recur if date else None, participants=participants)
+
+
+# ============================ extraction boundary ============================
+# The single hygiene funnel between an extractor's typed output and the graph
+# (invariant-11 style: model output never reaches append-only storage
+# unfiltered). Reached by EVERY extractor and EVERY write path through
+# Engine._extract, so the guards below are enforced once, not scattered per path.
+
+
+def _strip_new_prefix(s: str) -> str:
+    """Drop a leading "another"/"a different" novelty marker from a NAME or a
+    fact text so it never persists verbatim (B11). Anchored — mid-string
+    "another" ("got another award") is left untouched. Idempotent."""
+    if not s:
+        return s
+    return _NEW_PREFIX.sub("", s).strip() or s
+
+
+# ---- B5 date licensing: the read-side twin of invariant 11 ----
+# An `event_date` the transcript gives NO evidence for is an invented commitment
+# — permanent, and it pollutes date-scored briefings in an append-only graph.
+# We drop only FUTURE dates (a phantom past date is inert; a phantom future date
+# proactively surfaces) that the transcript licenses no phrase for. A date IS
+# licensed by an explicit calendar form, a fuzzy relative span, or a crisp
+# relative phrase whose resolved value (from the SAME calendar the extraction
+# prompt ships) matches it. A dangling "next" resolves to nothing and licenses
+# nothing — which is the whole bug.
+_EXPLICIT_DATE = re.compile(
+    r"\b\d{4}-\d{1,2}-\d{1,2}\b"                        # ISO 2026-07-20
+    r"|\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b")         # 20/7, 20-07-2026
+_MONTH_NAMES = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+                r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
+                r"nov(?:ember)?|dec(?:ember)?")
+_MONTH_DATE = re.compile(                               # "august 3" / "3 aug"
+    r"\b(?:%s)\.?\s+\d{1,2}\b|\b\d{1,2}\s+(?:%s)\b" % (_MONTH_NAMES, _MONTH_NAMES),
+    re.I)
+_FUZZY_DATE = re.compile(                               # a real but imprecise span
+    r"\b(?:next|last|this|coming|past|the)\s+(?:month|year|quarter|weekend|fortnight)\b"
+    r"|\bin\s+(?:a|an|\d+)\s+(?:day|week|month|year)s?\b"
+    r"|\b\d+\s+(?:day|week|month|year)s?\s+ago\b"
+    r"|\bend\s+of\s+(?:the\s+)?(?:week|month|year)\b",
+    re.I)
+
+
+def _relative_day_map(today: _dt.date) -> dict[str, _dt.date]:
+    """Every CRISP relative phrase -> the calendar day it names, from `today`.
+    The one home of this arithmetic — date_anchors (extraction prompt),
+    _relative_date_map (write-path licensing) and date_spans (read-path
+    windows) all derive from it, so a phrase can never resolve to different
+    days on different paths.
+
+    "this <weekday>" and "next <weekday>" are DISTINCT days: the current
+    Mon–Sun week's occurrence vs the following week's. They used to collapse
+    onto one date ("this friday" = "next friday" = the upcoming Friday), so a
+    user saying "next Friday (not this week, next week)" had no anchor to
+    land on — the following week's Friday was not listed anywhere. English
+    speakers split on what "next Friday" means; listing both readings lets
+    the user's own words select, which is the only deterministic answer to a
+    dialect ambiguity. "this monday" said on a Friday is the (past) Monday of
+    the current week — a past event date is inert (B5 keeps past dates), and
+    that IS what the phrase means. "last <weekday>" stays strictly-before-
+    today: "last friday" said on a Saturday means yesterday, not eight days
+    ago."""
+    def shift(days: int) -> _dt.date:
+        return today + _dt.timedelta(days=days)
+
+    monday = today - _dt.timedelta(days=today.weekday())
+    m = {"today": today, "tonight": today,
+         "tomorrow": shift(1), "yesterday": shift(-1),
+         "last week": shift(-7), "next week": shift(7)}
+    for i, name in enumerate(_WEEKDAYS):
+        nm = name.lower()
+        back = (today.weekday() - i) % 7 or 7      # strictly before today
+        m[f"last {nm}"] = shift(-back)
+        m[f"this {nm}"] = monday + _dt.timedelta(days=i)
+        m[f"next {nm}"] = monday + _dt.timedelta(days=7 + i)
+    return m
+
+
+def _relative_date_map(note_ts: float, tz=None) -> dict[str, str]:
+    """Every CRISP relative phrase -> its resolved ISO date: the machine-readable
+    twin of date_anchors' prompt text, computed with the identical arithmetic so
+    a value the model copied from the prompt matches here. Only phrases that
+    resolve to ONE unambiguous day are listed — a dangling "next" never is."""
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date()
+    return {phrase: _dt.date.isoformat(d)
+            for phrase, d in _relative_day_map(today).items()}
+
+
+_MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def date_label(date_iso: str, weekday: bool = True) -> str:
+    """ISO date -> a precomputed human calendar label: 'Fri 24 Jul'.
+
+    Invariant 11 is not only about arithmetic on dates — deriving a WEEKDAY
+    from yyyy-mm-dd is calendar arithmetic too, and the model gets it wrong
+    (the bot called Friday 2026-07-24 "this Thursday"). So every rendered
+    event date carries its weekday/day/month as literal text to copy.
+    Hand-rolled names (like _WEEKDAYS), never strftime %a/%b: those follow
+    the server locale, and a Kotlin port must produce byte-identical labels.
+    weekday=False (yearly facts) yields '24 Jul' only — a recurring fact's
+    stored year is its FIRST year, so the stored date's weekday is wrong for
+    every later occurrence. Junk dates label as '' rather than raising:
+    rows predating normalize_event may hold anything, and a label must never
+    break a listing."""
+    try:
+        d = _dt.date.fromisoformat(date_iso)
+    except (ValueError, TypeError):
+        return ""
+    md = f"{d.day} {_MONTH_ABBR[d.month - 1]}"
+    return f"{_WEEKDAYS[d.weekday()][:3]} {md}" if weekday else md
+
+
+class DateWindow(NamedTuple):
+    """An inclusive ISO date span a question addresses ("next month" ->
+    2026-08-01..2026-08-31). The typed form of the read path's "when" axis:
+    resolved deterministically here, consumed by Engine.facts_in_window —
+    the model never sees a phrase it would have to do arithmetic on
+    (invariant 11)."""
+    start: str
+    end: str
+
+
+def _month_window(today: _dt.date, offset: int) -> DateWindow:
+    y, m0 = divmod(today.year * 12 + (today.month - 1) + offset, 12)
+    first = _dt.date(y, m0 + 1, 1)
+    y2, m2 = divmod(y * 12 + m0 + 1, 12)
+    last = _dt.date(y2, m2 + 1, 1) - _dt.timedelta(days=1)
+    return DateWindow(first.isoformat(), last.isoformat())
+
+
+def date_spans(today: _dt.date) -> dict[str, DateWindow]:
+    """Every relative phrase -> the inclusive span it names: the read-path
+    (question) twin of _relative_date_map, built on the same _relative_day_map
+    arithmetic. Single-day phrases become one-day spans; week/month/year
+    phrases become true calendar spans ("next week" as a WINDOW is Mon..Sun,
+    while as an event-date license it stays the +7 representative day —
+    different questions, same calendar). Closed class by design: a phrase
+    outside it resolves to no window and the question falls through to
+    content retrieval, never to a guessed date."""
+    iso = _dt.date.isoformat
+    spans = {phrase: DateWindow(iso(d), iso(d))
+             for phrase, d in _relative_day_map(today).items()
+             if phrase not in ("last week", "next week")}
+    monday = today - _dt.timedelta(days=today.weekday())
+
+    def week(off: int, first: int = 0, last: int = 6) -> DateWindow:
+        return DateWindow(iso(monday + _dt.timedelta(days=off * 7 + first)),
+                          iso(monday + _dt.timedelta(days=off * 7 + last)))
+
+    spans["this week"] = week(0)
+    spans["next week"] = week(1)
+    spans["last week"] = week(-1)
+    spans["this weekend"] = week(0, 5, 6)
+    spans["next weekend"] = week(1, 5, 6)
+    spans["last weekend"] = week(-1, 5, 6)
+    spans["this month"] = _month_window(today, 0)
+    spans["next month"] = _month_window(today, 1)
+    spans["last month"] = _month_window(today, -1)
+    spans["this year"] = DateWindow(f"{today.year}-01-01", f"{today.year}-12-31")
+    spans["next year"] = DateWindow(f"{today.year + 1}-01-01",
+                                    f"{today.year + 1}-12-31")
+    spans["last year"] = DateWindow(f"{today.year - 1}-01-01",
+                                    f"{today.year - 1}-12-31")
+    return spans
+
+
+def find_window(text: str, today: _dt.date) -> DateWindow | None:
+    """The date window a question addresses, or None when it names no time.
+
+    Deterministic phrase match over the date_spans table — the "when" resolver
+    of the read path's query scope, sibling of detect_people ("who") and
+    _is_graph_question ("how connected"). Several matched phrases union into
+    one span ("yesterday and today"). None means the when-axis is simply
+    absent; it must never guess."""
+    tl = (text or "").lower()
+    hits = [w for phrase, w in date_spans(today).items()
+            if re.search(r"\b" + re.escape(phrase) + r"\b", tl)]
+    if not hits:
+        return None
+    return DateWindow(min(w.start for w in hits), max(w.end for w in hits))
+
+
+def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
+                          tz=None) -> None:
+    text = (transcript or "").lower()
+    if (_EXPLICIT_DATE.search(text) or _MONTH_DATE.search(text)
+            or _FUZZY_DATE.search(text)):
+        return                                     # explicit/fuzzy evidence: keep all
+    licensed = {iso for phrase, iso in _relative_date_map(note_ts, tz).items()
+                if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
+    today_iso = _dt.datetime.fromtimestamp(note_ts, tz).date().isoformat()
+    for f in ext.facts:
+        canon, _ = normalize_event(f.event_date, f.event_time)
+        if canon and canon > today_iso and canon not in licensed:
+            f.event_date = f.event_time = f.recurrence = None
+
+
+# ---- B7 nickname backstop ----
+# The prompt stays primary; this recovers the L4 miss the trace showed —
+# `calls <name> "<nick>"`. Quoted-string capture only (never a guessed variant),
+# attached to the extracted entity whose name sits closest before the quote.
+_NICK_RE = re.compile(
+    r"\bcall(?:s|ed|ing)?\b(?P<mid>[^'\"]*?)['\"](?P<nick>[^'\"]{1,40})['\"]", re.I)
+
+
+def _recover_quoted_nicknames(ext: "Extraction", transcript: str) -> None:
+    if not transcript or not ext.entities:
+        return
+    mentions = {" ".join(e.mention.casefold().split()): e.mention
+                for e in ext.entities}
+    for m in _NICK_RE.finditer(transcript):
+        nick = m.group("nick").strip()
+        mid = m.group("mid").casefold()
+        if not nick:
+            continue
+        best, best_pos = None, -1
+        for key, canon in mentions.items():        # the name nearest the quote
+            pos = mid.rfind(key)
+            if pos > best_pos:
+                best, best_pos = canon, pos
+        if best is None or best_pos < 0:
+            continue                               # no explicit name -> don't guess
+        aliases = ext.aliases.setdefault(best, [])
+        if (nick.casefold() != best.casefold()
+                and all(nick.casefold() != a.casefold() for a in aliases)):
+            aliases.append(nick)
+
+
+def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
+                         tz=None) -> Extraction:
+    """The single extraction-normalization boundary (invariant-11 style: model
+    output never reaches storage unfiltered). Pure and idempotent — no DB, no
+    network; normalizing twice equals once. Mutates and returns the same object.
+
+    Guards (each deterministic):
+      B1  Role-phrase demotion — a "<base>'s <role>" mention is a REFERENCE, not
+          a node: remove it from entities so it can never mint a literal
+          "Arjun's daughter" with blocking alias tokens (invariant 10). Its
+          declared aliases survive on ext.aliases; the engine's role machinery
+          resolves the holder and applies them.
+      B11 Novelty-marker hygiene — "another"/"a different" is stripped from name
+          and fact-text fields so it never persists verbatim (is_new parking is
+          upstream and untouched).
+      B5  Date licensing — a FUTURE event_date the transcript licenses no phrase
+          for is dropped to NULL, exactly as invariant 11 drops an unparseable
+          date. Conservative: a dangling "next" licenses nothing; "met today"
+          and "birthday august 3" keep their dates.
+      B7  Nickname backstop — a quoted `calls <name> "<nick>"` recovers the
+          nickname into aliases (the prompt stays primary).
+    """
+    ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
+
+    for f in ext.facts:
+        f.person = _strip_new_prefix(f.person)
+        f.text = _strip_new_prefix(f.text)
+        for p in f.participants:
+            p.person = _strip_new_prefix(p.person)
+
+    _license_future_dates(ext, transcript, note_ts, tz)
+    _recover_quoted_nicknames(ext, transcript)
+    return ext

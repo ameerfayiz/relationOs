@@ -8,17 +8,27 @@ Usage in chat:
                              The bot renders the result; it never guesses.
   (voice/audio message)   -> transcribed (whisper-large-v3-turbo) and saved as note
   (photo + caption)       -> photo attached to the person named in the caption
+  (.csv/.vcf attachment)  -> bulk contact import: ADDS people (one note per file)
+  (.json attachment)      -> graph restore from an /export dump: REPLACES the
+                             whole graph, so it always asks before it wipes
   /photo <person>         -> sends that person's latest photo
   /note <text>            -> force-save as a note (bypass classification)
+  /answer <question>      -> ask the LLM directly (bypass classification)
   /ask <query>            -> hybrid retrieval
   /brief <person>         -> top-3 briefing
-  /entities               -> every entity in the graph
-  /facts                  -> every active fact with id (for /forget)
-  /graph                  -> nodes + active edges (with edge ids)
+  /entities [page]        -> one page (50) of entities in the graph
+  /facts [person]         -> active facts with ids (all, or one person's)
+  /graph [person]         -> nodes + active edges (with edge ids); all, or
+                             one person's connected neighborhood
   /merge <dup> <target>   -> merge gray-zone match
   /done <fact_id>         -> resolve an open loop
   /forget <fact_id>       -> retract a fact
   /delete-edge <edge_id>  -> retract an edge
+  /briefings              -> what's coming up (pure read; never consumes a push)
+  /export                 -> full tenant graph as a JSON document
+  /import                 -> how to send a contact file or an export to restore
+  /clear                  -> erase the whole graph (warns + confirms; no undo)
+  /timezone <IANA>        -> set your timezone (fixes "today"/"yesterday" for you)
 
 Auth: if telegram.allowed_user_ids is non-empty, only those Telegram user ids
 are served. An empty list allows everyone. Every request carries the sender's
@@ -31,14 +41,32 @@ from __future__ import annotations
 import json
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from . import config as cfg_mod
 from .cli import event_suffix
 from .stt import multipart
+
+# The long-poll loop is a dispatcher; updates are handled on a worker pool so one
+# user's slow synthesis never blocks another user (Phase 3.1). stdlib only.
+_MAX_WORKERS = 8
+
+# The wire contract for POST /clear (server.CLEAR_CONFIRM). Spelled out here
+# rather than imported: this bot reaches the engine over HTTP only, and importing
+# the server would pull FastAPI into the bot process. Pinned equal by
+# test_clear_confirm_token_matches_the_server.
+CLEAR_CONFIRM = "delete everything"
+
+# Page size the bot asks /entities for. The server clamps to its own ceiling
+# (server.ENTITIES_MAX_PAGE) regardless — this is the readable-in-a-chat number,
+# not the safety limit.
+ENTITIES_PAGE = 50
 
 _HELP_TEXT = (
     "relationOs bot\n"
@@ -50,6 +78,21 @@ _HELP_TEXT = (
     "• 'show me a picture of Arjun' -> I send the photo\n"
     "• Voice or audio -> I transcribe and remember it\n"
     "• Photo with a person's name in the caption -> attached to that person\n"
+    "• A .csv/.vcf contact file -> I import those contacts\n"
+    "• A .json file from /export -> I restore that backup (I ask first: a "
+    "restore replaces everything)\n"
+    "\n"
+    "Same name, or the wrong person? I keep two people apart:\n"
+    "• 'she just got promoted' -> lands on whoever we were last talking "
+    "about (you don't have to repeat the name)\n"
+    "• 'met another Sahal, he's a trainer' -> I ask if this is a NEW Sahal "
+    "(not the one I already know) before saving\n"
+    "• 'Sahal works at CultGym now' when I have him at StudioKochi -> I ask: "
+    "job change, or a different Sahal?\n"
+    "• 'that was another Sahal, not the photographer' -> I move that note "
+    "onto a new Sahal (nothing is lost)\n"
+    "• 'it was Shahal, not Sahal' -> I move it onto Shahal instead\n"
+    "• 'my wife is Dishana, I call her Disha' -> both names now reach her\n"
     "\n"
     "Commands (when you want to be explicit):\n"
     "/help or /start - show this help\n"
@@ -57,14 +100,24 @@ _HELP_TEXT = (
     "/answer <question> - ask the LLM directly\n"
     "/ask <query> - search stored facts\n"
     "/brief <person> - show the top-3 briefing for a person\n"
-    "/entities - list every entity in the graph\n"
-    "/facts - list every active fact with its id\n"
-    "/graph - show nodes and active edges (with edge ids)\n"
+    "/entities [page] - list entities, 50 per page (/entities 2 for the next)\n"
+    "/facts [person] - list active facts with ids (all, or one person's)\n"
+    "/graph [person] - show nodes and active edges (with edge ids; all, "
+    "or one person's connected neighborhood)\n"
     "/photo <person> - send that person's latest photo\n"
     "/merge <dup_id> <target_id> - merge a gray-zone duplicate\n"
+    "/split <fact_id> - that fact was a DIFFERENT person with the same name; "
+    "move that note's facts onto a new person\n"
+    "/alias <name> = <nickname> - teach me another name for someone "
+    "(e.g. /alias Dishana = Disha)\n"
     "/done <fact_id> - resolve an open loop\n"
     "/forget <fact_id> - retract a fact I got wrong\n"
-    "/delete-edge <edge_id> - retract a wrong relationship"
+    "/delete-edge <edge_id> - retract a wrong relationship\n"
+    "/briefings - what's coming up in the next few days\n"
+    "/export - send my whole graph back to you as a JSON file\n"
+    "/import - how to import contacts, or restore a whole graph from /export\n"
+    "/clear - erase everything I remember about you (asks first; no undo)\n"
+    "/timezone <IANA> - set your timezone (e.g. Asia/Kolkata)"
 )
 
 
@@ -73,6 +126,52 @@ class Reply:
     """A bot reply, optionally with tappable inline-keyboard buttons."""
     text: str
     buttons: list[list[dict]] | None = None
+
+
+def chunk_text(text: str, limit: int = 4096) -> list[str]:
+    """Split text into chunks of at most `limit` chars, preferring line
+    boundaries. A single line longer than `limit` is hard-split. Telegram rejects
+    sendMessage payloads over 4096 chars with HTTP 400 (Phase 0.2)."""
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    buf = ""
+    for line in text.split("\n"):
+        while len(line) > limit:               # a single overlong line: hard split
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        piece = f"{buf}\n{line}" if buf else line
+        if len(piece) > limit:                 # flush and start a fresh chunk
+            chunks.append(buf)
+            buf = line
+        else:
+            buf = piece
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _page_arg(arg: str) -> int:
+    """Parse the page number off a listing command. Junk means page 1 — a
+    listing is a read; refusing it over a typo helps nobody."""
+    arg = arg.strip()
+    if arg.isdigit() and int(arg) > 0:
+        return int(arg)
+    return 1
+
+
+def _page_footer(r: dict, shown: int, page: int, cmd: str) -> str:
+    """'showing 1-50 of 213 · /entities 2 for the next page', or "" when the
+    whole list fits on one page and the count would just be noise."""
+    total, limit, offset = r["total"], r["limit"], r["offset"]
+    if total <= limit and offset == 0:
+        return ""
+    first, last = offset + 1, offset + shown
+    more = f" · {cmd} {page + 1} for the next page" if last < total else ""
+    return f"\nshowing {first}-{last} of {total}{more}"
 
 
 def describe(d: dict) -> str:
@@ -106,6 +205,82 @@ def _http_multipart(url: str, fields: dict, files: dict,
         return json.loads(r.read())
 
 
+def _error_detail(e: urllib.error.HTTPError) -> str:
+    """The server's reason, unwrapped from FastAPI's {"detail": ...} envelope.
+
+    urllib drops the body on raise, and the body is where the reason lives.
+    Reads the stream once — never call twice on the same error.
+    """
+    raw = e.read().decode(errors="replace")[:500].strip()
+    try:
+        j = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(j, dict):
+        return raw
+    detail = j.get("detail", raw)
+    if isinstance(detail, list):          # pydantic validation errors
+        return "; ".join(str(d.get("msg", d)) if isinstance(d, dict) else str(d)
+                         for d in detail) or raw
+    return str(detail).strip()
+
+
+# The user speaks English, not HTTP. Map the server's reason to a sentence.
+# {rest} is whatever follows the first ": " in the reason ("unknown person: Ravi").
+_FRIENDLY: list[tuple[str, str]] = [
+    ("empty transcription",
+     "🎙 I couldn't make out any speech in that recording — try again, "
+     "a little closer to the mic."),
+    ("try a shorter note",
+     "😅 Couldn't process that — try a shorter note."),
+    ("no contacts found in file",
+     "📇 I couldn't find any contacts in that file.\nSend a contacts export with "
+     "a name column (Name / Full Name / First Name) — a Google Contacts CSV or "
+     "an iOS .vcf works as-is."),
+    ("not a relation_os export",
+     "♻️ That .json isn't one of my exports, so I left your graph alone.\n"
+     "Send back a file I produced with /export — {rest}"),
+    ("unknown timezone", "🕑 {detail}"),
+    ("unknown person", "🤷 I don't know anyone called {rest} yet."),
+    ("no photos for", "📷 I don't have any photos of {rest}."),
+    ("unknown fact", "🤷 I don't have a fact #{rest} — /facts lists what I have."),
+    ("unknown edge", "🤷 I don't have a relationship #{rest} — /graph lists them."),
+    ("already resolved reference",
+     "🤷 that choice isn't open any more — it's already been answered."),
+    ("candidate is not offered", "🤷 that isn't one of the options I offered."),
+    ("synthesis needs llm.provider",
+     "⚙️ I need an LLM provider for that — set llm.provider in config.yaml."),
+]
+
+_BY_STATUS = {
+    401: "🔒 I don't recognise you — this bot is restricted.",
+    429: "⏳ I'm being rate-limited right now. Give it a moment and try again.",
+    501: "⚙️ I need an LLM provider for that — set llm.provider in config.yaml.",
+}
+
+
+def friendly_error(status: int, detail: str) -> str:
+    """A failure the user can act on, instead of 'error: 422 {"detail":...}'."""
+    low = detail.lower()
+    rest = detail.split(": ", 1)[1].strip() if ": " in detail else detail
+    for needle, template in _FRIENDLY:
+        if needle in low:
+            return template.format(detail=detail, rest=rest)
+    if status in _BY_STATUS:
+        return _BY_STATUS[status]
+    if status == 404:
+        return f"🤷 I don't have that — {detail}"
+    if status == 422:
+        return f"⚠️ I can't process this — {detail}"
+    if status >= 500:
+        return f"💥 Something broke on my side — {detail}. Try again in a moment?"
+    return f"⚠️ {detail}"
+
+
+def _http_error_text(e: urllib.error.HTTPError) -> str:
+    return friendly_error(e.code, _error_detail(e))
+
+
 def _download(url: str) -> bytes:
     with urllib.request.urlopen(url, timeout=120) as r:
         return r.read()
@@ -133,6 +308,15 @@ class Bot:
         self.tg = f"https://api.telegram.org/bot{cfg.telegram.bot_token}"
         self.api = cfg.telegram.server_url.rstrip("/")
         self.offset = 0
+        # One lock per chat: a worker takes its chat's lock so a single user's
+        # messages stay serialized (never overlapping) while different users run
+        # concurrently. defaultdict so any chat_id is lockable on first sight.
+        self._chat_locks: dict[int, threading.Lock] = defaultdict(threading.Lock)
+        # A sent export waits here (per sender, not per chat — it is that user's
+        # graph at stake) until they tap the warning. file_id, name, parked_at.
+        self._pending_restore: dict[int, tuple[str, str, float]] = {}
+        # Same idea for /clear: the tap, not the command, is the decision.
+        self._pending_clear: dict[int, float] = {}
 
     def tenant_headers(self, user_id: int | str) -> dict:
         """Identity assertion forwarded to the server on every engine call."""
@@ -148,10 +332,12 @@ class Bot:
             text, buttons = reply.text, reply.buttons
         else:
             text, buttons = reply, None
-        payload = {"chat_id": chat_id, "text": text}
-        if buttons:
-            payload["reply_markup"] = {"inline_keyboard": buttons}
-        _http("POST", f"{self.tg}/sendMessage", payload)
+        chunks = chunk_text(text)
+        for i, chunk in enumerate(chunks):
+            payload = {"chat_id": chat_id, "text": chunk}
+            if buttons and i == len(chunks) - 1:   # buttons ride the last chunk only
+                payload["reply_markup"] = {"inline_keyboard": buttons}
+            _http("POST", f"{self.tg}/sendMessage", payload)
 
     def send_photo(self, chat_id: int, media: dict,
                    user_id: int | None = None) -> None:
@@ -170,6 +356,16 @@ class Bot:
                 data = _download(url)
             _http_multipart(f"{self.tg}/sendPhoto", {"chat_id": str(chat_id)},
                             {"photo": ("photo.jpg", data, "image/jpeg")})
+
+    def send_document(self, chat_id: int, filename: str, data: bytes,
+                      mime: str = "application/json", caption: str = "") -> None:
+        """Send bytes as a file attachment. A full graph export is far past the
+        4096-char message cap, so it goes as a document, not chunked chat text."""
+        fields = {"chat_id": str(chat_id)}
+        if caption:
+            fields["caption"] = caption[:1024]      # Telegram caption cap
+        _http_multipart(f"{self.tg}/sendDocument", fields,
+                        {"document": (filename, data, mime)})
 
     def _tg_file(self, file_id: str) -> bytes:
         info = _http("GET", f"{self.tg}/getFile?file_id={file_id}")
@@ -197,13 +393,109 @@ class Bot:
                             headers=self.tenant_headers(user_id))
         return f"📷 photo attached to {r['person']}"
 
+    CONTACT_EXTS = (".csv", ".vcf", ".vcard")
+    GRAPH_EXTS = (".json",)
+    RESTORE_TTL = 600.0            # seconds a parked restore stays tappable
+
+    def handle_document(self, file_id: str, filename: str, user_id: int):
+        """Two different imports, never conflated: a .csv/.vcf is a CONTACT import
+        (it only adds people), a .json from /export is a GRAPH restore (it wipes
+        first). The destructive one is parked behind a confirm, never run on
+        arrival. Other documents are left alone — guessing at an arbitrary
+        attachment would write junk into the graph."""
+        name = filename or "upload"
+        if name.lower().endswith(self.GRAPH_EXTS):
+            return self._offer_restore(file_id, name, user_id)
+        if not name.lower().endswith(self.CONTACT_EXTS):
+            return ("send a .csv or .vcf to import contacts, or a .json from "
+                    "/export to restore your whole graph "
+                    "(other files aren't something I can read yet)")
+        data = self._tg_file(file_id)
+        # Errors are rendered by route()'s handler (friendly_error) — one path.
+        r = _http_multipart(f"{self.api}/import/contacts", {},
+                            {"file": (name, data, "application/octet-stream")},
+                            headers=self.tenant_headers(user_id))
+        lines = [f"📇 imported {name}: {len(r['created'])} new, "
+                 f"{len(r['merged'])} merged into existing"]
+        # A batch must not fire a confirm chip per row; near-duplicates are listed
+        # for a later /merge — but still named, never as a bare id pair.
+        for x in r["needs_review"]:
+            lines.append(f"❓ is '{x['name']}' the same as {describe(x['target'])}? "
+                         f"→ /merge {x['dup_id']} {x['target_id']}")
+        return "\n".join(lines)
+
+    def _offer_restore(self, file_id: str, filename: str, user_id: int) -> Reply:
+        """Park a sent export and ask first. A restore deletes everything this user
+        has stored, so the warning has to land BEFORE the tap — the file is only
+        fetched once they've said yes."""
+        self._pending_restore[user_id] = (file_id, filename, time.time())
+        return Reply(
+            f"♻️ Restore your graph from {filename}?\n\n"
+            "⚠️ This REPLACES everything: every entity, fact, note and "
+            "relationship I currently hold for you is deleted first, then this "
+            "file is loaded. That's how conflicts are avoided — nothing is merged. "
+            "There is no undo, so send /export first if you want a copy of what "
+            "I have now.",
+            [[{"text": "♻️ Yes — replace everything", "callback_data": "gi"},
+              {"text": "✋ Cancel", "callback_data": "gx"}]])
+
+    def _offer_clear(self, user_id: int) -> Reply:
+        """/clear asks; the tap wipes. The warning has to say what's actually lost
+        — 'are you sure?' is not a warning."""
+        self._pending_clear[user_id] = time.time()
+        return Reply(
+            "🗑 Delete everything I remember about you?\n\n"
+            "⚠️ This erases your whole graph: every entity, fact, note, "
+            "relationship, photo and contact — including the history behind them. "
+            "It cannot be undone and there is no backup on my side.\n\n"
+            "Send /export first if you want a copy: with that file you can "
+            "restore all of this later.",
+            [[{"text": "🗑 Yes — delete everything", "callback_data": "ci"},
+              {"text": "✋ Cancel", "callback_data": "cx"}]])
+
+    def _run_clear(self, user_id: int) -> str:
+        """Consumed on the first tap, like a restore: a chip left in the scrollback
+        must not wipe a graph the user has since rebuilt."""
+        parked = self._pending_clear.pop(user_id, None)
+        if parked is None or time.time() - parked > self.RESTORE_TTL:
+            return ("✋ that isn't open any more — send /clear again if you still "
+                    "want to erase everything.")
+        r = _http("POST", f"{self.api}/clear", {"confirm": CLEAR_CONFIRM},
+                  headers=self.tenant_headers(user_id))
+        old = r["removed"]
+        return (f"🗑 erased: {old['entity']} entities, {old['fact']} facts, "
+                f"{old['note']} notes. I don't remember anything now — "
+                "start talking and I'll begin again.")
+
+    def _run_restore(self, user_id: int) -> str:
+        """Fetch the parked export and hand it to the server. Consumed on the first
+        tap: a stale chip must never wipe a graph the user has since rebuilt."""
+        pending = self._pending_restore.pop(user_id, None)
+        if pending is None or time.time() - pending[2] > self.RESTORE_TTL:
+            return ("✋ that restore isn't open any more — send the .json again "
+                    "if you still want it.")
+        file_id, filename, _ = pending
+        data = self._tg_file(file_id)
+        r = _http_multipart(f"{self.api}/import/graph", {},
+                            {"file": (filename, data, "application/json")},
+                            headers=self.tenant_headers(user_id))
+        new, old = r["restored"], r["removed"]
+        return (f"♻️ restored from {filename}: {new['entities']} entities, "
+                f"{new['facts']} facts, {new['edges']} relationships, "
+                f"{new['notes']} notes.\n"
+                f"(replaced what was here: {old['entity']} entities, "
+                f"{old['fact']} facts)")
+
     def photo_of(self, chat_id: int, person: str, user_id: int) -> str | None:
         try:
             r = _http("GET", f"{self.api}/media/"
                       + urllib.parse.quote(person.strip()),
                       headers=self.tenant_headers(user_id))
-        except Exception:                                          # noqa: BLE001
-            return f"no photos of {person}"
+        except urllib.error.HTTPError as e:
+            # A 404 becomes "I don't have any photos of X". Anything else says what
+            # actually broke — a blanket "no photos" would be a lie when the real
+            # problem is a 500 or an unreadable media directory.
+            return _http_error_text(e)
         self.send_photo(chat_id, r["media"][0], user_id)
         return None
 
@@ -216,11 +508,103 @@ class Bot:
                 if r.get("people") else "")
         return r["answer"] + tail
 
+    @staticmethod
+    def _gift_line(g: dict) -> str:
+        """A saved gift as a one-line receipt: 'gave Disha a silk scarf (for
+        birthday)'. 'given' means the user gave it; the log exists so nothing is
+        ever re-gifted, so which way it went has to read plainly."""
+        name, item = g["canonical_name"], g["item"]
+        core = (f"gave {name} {item}" if g.get("direction", "given") == "given"
+                else f"got {item} from {name}")
+        if g.get("occasion"):
+            core += f" (for {g['occasion']})"
+        return core + event_suffix(g)
+
+    def _render_facts(self, r: dict, who: str = ""):
+        """A fact listing, or the question that has to come first.
+
+        An ambiguous name is asked exactly like an ingest asks (invariant 3) —
+        but the chip carries the entity id (`f:<id>`), not a reference id: a read
+        parks nothing server-side, so there is no pending row to answer.
+        """
+        amb = r.get("ambiguous")
+        if amb:
+            buttons = [[{"text": f"• {describe(c)}"[:64],
+                         "callback_data": f"f:{c['id']}"}]
+                       for c in amb["candidates"]]
+            return Reply(f"❓ Which {amb['reference']} did you mean?", buttons)
+        return "\n".join(
+            ("🔁 " if f["is_loop"] else "• ")
+            + f"#{f['fact_id']} [{f['entity']}] {f['text']}{event_suffix(f)}"
+            for f in r["facts"]) or (
+                f"no active facts for {who}" if who else "no active facts")
+
+    def _render_graph(self, r: dict, who: str = ""):
+        """A graph dump — the whole tenant, or one entity's connected
+        neighborhood ("/graph arjun" = arjun's own graph, not everyone's).
+
+        An ambiguous name is asked exactly like /facts (invariant 3) — the
+        chip carries the entity id (`g:<id>`), not a reference id: a read
+        parks nothing server-side, so there is no pending row to answer.
+        """
+        amb = r.get("ambiguous")
+        if amb:
+            buttons = [[{"text": f"• {describe(c)}"[:64],
+                         "callback_data": f"g:{c['id']}"}]
+                       for c in amb["candidates"]]
+            return Reply(f"❓ Which {amb['reference']} did you mean?", buttons)
+        lines = [f"P{n['id']} {n['name']}"
+                 + ("" if n["kind"] in ("person", "self") else f" [{n['kind']}]")
+                 for n in r["nodes"]]
+        if r["edges"]:
+            lines.append("")
+            for e in r["edges"]:
+                attrs = ""
+                if e.get("attrs"):
+                    attrs = (" {"
+                             + " ".join(f"{k}={v}"
+                                        for k, v in sorted(e["attrs"].items()))
+                             + "}")
+                lines.append(
+                    f"#{e['edge_id']} {e['a_name']} -{e['relation']}-> "
+                    f"{e['b_name']}{attrs}")
+        elif who:
+            name = r["nodes"][0]["name"] if r["nodes"] else who
+            return f"no relationships linked to {name} yet"
+        elif len(r["nodes"]) <= 1:
+            return "graph is empty"
+        else:
+            lines.append("\n(no edges)")
+        return "\n".join(lines)
+
     def _render_note(self, r: dict):
         refs = r.get("pending_references", [])
-        lines = [f"saved {len(r['facts'])} fact(s):"]
+        facts = r.get("facts", [])
+        gifts, edges = r.get("gifts", []), r.get("edges", [])
+        contacts, aliases = r.get("contacts", []), r.get("aliases", [])
+        has_writes = bool(facts or gifts or edges or contacts or aliases)
+        # A note writes more than facts: a gift, a relationship, a contact, a
+        # nickname all count. Reporting only facts hid a saved gift behind the
+        # count (B6) and rendered "saved 0 fact(s):" for a gift/alias-only note
+        # (B8). A parked note has saved nothing YET, on purpose — it is a
+        # question, not a failure — so it must not read as an empty save either.
+        if refs and not has_writes:
+            lines = ["🤔 hold on — I need one thing before I save this:"]
+        elif facts:
+            lines = [f"saved {len(facts)} fact(s):"]
+        elif has_writes:
+            lines = ["saved:"]
+        else:
+            lines = ["🤷 nothing worth saving from that."]
         lines += [f"• [{f['canonical_name']}] {f['text']}{event_suffix(f)}"
-                  for f in r["facts"]]
+                  for f in facts]
+        lines += [f"🎁 {self._gift_line(g)}" for g in gifts]
+        lines += [f"↔ {e['a_name']} {e['relation'].replace('_', ' ')} "
+                  f"{e['b_name']}" for e in edges]
+        lines += [f"📇 {c['canonical_name']} {c['channel']}: {c['value']}"
+                  for c in contacts]
+        lines += [f"✎ “{a['alias']}” also means {a['canonical_name']}"
+                  for a in aliases]
         buttons = []
         for p in r.get("pending_confirms", []):
             target, dup = p.get("target", {}), p.get("dup", {})
@@ -228,12 +612,31 @@ class Bot:
                          f"{describe(target)}?")
             buttons.append([
                 {"text": f"✅ Yes — same {describe(target)}"[:64],
-                 "callback_data": f"m:{p['dup_id']}:{p['person_id']}"},
+                 "callback_data": f"m:{p['dup_id']}:{p['entity_id']}"},
                 {"text": "🆕 No, someone else",
                  "callback_data": f"k:{p['dup_id']}"},
             ])
         for ref in refs:
-            lines.append(f"\n❓ Which {ref['reference']} did you mean?")
+            conflict = ref.get("conflict")
+            if conflict:
+                # A one-value relation clash: job change or a same-name
+                # collision — say WHY before asking, or the question reads
+                # as noise and gets tapped through blind.
+                rel = conflict["relation"].replace("_", " ")
+                claim = (f" — this note says {conflict['claimed']}"
+                         if conflict.get("claimed") else "")
+                lines.append(f"\n⚠️ {ref['reference']}'s {rel} on record is "
+                             f"{describe(conflict['existing'])}{claim}.")
+                lines.append(f"❓ Which {ref['reference']} is this?")
+            elif ref.get("pronoun"):
+                # "Which she?" is nonsense — name the antecedent question.
+                lines.append(f"\n❓ Who do you mean by "
+                             f"“{ref['reference']}”?")
+            elif ref.get("suspected_new"):
+                lines.append(f"\n🆕 Sounds like a different {ref['reference']} "
+                             f"— which one is this?")
+            else:
+                lines.append(f"\n❓ Which {ref['reference']} did you mean?")
             # One row per option keeps a long candidate list readable and lets
             # the server ask any next ambiguity only after this choice.
             for candidate in ref["candidates"]:
@@ -242,10 +645,29 @@ class Bot:
                     "text": f"• {label}"[:64],
                     "callback_data": f"r:{ref['id']}:{candidate['id']}",
                 }])
+            if ref.get("allow_new", True):
+                kind = ref.get("kind", "person")
+                noun = "someone" if kind in ("person", "self") else f"a new {kind}"
+                buttons.append([{
+                    "text": f"🆕 {noun} else — add '{ref['reference']}'"[:64],
+                    "callback_data": f"r:{ref['id']}:n",
+                }])
         return Reply("\n".join(lines), buttons or None)
 
     def _render_correction(self, r: dict) -> str:
         lines = []
+        moved = r.get("reattributed")
+        if moved:
+            dest = (f"'{moved['name']}' (#{moved['new_entity_id']})"
+                    if moved.get("target_existed")
+                    else f"a new '{moved['name']}' (#{moved['new_entity_id']})")
+            lines.append(f"✂️ got it — moved {moved['moved_facts']} fact(s) "
+                         f"to {dest}.")
+            if moved.get("namesake"):
+                lines.append(f"I'll ask which {moved['name']} you mean "
+                             f"from now on.")
+        if r.get("hint"):
+            lines.append(f"🤔 {r['hint']}")
         for f in r["retracted_facts"]:
             lines.append(f"🚫 forgot: {f['text']}  (#{f['id']})")
         for e in r["retracted_edges"]:
@@ -262,6 +684,39 @@ class Bot:
                 if r.get("people") else "")
         return r["answer"] + tail
 
+    # ---- proactive briefings (Phase 4.1) ----
+    @staticmethod
+    def _render_due(entity: dict) -> str:
+        lines = [f"🔔 {entity['entity']} — coming up:"]
+        for f in entity["briefing"]:
+            d = f["days_until"]
+            when = "today" if d == 0 else f"in {d} day{'s' if d != 1 else ''}"
+            lines.append((("🔁 " if f["is_loop"] else "• ")
+                          + f["text"] + event_suffix(f) + f"  ({when})"))
+        return "\n".join(lines)
+
+    def push_due_briefings(self, user_id: int) -> int:
+        """Claim and push this user's due briefings, one message per person. Uses
+        the CLAIM endpoint (records to notification_log), so repeated polls never
+        re-notify. For a private chat the chat_id equals the Telegram user_id."""
+        r = _http("POST", f"{self.api}/due-briefings/claim",
+                  headers=self.tenant_headers(user_id))
+        for entity in r.get("due", []):
+            self.send(user_id, self._render_due(entity))
+        return len(r.get("due", []))
+
+    def _briefing_loop(self) -> None:
+        """Poll /due-briefings for every allowed user on a fixed cadence and push
+        what's due. Requires an allow-list (proactive push needs a recipient set);
+        with allow-all there is no user roster to push to."""
+        while True:
+            for uid in self.cfg.telegram.allowed_user_ids:
+                try:
+                    self.push_due_briefings(uid)
+                except Exception as e:                             # noqa: BLE001
+                    print(f"briefing push failed for {uid}: {e}")
+            time.sleep(self.cfg.briefing.poll_seconds)
+
     def handle(self, chat_id: int, text: str, user_id: int) -> str | None:
         th = self.tenant_headers(user_id)
         try:
@@ -275,7 +730,7 @@ class Bot:
                 r = _http("GET", f"{self.api}/ask?"
                           + urllib.parse.urlencode({"q": text[5:]}),
                           headers=th)
-                return "\n".join(f"• [{x['person']}] {x['text']}{event_suffix(x)}"
+                return "\n".join(f"• [{x['entity']}] {x['text']}{event_suffix(x)}"
                                  for x in r["results"]) or "nothing found"
             if text.startswith("/brief "):
                 r = _http("GET", f"{self.api}/brief/"
@@ -287,42 +742,42 @@ class Bot:
                     + (f"  (#{x['fact_id']})" if x["is_loop"] else "")
                     for x in r["briefing"])
             if text.startswith("/entities"):
-                r = _http("GET", f"{self.api}/people", headers=th)
-                return "\n".join(
+                page = _page_arg(text[9:])
+                r = _http("GET", f"{self.api}/entities?"
+                          + urllib.parse.urlencode(
+                              {"limit": ENTITIES_PAGE,
+                               "offset": (page - 1) * ENTITIES_PAGE}),
+                          headers=th)
+                lines = [
                     f"{p['id']} - {p['canonical_name']}"
                     + (f" [{p['kind']}]" if p.get("kind", "person") != "person" else "")
                     + f" — {p['facts']} facts"
                     + (f", {p['open_loops']} open" if p["open_loops"] else "")
-                    for p in r["people"]) or "graph is empty"
+                    for p in r["entities"]]
+                if not lines:
+                    return ("graph is empty" if not r["total"]
+                            else f"no entities on page {page} "
+                                 f"({r['total']} total)")
+                footer = _page_footer(r, len(lines), page, "/entities")
+                return "\n".join(lines + ([footer] if footer else []))
             if text.startswith("/facts"):
-                r = _http("GET", f"{self.api}/facts", headers=th)
-                return "\n".join(
-                    ("🔁 " if f["is_loop"] else "• ")
-                    + f"#{f['fact_id']} [{f['person']}] {f['text']}{event_suffix(f)}"
-                    for f in r["facts"]) or "no active facts"
+                who = text[len("/facts"):].strip()
+                url = f"{self.api}/facts"
+                if who:   # "/facts arjun" = arjun's facts, not the whole graph
+                    url += "?" + urllib.parse.urlencode({"person": who})
+                return self._render_facts(_http("GET", url, headers=th), who)
             if text.startswith("/graph"):
-                r = _http("GET", f"{self.api}/graph", headers=th)
-                lines = []
-                for n in r["nodes"]:
-                    kind = "" if n["kind"] in ("person", "self") else f" [{n['kind']}]"
-                    lines.append(f"P{n['id']} {n['name']}{kind}")
-                if r["edges"]:
-                    lines.append("")
-                    for e in r["edges"]:
-                        attrs = ""
-                        if e.get("attrs"):
-                            attrs = (" {"
-                                     + " ".join(f"{k}={v}"
-                                                for k, v in sorted(e["attrs"].items()))
-                                     + "}")
-                        lines.append(
-                            f"#{e['edge_id']} {e['a_name']} -{e['relation']}-> "
-                            f"{e['b_name']}{attrs}")
-                elif len(r["nodes"]) <= 1:
-                    return "graph is empty"
-                else:
-                    lines.append("\n(no edges)")
-                return "\n".join(lines)
+                # "/graph arjun" = arjun's connected neighborhood, not the
+                # whole tenant graph — same distinction as "/facts arjun".
+                # "/graphs" (plural, like /entities and /facts) is tolerated
+                # as the same command — strip whichever prefix matched so the
+                # argument isn't left with a stray leading "s".
+                prefix = "/graphs" if text.startswith("/graphs") else "/graph"
+                who = text[len(prefix):].strip()
+                url = f"{self.api}/graph"
+                if who:
+                    url += "?" + urllib.parse.urlencode({"person": who})
+                return self._render_graph(_http("GET", url, headers=th), who)
             if text.startswith("/merge "):
                 dup, target = map(int, text.split()[1:3])
                 _http("POST", f"{self.api}/confirm",
@@ -340,6 +795,65 @@ class Bot:
                 eid = int(text.split()[1])
                 r = _http("POST", f"{self.api}/forget-edge/{eid}", headers=th)
                 return f"🚫 unlinked: {r['text']}"
+            if text.startswith("/split "):
+                # Recovery from a silent wrong bind: the fact (see /facts) was
+                # about a DIFFERENT person of the same name. From now on that
+                # name is ambiguous on purpose — I'll ask which one each time.
+                fid = int(text.split()[1])
+                r = _http("POST", f"{self.api}/split/{fid}", headers=th)
+                return (f"✂️ split: moved {r['moved_facts']} fact(s) and "
+                        f"{r['moved_edges']} link(s) from that note onto a new "
+                        f"'{r['name']}' (#{r['new_entity_id']}). I'll ask which "
+                        f"{r['name']} you mean from now on.")
+            if text.startswith("/alias "):
+                name, sep, alias = text[len("/alias "):].partition("=")
+                if not sep or not name.strip() or not alias.strip():
+                    return ("usage: /alias <name> = <nickname>\n"
+                            "e.g. /alias Dishana = Disha — then both names "
+                            "reach the same person. Use #<id> from /entities "
+                            "if the name is ambiguous.")
+                r = _http("POST", f"{self.api}/alias",
+                          {"name": name.strip(), "alias": alias.strip()},
+                          headers=th)
+                if not r.get("added"):
+                    lines = [f"which one? — say /alias #<id> = {alias.strip()}"]
+                    lines += [f"• #{c['id']} {describe(c)}"
+                              for c in r.get("candidates", [])]
+                    return "\n".join(lines)
+                return (f"🏷️ noted: '{r['alias']}' now also means "
+                        f"{describe(r['entity'])}")
+            if text.startswith("/briefings"):
+                # PURE read: peeking never consumes the day's proactive push.
+                r = _http("GET", f"{self.api}/due-briefings", headers=th)
+                return "\n\n".join(self._render_due(p) for p in r["due"]) \
+                    or "nothing coming up in the next few days"
+            if text.startswith("/export"):
+                dump = _http("GET", f"{self.api}/export", headers=th)
+                blob = json.dumps(dump, indent=2, sort_keys=True).encode()
+                stamp = time.strftime("%Y%m%d")
+                self.send_document(
+                    chat_id, f"relation_os-export-{stamp}.json", blob,
+                    caption=f"{len(dump['entities'])} entities, "
+                            f"{len(dump['facts'])} facts, {len(dump['notes'])} notes")
+                return None                       # the document IS the reply
+            if text.startswith("/import"):
+                # Two imports, two outcomes — say which is which before either runs.
+                return ("📇 Contact import: send me a .csv or .vcf and I'll add "
+                        "those contacts to your graph — nothing is removed.\n\n"
+                        "♻️ Graph restore: send me a .json from /export and I'll "
+                        "load it — but it REPLACES your whole graph (everything "
+                        "here now is deleted first, so nothing conflicts). "
+                        "I'll ask you to confirm before I touch anything.")
+            if text.startswith("/clear"):
+                return self._offer_clear(user_id)
+            if text.startswith("/timezone"):
+                tz = text[len("/timezone"):].strip()
+                if not tz:
+                    return ("send e.g. /timezone Asia/Kolkata (IANA name). "
+                            "This fixes how I read 'today'/'yesterday' for you.")
+                r = _http("POST", f"{self.api}/tenant/tz", {"tz": tz}, headers=th)
+                return (f"🕑 timezone set to {r['tz']}" if r["tz"]
+                        else "🕑 timezone cleared (server-local)")
             if text.startswith("/start") or text.startswith("/help"):
                 return _HELP_TEXT
             # default: the server classifies the intent and routes it. The bot
@@ -356,15 +870,21 @@ class Bot:
                 return self._render_correction(r)
             return self._render_note(r)
         except urllib.error.HTTPError as e:
-            return f"error: {e.code} {e.read().decode()[:200]}"
+            return _http_error_text(e)
+        except urllib.error.URLError:      # HTTPError is a subclass — order matters
+            return ("🔌 I can't reach my brain right now (the server isn't "
+                    "responding). Try again in a moment.")
         except Exception as e:                                    # noqa: BLE001
-            return f"error: {e}"
+            return f"💥 Something went wrong — {e}"
 
     # ---- inline-button taps ----
     def handle_callback(self, cq: dict) -> str | Reply:
-        """A tapped confirm chip. callback_data is 'm:<dup>:<target>' (merge)
-        or 'k:<dup>' (keep separate) — kept short: Telegram caps it at 64 bytes.
-        Scoped to the tapping sender's tenant — not the chat."""
+        """A tapped confirm chip. callback_data is 'm:<dup>:<target>' (merge),
+        'k:<dup>' (keep separate), 'r:<ref>:<candidate>' (reference choice),
+        'f:<entity>' (which one to LIST facts for), 'g:<entity>' (which one to
+        draw the GRAPH for), or 'gi'/'gx' (run/cancel a parked graph restore)
+        — kept short: Telegram caps it at 64 bytes. Scoped to the tapping
+        sender's tenant — not the chat."""
         data = cq.get("data") or ""
         uid = (cq.get("from") or {}).get("id")
         if uid is None:
@@ -382,79 +902,145 @@ class Bot:
             if parts[0] == "k":
                 return "🆕 kept as a separate entry"
             if parts[0] == "r":
-                reference_id, candidate_id = int(parts[1]), int(parts[2])
+                # 'r:<ref>:n' = none of the candidates fit; the server creates
+                # the new entity. Spelled 'n' rather than an id because there is
+                # no id yet — nothing is created until this tap.
+                reference_id = int(parts[1])
+                candidate_id = None if parts[2] == "n" else int(parts[2])
                 r = _http("POST", f"{self.api}/references/{reference_id}/select",
                           {"candidate_id": candidate_id}, headers=th)
                 return self._render_note(r)
+            if parts[0] == "f":
+                # Which-Arjun answered for a LISTING. Nothing was parked, so the
+                # tap carries the id straight back into the read.
+                return self._render_facts(
+                    _http("GET", f"{self.api}/facts?"
+                          + urllib.parse.urlencode({"entity_id": int(parts[1])}),
+                          headers=th))
+            if parts[0] == "g":
+                # Which-Arjun answered for a /graph LISTING (not to be confused
+                # with 'gi'/'gx' below — those have no colon, so parts[0] is
+                # "gi"/"gx" whole, never "g"). Nothing was parked, so the tap
+                # carries the id straight back into the read.
+                return self._render_graph(
+                    _http("GET", f"{self.api}/graph?"
+                          + urllib.parse.urlencode({"entity_id": int(parts[1])}),
+                          headers=th))
+            if parts[0] == "gi":                   # confirmed: replace the graph
+                return self._run_restore(uid)
+            if parts[0] == "gx":
+                self._pending_restore.pop(uid, None)
+                return "✋ cancelled — nothing was changed."
+            if parts[0] == "ci":                   # confirmed: erase everything
+                return self._run_clear(uid)
+            if parts[0] == "cx":
+                self._pending_clear.pop(uid, None)
+                return "✋ cancelled — everything is still here."
         except urllib.error.HTTPError as e:
-            return f"error: {e.code} {e.read().decode()[:200]}"
+            return _http_error_text(e)
         except Exception as e:                                    # noqa: BLE001
             return f"error: {e}"
         return "unknown action"
 
+    def _authorized(self, uid) -> bool:
+        allowed = self.cfg.telegram.allowed_user_ids
+        return (not allowed) or uid in set(allowed)   # empty allow-list = everyone
+
+    def _process_update(self, u: dict) -> None:
+        """Handle one update on a worker thread: auth, route, reply. The per-chat
+        lock keeps a single user's messages from overlapping while other users
+        run in parallel — one slow request no longer blocks everyone."""
+        cq = u.get("callback_query")               # a tapped inline button
+        msg = cq["message"] if cq else (
+            u.get("message") or u.get("edited_message") or {})
+        chat = (msg.get("chat") or {}).get("id")
+        if chat is None:                           # my_chat_member, channel_post, ...
+            return
+        uid = ((cq or msg).get("from") or {}).get("id")
+        if not self._authorized(uid):
+            return
+        with self._chat_locks[chat]:
+            try:
+                reply = self.handle_callback(cq) if cq else self.route(chat, msg)
+            except Exception as e:                             # noqa: BLE001
+                reply = f"error: {e}"
+            if reply:
+                try:
+                    self.send(chat, reply)
+                except Exception as e:                         # noqa: BLE001
+                    # A failed reply (Telegram 400, transient network) must never
+                    # kill the worker or the poller — log it and keep serving.
+                    print(f"send failed for chat {chat}: {e}")
+
     # ---- long-poll loop ----
     def run(self) -> None:
         allowed = set(self.cfg.telegram.allowed_user_ids)
-        allow_all = not allowed
         print("bot up; allowed users: "
-              + ("ALL" if allow_all else str(sorted(allowed))))
-        while True:
-            try:
-                updates = _http("GET", f"{self.tg}/getUpdates?"
-                                + urllib.parse.urlencode({
-                                    "offset": self.offset,
-                                    "timeout": self.cfg.telegram.poll_timeout}))
-            except TimeoutError:
-                # getUpdates is deliberately long-lived. A transient socket
-                # timeout must not kill the bot or advance its offset — retry
-                # the same poll so Telegram can safely redeliver updates.
-                print("telegram poll timed out; retrying")
-                time.sleep(1)
-                continue
-            except urllib.error.URLError as exc:
-                # HTTPError is an URLError subclass, but an auth/config error
-                # should remain visible rather than spinning forever.
-                if isinstance(exc, urllib.error.HTTPError):
-                    raise
-                print(f"telegram poll failed: {exc.reason}; retrying")
-                time.sleep(1)
-                continue
-            for u in updates.get("result", []):
-                self.offset = u["update_id"] + 1
-                cq = u.get("callback_query")           # a tapped inline button
-                msg = cq["message"] if cq else (
-                    u.get("message") or u.get("edited_message") or {})
-                chat = (msg.get("chat") or {}).get("id")
-                if chat is None:                       # my_chat_member, ...
-                    continue
-                uid = ((cq or msg).get("from") or {}).get("id")
-                if not allow_all and uid not in allowed:
-                    continue
+              + ("ALL" if not allowed else str(sorted(allowed))))
+        if self.cfg.briefing.enabled and self.cfg.telegram.allowed_user_ids:
+            threading.Thread(target=self._briefing_loop, daemon=True).start()
+            print(f"proactive briefings on (every {self.cfg.briefing.poll_seconds}s)")
+        # The poll loop only dispatches; workers do the (slow) request handling.
+        with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
+            while True:
                 try:
-                    reply = (self.handle_callback(cq) if cq
-                             else self.route(chat, msg))
-                except Exception as e:                             # noqa: BLE001
-                    reply = f"error: {e}"
-                if reply:
-                    self.send(chat, reply)
+                    updates = _http("GET", f"{self.tg}/getUpdates?"
+                                    + urllib.parse.urlencode({
+                                        "offset": self.offset,
+                                        "timeout": self.cfg.telegram.poll_timeout}))
+                except TimeoutError:
+                    # getUpdates is deliberately long-lived. A transient socket
+                    # timeout must not kill the bot or advance its offset — retry
+                    # the same poll so Telegram can safely redeliver updates.
+                    print("telegram poll timed out; retrying")
+                    time.sleep(1)
+                    continue
+                except urllib.error.URLError as exc:
+                    # HTTPError is an URLError subclass, but an auth/config error
+                    # should remain visible rather than spinning forever.
+                    if isinstance(exc, urllib.error.HTTPError):
+                        raise
+                    print(f"telegram poll failed: {exc.reason}; retrying")
+                    time.sleep(1)
+                    continue
+                for u in updates.get("result", []):
+                    self.offset = u["update_id"] + 1   # advance on dispatch
+                    pool.submit(self._process_update, u)
 
     def route(self, chat_id: int, msg: dict) -> str | None:
         uid = (msg.get("from") or {}).get("id")
         if uid is None:
             return "error: missing sender"
-        voice = msg.get("voice") or msg.get("audio")
-        if voice:
-            ext = ".ogg" if "voice" in msg else ".m4a"
-            return self.handle_voice(voice["file_id"], "audio" + ext, uid)
-        if msg.get("photo"):
-            biggest = max(msg["photo"], key=lambda p: p.get("file_size", 0))
-            return self.handle_photo(biggest["file_id"], msg.get("caption", ""), uid)
-        text = msg.get("text")
-        if not text:
-            return None
-        if text.startswith("/photo "):
-            return self.photo_of(chat_id, text[7:], uid)
-        return self.handle(chat_id, text, uid)
+        # Media branches call the server directly, so route renders their errors
+        # the same way handle() renders command errors — otherwise a failed
+        # transcription or import reaches the user as a bare "HTTP Error 422".
+        # (handle() has its own try/except, so the text path never lands here.)
+        try:
+            voice = msg.get("voice") or msg.get("audio")
+            if voice:
+                ext = ".ogg" if "voice" in msg else ".m4a"
+                return self.handle_voice(voice["file_id"], "audio" + ext, uid)
+            if msg.get("photo"):
+                biggest = max(msg["photo"], key=lambda p: p.get("file_size", 0))
+                return self.handle_photo(biggest["file_id"],
+                                         msg.get("caption", ""), uid)
+            doc = msg.get("document")
+            if doc:            # .csv/.vcf = contact import; .json = graph restore
+                return self.handle_document(doc["file_id"],
+                                            doc.get("file_name", ""), uid)
+            text = msg.get("text")
+            if not text:
+                return None
+            if text.startswith("/photo "):
+                return self.photo_of(chat_id, text[7:], uid)
+            return self.handle(chat_id, text, uid)
+        except urllib.error.HTTPError as e:
+            return _http_error_text(e)
+        except urllib.error.URLError:      # HTTPError is a subclass — order matters
+            return ("🔌 I can't reach my brain right now (the server isn't "
+                    "responding). Try again in a moment.")
+        except Exception as e:                                    # noqa: BLE001
+            return f"💥 Something went wrong — {e}"
 
 
 def main():

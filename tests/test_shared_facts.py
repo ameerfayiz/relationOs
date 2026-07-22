@@ -1,5 +1,5 @@
 from relation_os.answer import Synthesizer
-from relation_os.cli import slice_person_id
+from relation_os.cli import slice_entity_id
 from relation_os.extract import (EdgeOut, EntityOut, Extraction, FactOut,
                                  FactParticipantOut, RuleExtractor)
 from relation_os.llm import LLMClient
@@ -8,7 +8,7 @@ from tests.conftest import make_engine
 
 def _id(e, name):
     return e.con.execute(
-        "SELECT p.id FROM person p JOIN alias a ON a.person_id=p.id "
+        "SELECT p.id FROM entity p JOIN alias a ON a.entity_id=p.id "
         "WHERE p.tenant_id=? AND a.name=?", (e.tenant_id, name)).fetchone()["id"]
 
 
@@ -29,16 +29,16 @@ def test_shared_fact_is_visible_from_every_participant():
     abhijith, archana = _id(e, "Abhijith"), _id(e, "Archana")
     fact_id = e.con.execute("SELECT id FROM fact").fetchone()["id"]
     participants = e.con.execute(
-        "SELECT person_id, role FROM fact_participant WHERE fact_id=? ORDER BY person_id",
+        "SELECT entity_id, role FROM fact_participant WHERE fact_id=? ORDER BY entity_id",
         (fact_id,)).fetchall()
-    assert [(r["person_id"], r["role"]) for r in participants] == [
+    assert [(r["entity_id"], r["role"]) for r in participants] == [
         (abhijith, "subject"), (archana, "spouse")]
 
     # The same row (not a copied fact) ranks in each participant's memory.
     assert [f["id"] for _, f in e.briefing_by_id(archana)] == [fact_id]
-    ctx = slice_person_id(e, archana)
+    ctx = slice_entity_id(e, archana)
     assert "married on June 23, 2025 @2025-06-23" in ctx
-    assert "shared with:P2(Archana) as spouse" in slice_person_id(e, abhijith)
+    assert "shared with:P2(Archana) as spouse" in slice_entity_id(e, abhijith)
 
 
 def test_shared_event_can_include_people_and_non_people():
@@ -84,8 +84,8 @@ def test_omitted_shared_participant_uses_unique_known_relationship():
     archana = _id(e, "Archana")
     fact = e.con.execute("SELECT id FROM fact WHERE text LIKE 'married on%'").fetchone()
     participant_ids = {
-        r["person_id"] for r in e.con.execute(
-            "SELECT person_id FROM fact_participant WHERE fact_id=?", (fact["id"],))}
+        r["entity_id"] for r in e.con.execute(
+            "SELECT entity_id FROM fact_participant WHERE fact_id=?", (fact["id"],))}
     assert archana in participant_ids
 
 
@@ -104,8 +104,8 @@ def test_ambiguous_shared_participant_requires_reference_confirmation():
     assert result["pending_reference"] is None
     fact = e.con.execute("SELECT id FROM fact").fetchone()
     participant_ids = {
-        r["person_id"] for r in e.con.execute(
-            "SELECT person_id FROM fact_participant WHERE fact_id=?", (fact["id"],))}
+        r["entity_id"] for r in e.con.execute(
+            "SELECT entity_id FROM fact_participant WHERE fact_id=?", (fact["id"],))}
     assert archana in participant_ids and riya not in participant_ids
 
 

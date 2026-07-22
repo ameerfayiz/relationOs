@@ -36,7 +36,7 @@ def test_media_attach_and_retrieve(tmp_path):
                headers=h)
     assert r.status_code == 200 and r.json()["person"] == "Arjun"
     # no duplicate person created
-    assert len(c.get("/people", headers=h).json()["people"]) == 1
+    assert len(c.get("/entities", headers=h).json()["entities"]) == 1
 
     r = c.get("/media/Arjun", headers=h)
     m = r.json()["media"][0]
@@ -66,8 +66,8 @@ def test_self_media_uses_reserved_self_entity(tmp_path):
                headers=h)
     assert r.status_code == 200
     assert r.json()["person"] == "me"
-    assert r.json()["person_id"] == 0
-    assert c.get("/people", headers=h).json()["people"] == []
+    assert r.json()["entity_id"] == 0
+    assert c.get("/entities", headers=h).json()["entities"] == []
 
     photos = c.get("/media/my", headers=h)
     assert photos.status_code == 200

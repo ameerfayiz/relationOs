@@ -43,17 +43,104 @@ def test_note_ask_brief_flow(tmp_path):
                for x in c.get("/brief/Arjun", headers=h).json()["briefing"])
 
 
-def test_confirm_flow_and_people(tmp_path):
+def test_gray_zone_asks_before_writing_anything(tmp_path):
+    """A near-name in the gray zone parks the note and asks. It does NOT create
+    'Arjoon' and offer to merge it afterwards: an unanswered chip used to leave
+    that node behind for good, and the next 'Arjoon' note would then be asked
+    about the junk node instead of about Arjun."""
     c, h = client(tmp_path)
     c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    r = c.post("/notes", json={"text": "person: Arjoon; hea: knee surgery"}, headers=h)
-    pend = r.json()["pending_confirms"]
-    assert pend and pend[0]["person_id"] == 1
-    dup = [p for p in c.get("/people", headers=h).json()["people"]
-           if p["canonical_name"] == "Arjoon"][0]["id"]
-    c.post("/confirm", json={"dup_id": dup, "target_id": 1}, headers=h)
-    people = c.get("/people", headers=h).json()["people"]
+    r = c.post("/notes", json={"text": "person: Arjoon; hea: knee surgery"},
+               headers=h).json()
+
+    assert r["pending_confirms"] == []
+    ref = r["pending_references"][0]
+    assert ref["reference"] == "Arjoon"
+    assert [x["name"] for x in ref["candidates"]] == ["Arjun"]
+    assert ref["allow_new"] is True            # "no, a different Arjoon"
+    # Nothing was written while the question was open.
+    assert [p["canonical_name"] for p in
+            c.get("/entities", headers=h).json()["entities"]] == ["Arjun"]
+
+    # Answering "yes, that Arjun" reaches the same end state the merge used to,
+    # without a duplicate ever existing.
+    c.post(f"/references/{ref['id']}/select",
+           json={"candidate_id": ref["candidates"][0]["id"]}, headers=h)
+    people = c.get("/entities", headers=h).json()["entities"]
     assert len(people) == 1 and people[0]["facts"] == 2
+
+
+def test_gray_zone_someone_else_creates_the_new_entity(tmp_path):
+    """The other answer: it really is a different person. The node is created
+    now, on the answer — never speculatively at ask time."""
+    c, h = client(tmp_path)
+    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.post("/notes", json={"text": "person: Arjoon; hea: knee surgery"},
+               headers=h).json()
+    ref = r["pending_references"][0]
+
+    out = c.post(f"/references/{ref['id']}/select",
+                 json={"candidate_id": None}, headers=h).json()
+    assert out["pending_references"] == []
+    people = {p["canonical_name"]: p["facts"]
+              for p in c.get("/entities", headers=h).json()["entities"]}
+    assert people == {"Arjun": 1, "Arjoon": 1}
+
+
+def _seed_people(c, h, n: int) -> list[str]:
+    """n entities ER files as new (P<0.55), so the counts below mean something.
+
+    The names carry a digit, which is identity rather than spelling to
+    `er._agreement`: Erin007 can only agree with Erin007, never phonetically or
+    fuzzily with Erin008. The old "AArin/ABrin/..." stems did NOT satisfy this —
+    AGrin vs ACrin under a shared context is a real gray zone — and the seed only
+    looked unambiguous because a gray-zone mention used to create its person
+    anyway, as a duplicate. Now it parks for the user, so the seed has to mean
+    what it says.
+    """
+    names = [f"Erin{i:03d}" for i in range(n)]
+    for name in names:
+        c.post("/notes", json={"text": f"person: {name}; int: cricket"},
+               headers=h)
+    return names
+
+
+def test_entities_paginates_and_caps_the_page_size(tmp_path):
+    """A big graph must not come back as one giant response: /entities defaults
+    to 50 a page and refuses to serve more than 100 however it's asked."""
+    c, h = client(tmp_path)
+    names = _seed_people(c, h, 120)
+
+    first = c.get("/entities", headers=h).json()
+    assert len(first["entities"]) == 50          # default page
+    assert first["total"] == len(names) == 120  # ...of a known whole
+    assert first["limit"] == 50 and first["offset"] == 0
+
+    capped = c.get("/entities", params={"limit": 500}, headers=h).json()
+    assert len(capped["entities"]) == 100 and capped["limit"] == 100
+
+    # Junk bounds land on the page, not on a 500 or an empty list.
+    assert len(c.get("/entities", params={"limit": 0}, headers=h)
+               .json()["entities"]) == 1
+    assert c.get("/entities", params={"offset": -5}, headers=h
+                 ).json()["offset"] == 0
+
+
+def test_entities_pages_tile_the_graph_exactly_once(tmp_path):
+    """Walking the offsets must yield every entity once — no row skipped
+    between pages, none served twice, whatever the page size."""
+    c, h = client(tmp_path)
+    names = _seed_people(c, h, 120)
+
+    walked = []
+    for offset in range(0, 120, 25):
+        page = c.get("/entities", params={"limit": 25, "offset": offset},
+                     headers=h).json()
+        walked += [p["id"] for p in page["entities"]]
+    assert len(walked) == len(set(walked)) == len(names)
+
+    beyond = c.get("/entities", params={"offset": 500}, headers=h).json()
+    assert beyond["entities"] == [] and beyond["total"] == 120
 
 
 def test_graph_endpoint(tmp_path):
@@ -79,6 +166,96 @@ def test_graph_endpoint(tmp_path):
     assert c.get("/graph", headers=h).json()["edges"] == []
     assert c.post(f"/forget-edge/{edge['edge_id']}", headers=h).status_code == 404
     assert c.post("/forget-edge/9999", headers=h).status_code == 404
+
+
+def test_graph_person_filter_scopes_to_that_persons_neighborhood(tmp_path):
+    """'/graph arjun' is a lookup of Arjun's own connected graph, not a
+    whole-tenant dump. The arg used to be dropped on the floor, so every
+    entity and edge in the graph came back regardless of who was asked
+    about."""
+    c, h = client(tmp_path)
+    c.post("/notes", json={
+        "text": "person: Arjun; person: Rashid; edge: Arjun colleague Rashid"},
+        headers=h)
+    c.post("/notes", json={
+        "text": "person: Meera; edge: Meera flatmate Rashid"}, headers=h)
+
+    whole = c.get("/graph", headers=h).json()
+    assert {"me", "Arjun", "Rashid", "Meera"} <= {n["name"] for n in whole["nodes"]}
+    assert len(whole["edges"]) == 2
+
+    scoped = c.get("/graph", params={"person": "Arjun"}, headers=h).json()
+    assert {n["name"] for n in scoped["nodes"]} == {"Arjun", "Rashid"}
+    assert [e["relation"] for e in scoped["edges"]] == ["colleague"]
+    assert "ambiguous" not in scoped
+
+    assert c.get("/graph", params={"person": "Nobody"},
+                 headers=h).status_code == 404
+    assert c.get("/graph", params={"entity_id": 99999},
+                 headers=h).status_code == 404
+
+
+def test_graph_ambiguous_name_asks_instead_of_drawing_one(tmp_path):
+    """Invariant 3 on the READ path: two people named Arjun have no safe
+    winner, so drawing one of their graphs silently is a wrong answer wearing
+    a right one's clothes. It asks — and answers no nodes/edges while the
+    question is open."""
+    c, h = client(tmp_path)
+    ids = _two_arjuns(c, h)
+
+    r = c.get("/graph", params={"person": "Arjun"}, headers=h).json()
+    assert r["nodes"] == [] and r["edges"] == []
+    amb = r["ambiguous"]
+    assert amb["reference"] == "Arjun"
+    assert {x["id"] for x in amb["candidates"]} == set(ids)
+
+    # The answer is the id itself — no server-side pending row to reconcile.
+    picked = c.get("/graph", params={"entity_id": ids[1]}, headers=h).json()
+    assert "ambiguous" not in picked
+    assert any(n["id"] == ids[1] for n in picked["nodes"])
+
+
+def test_bot_graph_passes_the_person_argument(tmp_path, monkeypatch):
+    """The bot must forward '/graph <name>' to the endpoint, and say so when
+    that person has no links yet — not silently list the whole graph."""
+    c, _ = client(tmp_path)
+    cfg = Config()
+    bot = Bot(cfg)
+
+    import relation_os.telegram_bot as tb
+
+    def fake_http(method, url, payload=None, headers=None):
+        path = url.replace(cfg.telegram.server_url.rstrip("/"), "")
+        hdrs = headers or {}
+        r = (c.get(path, headers=hdrs) if method == "GET"
+             else c.post(path, json=payload, headers=hdrs))
+        if r.status_code >= 400:
+            import urllib.error, io
+            raise urllib.error.HTTPError(url, r.status_code, "", {},
+                                         io.BytesIO(r.content))
+        return r.json()
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    uid = 44
+    bot.handle(1, "person: Arjun; person: Rashid; "
+                  "edge: Arjun colleague Rashid", uid)
+    bot.handle(1, "person: Meera; int: painting", uid)
+
+    out = bot.handle(1, "/graph Arjun", uid)
+    assert "Rashid" in out and "Meera" not in out
+
+    whole = bot.handle(1, "/graph", uid)
+    assert "Meera" in whole
+
+    assert "no relationships linked to Meera" in bot.handle(1, "/graph Meera", uid)
+    assert "don't know anyone called Nobody" in bot.handle(1, "/graph Nobody", uid)
+
+    # "/graphs arjun" (plural, like /entities and /facts) used to match
+    # startswith("/graph") and then have its whole argument — including the
+    # stray leading "s" — silently discarded, so it fell back to the full
+    # dump. It's tolerated as the same command instead.
+    out = bot.handle(1, "/graphs Arjun", uid)
+    assert "Rashid" in out and "Meera" not in out
 
 
 def test_brief_unknown_404(tmp_path):
@@ -108,20 +285,20 @@ def test_tenants_are_isolated(tmp_path):
     c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=ha)
     c.post("/notes", json={"text": "person: Meera; int: classical dance"}, headers=hb)
 
-    people_a = c.get("/people", headers=ha).json()["people"]
-    people_b = c.get("/people", headers=hb).json()["people"]
+    people_a = c.get("/entities", headers=ha).json()["entities"]
+    people_b = c.get("/entities", headers=hb).json()["entities"]
     assert [p["canonical_name"] for p in people_a] == ["Arjun"]
     assert [p["canonical_name"] for p in people_b] == ["Meera"]
 
     assert c.get("/brief/Arjun", headers=hb).status_code == 404
     ask_b = c.get("/ask", params={"q": "fountain pens"}, headers=hb).json()["results"]
-    assert not any(x["person"] == "Arjun" or "pens" in x["text"] for x in ask_b)
+    assert not any(x["entity"] == "Arjun" or "pens" in x["text"] for x in ask_b)
     ask_a = c.get("/ask", params={"q": "pens"}, headers=ha).json()["results"]
     assert any("pens" in x["text"] for x in ask_a)
 
     # Cross-tenant merge / forget must fail closed
     pid_a = people_a[0]["id"]
-    people_b_again = c.get("/people", headers=hb).json()["people"]
+    people_b_again = c.get("/entities", headers=hb).json()["entities"]
     pid_b = people_b_again[0]["id"]
     assert c.post("/confirm",
                   json={"dup_id": pid_b, "target_id": pid_a},
@@ -173,43 +350,98 @@ def test_bot_routes_commands(tmp_path, monkeypatch):
                if "flatmate" in line)
     assert "unlinked" in bot.handle(1, f"/delete-edge {eid}", uid)
     assert "flatmate" not in bot.handle(1, "/graph", uid)
-    assert "error: 404" in bot.handle(1, "/brief Nobody", uid)
+    # a miss reads like a sentence, not an HTTP status
+    assert "don't know anyone called Nobody" in bot.handle(1, "/brief Nobody", uid)
+
+
+def _wire_bot(c, cfg, monkeypatch):
+    """Point the bot's HTTP at a live TestClient — no Telegram network."""
+    import relation_os.telegram_bot as tb
+
+    def fake_http(method, url, payload=None, headers=None):
+        path = url.replace(cfg.telegram.server_url.rstrip("/"), "")
+        if method == "GET":
+            r = c.get(path, headers=headers or {})
+        else:
+            r = c.post(path, json=payload, headers=headers or {})
+        return r.json()
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+
+
+def test_bot_entities_pages_and_says_how_to_get_the_next(tmp_path, monkeypatch):
+    """/entities is one tappable page with a footer that names the next one;
+    a graph that fits on one page shows no pagination noise at all."""
+    c, _ = client(tmp_path)
+    cfg = Config()
+    bot = Bot(cfg)
+    _wire_bot(c, cfg, monkeypatch)
+    uid = 42
+
+    _seed_people(c, tenant_headers(uid), 120)   # seed the tenant the bot is
+
+    first = bot.handle(1, "/entities", uid)
+    assert len(first.splitlines()) == 50 + 2       # 50 rows + blank + footer
+    assert "showing 1-50 of 120" in first
+    assert "/entities 2 for the next page" in first
+
+    second = bot.handle(1, "/entities 2", uid)
+    assert "showing 51-100 of 120" in second
+    rows = lambda s: {ln for ln in s.splitlines() if ln[:1].isdigit()}
+    assert rows(first) & rows(second) == set()     # pages don't repeat entities
+
+    last = bot.handle(1, "/entities 3", uid)
+    assert "showing 101-120 of 120" in last
+    assert "for the next page" not in last          # nothing left to offer
+
+    # Past the end: a sentence, not an empty message or a crash.
+    assert "no entities on page 9" in bot.handle(1, "/entities 9", uid)
+    # A junk page argument reads page 1 rather than erroring on a read.
+    assert "showing 1-50 of 120" in bot.handle(1, "/entities abc", uid)
+
+
+def test_bot_entities_omits_footer_on_a_small_graph(tmp_path, monkeypatch):
+    c, _ = client(tmp_path)
+    cfg = Config()
+    bot = Bot(cfg)
+    _wire_bot(c, cfg, monkeypatch)
+
+    assert bot.handle(1, "/entities", 42) == "graph is empty"
+    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"},
+           headers=tenant_headers(42))
+    listed = bot.handle(1, "/entities", 42)
+    assert "1 - Arjun — 1 facts" in listed
+    assert "showing" not in listed and "next page" not in listed
 
 
 def test_bot_allows_everyone_when_allow_list_empty(monkeypatch):
     import relation_os.telegram_bot as tb
     from relation_os.config import Config
 
-    cfg = Config()
-    bot = tb.Bot(cfg)
-    sent = []
+    bot = tb.Bot(Config())
+    sent, polls = [], []
 
-    class StopBot(Exception):
+    class StopBot(BaseException):        # loop-exit sentinel raised from the poll
         pass
 
     def fake_http(method, url, payload=None, headers=None):
         if "getUpdates?" in url:
+            polls.append(1)
+            if len(polls) > 1:          # exit once the batch has been dispatched
+                raise StopBot()
             return {"result": [{
                 "update_id": 1,
-                "message": {
-                    "from": {"id": 999},
-                    "chat": {"id": 777},
-                    "text": "hello",
-                },
-            }]}
+                "message": {"from": {"id": 999}, "chat": {"id": 777},
+                            "text": "hello"}}]}
         raise AssertionError(url)
 
     monkeypatch.setattr(tb, "_http", fake_http)
     monkeypatch.setattr(tb.Bot, "route", lambda self, chat_id, msg: "ok")
-    monkeypatch.setattr(
-        tb.Bot,
-        "send",
-        lambda self, chat_id, text: (sent.append({"chat_id": chat_id, "text": text}),
-                                     (_ for _ in ()).throw(StopBot())),
-    )
+    monkeypatch.setattr(tb.Bot, "send", lambda self, chat_id, text:
+                        sent.append({"chat_id": chat_id, "text": text}))
 
     try:
-        bot.run()
+        bot.run()          # worker-pool run(); the executor joins on exit
     except StopBot:
         pass
 
@@ -223,13 +455,16 @@ def test_bot_skips_updates_without_a_message(monkeypatch):
     from relation_os.config import Config
 
     bot = tb.Bot(Config())          # empty allow-list -> allow_all, no uid filter
-    sent = []
+    sent, polls = [], []
 
-    class StopBot(Exception):
+    class StopBot(BaseException):
         pass
 
     def fake_http(method, url, payload=None, headers=None):
         if "getUpdates?" in url:
+            polls.append(1)
+            if len(polls) > 1:
+                raise StopBot()
             return {"result": [
                 {"update_id": 1, "my_chat_member": {"chat": {"id": 777}}},
                 {"update_id": 2, "channel_post": {"chat": {"id": 777}}},
@@ -241,12 +476,8 @@ def test_bot_skips_updates_without_a_message(monkeypatch):
 
     monkeypatch.setattr(tb, "_http", fake_http)
     monkeypatch.setattr(tb.Bot, "route", lambda self, chat_id, msg: "ok")
-    monkeypatch.setattr(
-        tb.Bot,
-        "send",
-        lambda self, chat_id, text: (sent.append({"chat_id": chat_id, "text": text}),
-                                     (_ for _ in ()).throw(StopBot())),
-    )
+    monkeypatch.setattr(tb.Bot, "send", lambda self, chat_id, text:
+                        sent.append({"chat_id": chat_id, "text": text}))
 
     try:
         bot.run()
@@ -264,7 +495,7 @@ def test_bot_retries_transient_poll_timeout(monkeypatch):
     bot = Bot(Config())
     polls, sent = [], []
 
-    class StopBot(Exception):
+    class StopBot(BaseException):
         pass
 
     def fake_http(method, url, payload=None, headers=None):
@@ -272,32 +503,26 @@ def test_bot_retries_transient_poll_timeout(monkeypatch):
             raise AssertionError(url)
         polls.append(1)
         if len(polls) == 1:
-            raise TimeoutError("read timed out")
-        return {"result": [{
+            raise TimeoutError("read timed out")   # 1st poll: transient timeout
+        if len(polls) > 2:
+            raise StopBot()                        # 3rd poll: exit
+        return {"result": [{                       # 2nd poll: the real message
             "update_id": 1,
-            "message": {
-                "from": {"id": 999},
-                "chat": {"id": 777},
-                "text": "hello",
-            },
-        }]}
+            "message": {"from": {"id": 999}, "chat": {"id": 777},
+                        "text": "hello"}}]}
 
     monkeypatch.setattr(tb, "_http", fake_http)
     monkeypatch.setattr(tb.time, "sleep", lambda _: None)
     monkeypatch.setattr(tb.Bot, "route", lambda self, chat_id, msg: "ok")
-    monkeypatch.setattr(
-        tb.Bot,
-        "send",
-        lambda self, chat_id, text: (sent.append({"chat_id": chat_id, "text": text}),
-                                     (_ for _ in ()).throw(StopBot())),
-    )
+    monkeypatch.setattr(tb.Bot, "send", lambda self, chat_id, text:
+                        sent.append({"chat_id": chat_id, "text": text}))
 
     try:
         bot.run()
     except StopBot:
         pass
 
-    assert len(polls) == 2
+    assert len(polls) == 3          # timeout, message, exit
     assert sent == [{"chat_id": 777, "text": "ok"}]
     assert bot.offset == 2
 
@@ -317,8 +542,25 @@ def test_bot_help_lists_supported_commands():
     assert "/done <fact_id>" in help_text
     assert "/forget <fact_id>" in help_text
     assert "/delete-edge <edge_id>" in help_text
+    assert "/timezone <IANA>" in help_text
     assert "Voice or audio" in help_text
     assert "picture of Arjun" in help_text
+
+
+def test_help_lists_every_command_the_bot_handles():
+    """Drift guard: a command the bot answers must be discoverable in /help.
+    Adding a handler without a help line makes the feature invisible."""
+    import inspect
+    import re
+
+    import relation_os.telegram_bot as tb
+
+    src = inspect.getsource(tb.Bot.handle) + inspect.getsource(tb.Bot.route)
+    handled = set(re.findall(r'startswith\("(/[a-z-]+)', src))
+    handled -= {"/start",                     # an alias for /help, not its own entry
+                "/graphs"}                    # tolerated plural alias for /graph
+    missing = sorted(c for c in handled if c not in tb._HELP_TEXT)
+    assert not missing, f"handled but absent from /help: {missing}"
 
 
 def test_group_chat_uses_sender_not_chat_id(tmp_path, monkeypatch):
@@ -348,3 +590,157 @@ def test_group_chat_uses_sender_not_chat_id(tmp_path, monkeypatch):
     assert "Arjun" in bot.handle(chat, "/entities", user_id=11)
     assert "Meera" not in bot.handle(chat, "/entities", user_id=11)
     assert "Meera" in bot.handle(chat, "/entities", user_id=22)
+
+
+def test_facts_person_filter_scopes_to_that_person(tmp_path):
+    """'/facts arjun' is a lookup, not a whole-graph dump. The arg used to be
+    dropped on the floor by both the bot and the endpoint, so every fact in the
+    graph came back under a person's name."""
+    c, h = client(tmp_path)
+    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    c.post("/notes", json={"text": "person: Rashid; int: cycling"}, headers=h)
+
+    every = c.get("/facts", headers=h).json()["facts"]
+    assert {f["text"] for f in every} == {"fountain pens", "cycling"}
+
+    mine = c.get("/facts", params={"person": "Arjun"}, headers=h).json()["facts"]
+    assert [f["text"] for f in mine] == ["fountain pens"]
+
+    # Ownership follows briefing_by_id: a fact you merely participate in is yours.
+    c.post("/notes", json={"text": "person: Rashid; evt: dinner | with: Arjun"},
+           headers=h)
+    texts = {f["text"] for f in
+             c.get("/facts", params={"person": "Arjun"}, headers=h).json()["facts"]}
+    assert "dinner" in texts
+
+    assert c.get("/facts", params={"person": "Nobody"},
+                 headers=h).status_code == 404
+
+
+def test_bot_facts_passes_the_person_argument(tmp_path, monkeypatch):
+    """The bot must forward '/facts <name>' to the endpoint, and say so when
+    that person has nothing — not silently list the whole graph."""
+    c, _ = client(tmp_path)
+    cfg = Config()
+    bot = Bot(cfg)
+
+    import relation_os.telegram_bot as tb
+
+    def fake_http(method, url, payload=None, headers=None):
+        path = url.replace(cfg.telegram.server_url.rstrip("/"), "")
+        hdrs = headers or {}
+        r = (c.get(path, headers=hdrs) if method == "GET"
+             else c.post(path, json=payload, headers=hdrs))
+        if r.status_code >= 400:
+            import urllib.error, io
+            raise urllib.error.HTTPError(url, r.status_code, "", {},
+                                         io.BytesIO(r.content))
+        return r.json()
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    uid = 43
+    bot.handle(1, "person: Arjun; int: fountain pens", uid)
+    bot.handle(1, "person: Rashid; int: cycling", uid)
+
+    out = bot.handle(1, "/facts Arjun", uid)
+    assert "fountain pens" in out and "cycling" not in out
+    assert "cycling" in bot.handle(1, "/facts", uid)
+    assert "don't know anyone called Nobody" in bot.handle(1, "/facts Nobody", uid)
+
+
+def _two_arjuns(c, h) -> list[int]:
+    """Two entities literally called 'Arjun', via the path a user really takes:
+    'another Arjun' parks (L1), and answering 'someone else' creates the
+    namesake. Returns both ids."""
+    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.post("/notes", json={"text": "person: another Arjun; hea: knee surgery"},
+               headers=h).json()
+    ref = r["pending_references"][0]
+    c.post(f"/references/{ref['id']}/select", json={"candidate_id": None},
+           headers=h)
+    ids = [p["id"] for p in c.get("/entities", headers=h).json()["entities"]
+           if p["canonical_name"] == "Arjun"]
+    assert len(ids) == 2
+    return ids
+
+
+def test_facts_ambiguous_name_asks_instead_of_picking_one(tmp_path):
+    """Invariant 3 on the READ path: two people named Arjun have no safe
+    winner, so listing one of them silently is a wrong answer wearing a right
+    one's clothes. It asks — and answers no facts while the question is open."""
+    c, h = client(tmp_path)
+    ids = _two_arjuns(c, h)
+
+    r = c.get("/facts", params={"person": "Arjun"}, headers=h).json()
+    assert r["facts"] == []                      # nothing guessed at
+    amb = r["ambiguous"]
+    assert amb["reference"] == "Arjun"
+    assert {x["id"] for x in amb["candidates"]} == set(ids)
+    # The chip must be answerable without opening the DB (invariant 3).
+    assert all(x["hint"] for x in amb["candidates"])
+
+    # The answer is the id itself — no server-side pending row to reconcile.
+    picked = c.get("/facts", params={"entity_id": ids[1]}, headers=h).json()
+    assert [f["text"] for f in picked["facts"]] == ["knee surgery"]
+    assert "ambiguous" not in picked
+
+    assert c.get("/facts", params={"entity_id": 99999},
+                 headers=h).status_code == 404
+
+
+def test_facts_lookup_parks_nothing(tmp_path):
+    """A read must not leave state behind. Parking exists to hold a note's
+    unwritten content; a listing has none, so an ignored 'which Arjun?' must
+    cost the graph nothing — otherwise idle lookups breed pending rows."""
+    c, h = client(tmp_path)
+    _two_arjuns(c, h)
+    before = c.get("/export", headers=h).json()
+    before.pop("exported_at")
+
+    c.get("/facts", params={"person": "Arjun"}, headers=h)   # asked, never answered
+
+    after = c.get("/export", headers=h).json()
+    after.pop("exported_at")
+    assert after == before
+    # And the next note is still asked the same question, not a decayed one.
+    r = c.post("/notes", json={"text": "person: Arjun; wrk: joined Zoho"},
+               headers=h).json()
+    assert len(r["pending_references"][0]["candidates"]) == 2
+
+
+def test_bot_facts_asks_which_arjun_then_lists_the_tapped_one(tmp_path, monkeypatch):
+    c, _ = client(tmp_path)
+    cfg = Config()
+    bot = Bot(cfg)
+
+    import relation_os.telegram_bot as tb
+
+    def fake_http(method, url, payload=None, headers=None):
+        base = cfg.telegram.server_url.rstrip("/")
+        if not url.startswith(base):
+            return {}          # a Telegram API call (answerCallbackQuery) — no-op
+        path = url[len(base):]
+        hdrs = headers or {}
+        r = (c.get(path, headers=hdrs) if method == "GET"
+             else c.post(path, json=payload, headers=hdrs))
+        if r.status_code >= 400:
+            import urllib.error, io
+            raise urllib.error.HTTPError(url, r.status_code, "", {},
+                                         io.BytesIO(r.content))
+        return r.json()
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    uid = 44
+    h = tenant_headers(uid)
+    ids = _two_arjuns(c, h)
+
+    reply = bot.handle(1, "/facts Arjun", uid)
+    assert "Which Arjun" in reply.text
+    assert "knee surgery" not in reply.text and "fountain pens" not in reply.text
+    # Order is ER's ranking, not id order — but every candidate gets a row.
+    taps = [b[0]["callback_data"] for b in reply.buttons]
+    assert set(taps) == {f"f:{i}" for i in ids}
+
+    out = bot.handle_callback(
+        {"id": "1", "data": f"f:{ids[1]}", "from": {"id": uid}})
+    assert "knee surgery" in out and "fountain pens" not in out

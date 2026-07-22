@@ -31,18 +31,18 @@ class FamilyExtractor:
 def _seed(eng):
     """Two Dishas, each with a distinct father; only one is selected."""
     con, tid = eng.con, eng.tenant_id
-    d1 = er.create_person(con, "Disha", tenant_id=tid)
-    d2 = er.create_person(con, "Disha", tenant_id=tid)
-    abdul = er.create_person(con, "Abdul Gafoor", tenant_id=tid)
-    other = er.create_person(con, "Raman", tenant_id=tid)
+    d1 = er.create_entity(con, "Disha", tenant_id=tid)
+    d2 = er.create_entity(con, "Disha", tenant_id=tid)
+    abdul = er.create_entity(con, "Abdul Gafoor", tenant_id=tid)
+    other = er.create_entity(con, "Raman", tenant_id=tid)
     note = con.execute(
         "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
         (tid, "seed", 0)).lastrowid
     con.execute(
-        "INSERT INTO edge(tenant_id,person_a,person_b,relation,source_note_id,created_at) "
+        "INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,created_at) "
         "VALUES(?,?,?,?,?,?)", (tid, abdul, d1, "parent", note, 0))
     con.execute(
-        "INSERT INTO edge(tenant_id,person_a,person_b,relation,source_note_id,created_at) "
+        "INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,created_at) "
         "VALUES(?,?,?,?,?,?)", (tid, other, d2, "parent", note, 0))
     con.commit()
     return d1, d2, abdul
@@ -71,19 +71,21 @@ def test_ambiguous_named_reference_is_held_then_resolved_one_choice_at_a_time():
         "Disha's father has a younger brother Sameer who is a pharmacist")
     pending = held["pending_reference"]
     assert pending and pending.reference == "Disha"
-    assert pending.candidate_ids == [d1, d2]
+    # The slate is ER-ranked (best guess first), not id-ordered — both Dishas are
+    # on it, which is the invariant; which one leads is a ranking, not an answer.
+    assert sorted(pending.candidate_ids) == sorted([d1, d2])
     assert con.execute("SELECT COUNT(*) FROM fact").fetchone()[0] == 0
 
     saved = eng.select_reference(pending.id, d1)
     assert saved["pending_reference"] is None
-    assert con.execute("SELECT COUNT(*) FROM person WHERE canonical_name=?",
+    assert con.execute("SELECT COUNT(*) FROM entity WHERE canonical_name=?",
                        ("Disha's father",)).fetchone()[0] == 0
     sameer = con.execute(
-        "SELECT id FROM person WHERE canonical_name='Sameer'").fetchone()[0]
+        "SELECT id FROM entity WHERE canonical_name='Sameer'").fetchone()[0]
     edge = con.execute(
-        "SELECT person_a, person_b, relation FROM edge "
-        "WHERE person_a=? AND relation='sibling'", (sameer,)).fetchone()
-    assert edge["person_b"] == abdul
+        "SELECT entity_a, entity_b, relation FROM edge "
+        "WHERE entity_a=? AND relation='sibling'", (sameer,)).fetchone()
+    assert edge["entity_b"] == abdul
 
 
 @pytest.mark.parametrize("role_phrase", [
@@ -100,12 +102,12 @@ def test_informal_parent_role_phrases_resolve(role_phrase):
     saved = eng.select_reference(pending.id, d1)
     assert saved["pending_reference"] is None
     assert con.execute(
-        "SELECT COUNT(*) FROM person WHERE lower(canonical_name)=lower(?)",
+        "SELECT COUNT(*) FROM entity WHERE lower(canonical_name)=lower(?)",
         (role_phrase,)).fetchone()[0] == 0
     sameer = con.execute(
-        "SELECT id FROM person WHERE canonical_name='Sameer'").fetchone()[0]
+        "SELECT id FROM entity WHERE canonical_name='Sameer'").fetchone()[0]
     assert con.execute(
-        "SELECT person_b FROM edge WHERE person_a=? AND relation='sibling'",
+        "SELECT entity_b FROM edge WHERE entity_a=? AND relation='sibling'",
         (sameer,)).fetchone()[0] == abdul
 
 
@@ -148,16 +150,16 @@ def test_possessive_fact_recovers_parent_edge_for_later_resolution():
 
     con = eng.con
     abdul = con.execute(
-        "SELECT id FROM person WHERE tenant_id=? AND canonical_name='Abdul Gafoor'",
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name='Abdul Gafoor'",
         (eng.tenant_id,)).fetchone()["id"]
     disha = con.execute(
-        "SELECT id FROM person WHERE tenant_id=? AND canonical_name='Disha'",
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name='Disha'",
         (eng.tenant_id,)).fetchone()["id"]
     assert con.execute(
-        "SELECT 1 FROM edge WHERE tenant_id=? AND person_a=? AND person_b=? "
+        "SELECT 1 FROM edge WHERE tenant_id=? AND entity_a=? AND entity_b=? "
         "AND relation='parent' AND status='active'",
         (eng.tenant_id, abdul, disha)).fetchone()
     assert con.execute(
-        "SELECT 1 FROM fact WHERE tenant_id=? AND person_id=? "
+        "SELECT 1 FROM fact WHERE tenant_id=? AND entity_id=? "
         "AND text='is a rubber farmer'",
         (eng.tenant_id, abdul)).fetchone()

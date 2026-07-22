@@ -1,0 +1,309 @@
+"""One extraction-normalization boundary (Phase 4 / ARCH-1).
+
+`normalize_extraction` is the single hygiene funnel between an extractor's typed
+output and the graph, reached by every extractor and every write path via
+`Engine._extract` — the read-path twin of invariant 11's `date_anchors`: model
+output never reaches append-only storage unfiltered.
+
+Each case reconstructs the exact 2026-07-19 Telegram trace failure:
+  B1  the model emitted "Arjun's daughter" as a TOP-LEVEL entity, so it was
+      created with alias tokens and then rivalled every later "Arjun".
+  B5  "surgery for his knee next." (a dangling "next") gained an invented
+      @2026-07-20 — permanent in an append-only graph.
+  B7  "everyone calls the photographer sahal 'shootu'" stored the nickname as
+      fact text, so "shootu" resolved to nobody.
+  B11 "met another Sahal" persisted its novelty marker verbatim.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+
+import pytest
+
+from relation_os import er
+from relation_os.answer import Synthesizer
+from relation_os.extract import (EdgeOut, EntityOut, Extraction, FactOut,
+                                 FactParticipantOut, normalize_extraction)
+from relation_os.llm import LLMClient
+from relation_os.llm_extract import LLMExtractor, PROMPT
+from tests.conftest import make_engine
+
+
+class QueueExtractor:
+    """Deterministic LLM stand-in: pre-set extractions in order. Two-arg extract
+    so Engine._extract calls it exactly as it calls the real LLMExtractor when
+    the tenant timezone is server-local — normalize_extraction still runs."""
+
+    def __init__(self, *extractions: Extraction):
+        self._queue = iter(extractions)
+
+    def extract(self, transcript, note_ts):
+        return copy.deepcopy(next(self._queue))
+
+
+class MapExtractor:
+    """Transcript-keyed stand-in — robust to a note being re-extracted (the
+    reference-select path re-extracts its parked transcript outside the lock)."""
+
+    def __init__(self, mapping: dict[str, Extraction]):
+        self.mapping = mapping
+
+    def extract(self, transcript, note_ts):
+        for key, ext in self.mapping.items():
+            if key in transcript:
+                return copy.deepcopy(ext)
+        return Extraction()
+
+
+def _one(con, sql, *params):
+    row = con.execute(sql, params).fetchone()
+    return row[0] if row else None
+
+
+def _mock_llm(engine_extractor, payload: dict):
+    engine_extractor._call = lambda _p: json.dumps(payload)
+
+
+# --------------------------------------------------------------------------- #
+# B1 — a role-phrase entity is a REFERENCE, never a node with alias tokens
+# --------------------------------------------------------------------------- #
+
+# The trace's note-3 shape: the model wrongly listed "Arjun's daughter" among
+# top-level entities (not only in the fact/edge).
+_B1_NOTE = Extraction(
+    entities=[EntityOut("Arjun"), EntityOut("Arjun's daughter")],
+    facts=[FactOut("Arjun's daughter", "got into med school", "hea")],
+    edges=[EdgeOut("Arjun", "parent", "Arjun's daughter")],
+)
+
+
+def test_b1_role_phrase_entity_never_mints_a_blocking_node():
+    eng = make_engine(extractor=QueueExtractor(_B1_NOTE))
+    con, tid = eng.con, eng.tenant_id
+
+    held = eng.defer_or_ingest("Met Arjun, his daughter got into med school")
+    assert held["pending_reference"] is None       # nothing to ask; note ingests
+
+    arjun = _one(con, "SELECT id FROM entity WHERE tenant_id=? AND canonical_name=?",
+                 tid, "Arjun")
+    assert arjun is not None
+    # Exactly one child of Arjun, an anonymous node — the med-school fact lands
+    # on her, not on Arjun.
+    kids = [r["id"] for r in con.execute(
+        "SELECT entity_b AS id FROM edge WHERE tenant_id=? AND entity_a=? "
+        "AND relation='parent' AND status='active'", (tid, arjun))]
+    assert len(kids) == 1 and kids[0] != arjun
+    assert _one(con, "SELECT entity_id FROM fact WHERE tenant_id=? AND text=?",
+                tid, "got into med school") == kids[0]
+
+    # The crux: the descriptor never enters blocking. No alias row, no alias
+    # token carries the base's name ('arjun') — that token is what made every
+    # later "Arjun" ambiguous in the live bug.
+    assert _one(con, "SELECT COUNT(*) FROM alias WHERE tenant_id=? "
+                "AND lower(name)=lower(?)", tid, "Arjun's daughter") == 0
+    assert _one(con, "SELECT COUNT(*) FROM alias_token WHERE tenant_id=? "
+                "AND entity_id=? AND token IN ('arjun','daughter')", tid, kids[0]) == 0
+
+    # Synthesis resolves "who is arjun" to the one real Arjun only.
+    s = Synthesizer(eng, LLMClient(provider="groq", api_key="x"))
+    assert [pid for pid, _ in s.detect_people("who is arjun")] == [arjun]
+
+
+def test_b1_second_namesake_slate_holds_only_the_two_real_arjuns():
+    """The daughter never joins a 'Which Arjun?' slate — she has no name token."""
+    eng = make_engine(extractor=MapExtractor({
+        "daughter": _B1_NOTE,
+        "gym": Extraction(entities=[EntityOut("Arjun", is_new=True)],
+                          facts=[FactOut("Arjun", "trains at the gym", "int")]),
+        "called me": Extraction(entities=[EntityOut("Arjun")],
+                                facts=[FactOut("Arjun", "called me", "evt")]),
+    }))
+    con, tid = eng.con, eng.tenant_id
+
+    eng.defer_or_ingest("Met Arjun, his daughter got into med school")
+    arjun1 = _one(con, "SELECT id FROM entity WHERE tenant_id=? AND canonical_name=?",
+                  tid, "Arjun")
+
+    # Introduce a genuinely different Arjun; "someone else" creates him.
+    held = eng.defer_or_ingest("Met another Arjun at the gym")
+    assert held["pending_reference"] is not None
+    eng.select_reference(held["pending_reference"].id, candidate_id=None)
+    arjuns = {r["id"] for r in con.execute(
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name='Arjun'", (tid,))}
+    assert len(arjuns) == 2
+
+    # A bare "Arjun" now collides — the slate is exactly the two real Arjuns.
+    held = eng.defer_or_ingest("Arjun called me")
+    pending = held["pending_reference"]
+    assert pending is not None and pending.reference == "Arjun"
+    assert set(pending.candidate_ids) == arjuns
+
+
+# --------------------------------------------------------------------------- #
+# B5 — a future event_date the transcript licenses no phrase for is dropped
+# --------------------------------------------------------------------------- #
+
+def _freeze(monkeypatch, y, m, d):
+    epoch = _dt.datetime(y, m, d, 12, 0).timestamp()   # local noon => that date
+    monkeypatch.setattr("relation_os.engine.now", lambda: epoch)
+    return epoch
+
+
+def test_b5_dangling_next_date_is_dropped_licensed_today_kept(monkeypatch):
+    _freeze(monkeypatch, 2026, 7, 19)
+    ex = LLMExtractor(provider="groq", api_key="x")
+    _mock_llm(ex, {
+        "entities": [{"mention": "Arjun", "kind": "person"}],
+        "facts": [
+            {"person": "Arjun", "text": "met at the gym", "category": "evt",
+             "event_date": "2026-07-19", "event_time": None, "recurrence": None},
+            {"person": "Arjun", "text": "has knee surgery", "category": "hea",
+             "event_date": "2026-07-20", "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    eng = make_engine(extractor=ex)
+    eng.ingest("Met arjun today, surgery for his knee next.")
+
+    con, tid = eng.con, eng.tenant_id
+    assert _one(con, "SELECT event_date FROM fact WHERE tenant_id=? AND text=?",
+                tid, "met at the gym") == "2026-07-19"          # "today" licenses it
+    assert _one(con, "SELECT event_date FROM fact WHERE tenant_id=? AND text=?",
+                tid, "has knee surgery") is None                # dangling "next" -> NULL
+
+
+def test_b5_explicit_and_relative_forms_are_kept(monkeypatch):
+    _freeze(monkeypatch, 2026, 7, 19)
+    ex = LLMExtractor(provider="groq", api_key="x")
+    _mock_llm(ex, {
+        "entities": [{"mention": "Meera", "kind": "person"}],
+        "facts": [
+            {"person": "Meera", "text": "birthday", "category": "fam",
+             "event_date": "2026-08-03", "event_time": None, "recurrence": "yearly"},
+            {"person": "Meera", "text": "flight out", "category": "evt",
+             "event_date": "2026-07-24", "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    eng = make_engine(extractor=ex)
+    eng.ingest("Meera's birthday is august 3, and she flies out next friday")
+
+    con, tid = eng.con, eng.tenant_id
+    assert _one(con, "SELECT event_date FROM fact WHERE tenant_id=? AND text=?",
+                tid, "birthday") == "2026-08-03"                # month+day: explicit
+    assert _one(con, "SELECT event_date FROM fact WHERE tenant_id=? AND text=?",
+                tid, "flight out") == "2026-07-24"              # "next friday" resolves
+
+
+# --------------------------------------------------------------------------- #
+# B7 — a quoted nickname the model dropped is recovered into aliases
+# --------------------------------------------------------------------------- #
+
+def test_b7_quoted_nickname_backstop_resolves():
+    ex = LLMExtractor(provider="groq", api_key="x")
+    _mock_llm(ex, {
+        "entities": [{"mention": "Sahal", "kind": "person", "aliases": []}],
+        "facts": [{"person": "Sahal", "text": "is a photographer", "category": "wrk",
+                   "event_date": None, "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    eng = make_engine(extractor=ex)
+    eng.ingest("everyone calls the photographer sahal 'shootu'")
+
+    con, tid = eng.con, eng.tenant_id
+    sahal = _one(con, "SELECT id FROM entity WHERE tenant_id=? AND canonical_name=?",
+                 tid, "Sahal")
+    r = er.resolve(con, "shootu", "shootu called me", "person", tid,
+                   embedder=eng.embedder)
+    assert r.decision in ("match", "confirm") and r.entity_id == sahal
+
+
+# --------------------------------------------------------------------------- #
+# B11 — the "another X" novelty marker never persists verbatim
+# --------------------------------------------------------------------------- #
+
+def test_b11_novelty_marker_stripped_from_name_and_text():
+    ex = LLMExtractor(provider="groq", api_key="x")
+    _mock_llm(ex, {
+        "entities": [{"mention": "Sahal", "kind": "person", "new": True}],
+        "facts": [{"person": "another Sahal",
+                   "text": "another Sahal is a personal trainer now",
+                   "category": "wrk", "event_date": None,
+                   "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    eng = make_engine(extractor=ex)
+    eng.ingest("met another Sahal, a personal trainer now")
+
+    con, tid = eng.con, eng.tenant_id
+    # No node/alias literally carries the marker.
+    assert _one(con, "SELECT COUNT(*) FROM entity WHERE tenant_id=? "
+                "AND lower(canonical_name) LIKE 'another %'", tid) == 0
+    # The fact attaches to the clean Sahal, and its text lost the marker.
+    sahal = _one(con, "SELECT id FROM entity WHERE tenant_id=? AND canonical_name=?",
+                 tid, "Sahal")
+    row = con.execute("SELECT entity_id, text FROM fact WHERE tenant_id=?",
+                      (tid,)).fetchone()
+    assert row["entity_id"] == sahal
+    assert row["text"] == "Sahal is a personal trainer now"
+
+
+def test_b11_is_new_parking_behavior_is_unchanged():
+    """Control: the marker cleanup does not touch is_new parking — a second
+    same-named person still asks rather than silently binding."""
+    ex = LLMExtractor(provider="groq", api_key="x")
+    eng = make_engine(extractor=ex)
+    _mock_llm(ex, {
+        "entities": [{"mention": "Sahal", "kind": "person"}],
+        "facts": [{"person": "Sahal", "text": "is a photographer", "category": "wrk",
+                   "event_date": None, "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    eng.ingest("Sahal is a photographer")
+
+    _mock_llm(ex, {
+        "entities": [{"mention": "Sahal", "kind": "person", "new": True}],
+        "facts": [{"person": "another Sahal", "text": "another Sahal trains people",
+                   "category": "wrk", "event_date": None,
+                   "event_time": None, "recurrence": None}],
+        "open_loops": [], "edges": [], "contacts": [], "gifts": []})
+    held = eng.defer_or_ingest("met another Sahal who trains people")
+    pending = held["pending_reference"]
+    assert pending is not None and pending.suspected_new
+    assert pending.reference == "Sahal"
+
+
+# --------------------------------------------------------------------------- #
+# Contract — normalize_extraction is pure and idempotent
+# --------------------------------------------------------------------------- #
+
+def test_normalize_extraction_is_pure_and_idempotent():
+    ts = _dt.datetime(2026, 7, 19, 12, 0).timestamp()
+    raw = Extraction(
+        entities=[EntityOut("Arjun"), EntityOut("Sahal"),
+                  EntityOut("Arjun's daughter")],
+        aliases={"Arjun's daughter": ["Nisha"]},
+        facts=[
+            FactOut("another Sahal", "another Sahal has knee surgery", "hea",
+                    event_date="2026-07-25",
+                    participants=[FactParticipantOut("another Meera")]),
+            FactOut("Arjun's daughter", "got into med school", "hea")],
+        edges=[EdgeOut("Arjun", "parent", "Arjun's daughter")],
+    )
+    transcript = "met another Sahal, surgery next.  everyone calls sahal 'shootu'"
+
+    once = normalize_extraction(copy.deepcopy(raw), transcript, ts)
+    twice = normalize_extraction(copy.deepcopy(once), transcript, ts)
+    assert once == twice                                   # idempotent
+
+    # And it actually normalized: role phrase demoted, marker gone, unlicensed
+    # future date dropped, quoted nickname recovered.
+    assert [e.mention for e in once.entities] == ["Arjun", "Sahal"]
+    assert once.facts[0].person == "Sahal"
+    assert once.facts[0].text == "Sahal has knee surgery"
+    assert once.facts[0].participants[0].person == "Meera"
+    assert once.facts[0].event_date is None
+    assert "shootu" in once.aliases.get("Sahal", [])
+
+
+# --------------------------------------------------------------------------- #
+# B8 (prompt half) — present-tense activity is savable, not small talk
+# --------------------------------------------------------------------------- #
+
+def test_b8_prompt_marks_present_tense_activity_as_savable():
+    assert "heading into shopping now" in PROMPT

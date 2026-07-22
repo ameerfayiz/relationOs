@@ -4,6 +4,25 @@ Working, tested implementation of the design doc's pipeline. Pure Python,
 one dependency (`jellyfish`), single SQLite file. This is the engine you
 port to Kotlin for the Android/Wear app — every module maps 1:1.
 
+## Why not a RAG agent?
+
+A typical RAG agent chunks notes, embeds them, retrieves top-k, and lets the
+model answer. That works for documents. It fails for a personal relationship
+graph — and those failures are exactly what relationOs is built to prevent.
+
+| Where a RAG agent fails | What relationOs does instead |
+|---|---|
+| Soft-matches names → silent wrong merges ("Arjoon" ≈ Arjun at 0.65) | Gray-zone ER: ask before merge; never invent a person for an ambiguous mention |
+| Treats `Ma Clg Keerthana` as one opaque string | Token-level evidence: labels vs names measured from *your* corpus |
+| Model "walks" the graph and invents paths | Deterministic BFS (`paths` / `edges_within`); LLM only phrases the result |
+| Chunks have no typed identity or edge direction | Typed entities + relations; "A parent B" is structure, not prose |
+| No reliable "why do you think that?" | Append-only facts with `source_note_id`; corrections supersede, never rewrite |
+| Unbounded context → essay answers | Token-lean slice (≤3 people) + briefing hard-cap of 3 |
+| Agent owns the loop; retrieval is opaque | Hybrid retrieve (FTS + cosine) feeds a grounded synthesizer that must not invent |
+
+relationOs still uses retrieval and an LLM — for extraction and phrasing.
+The engine owns identity, provenance, and graph truth. The model never does.
+
 ## Run
 
 ```bash
@@ -62,7 +81,7 @@ loop resolution, slice format — is the production algorithm, not a mock.
 
 ## Non-obvious behaviors the tests pin down
 
-- Gray-zone (0.55–0.90) never auto-merges; `merge_person` is user-triggered.
+- Gray-zone (0.55–0.90) never auto-merges; `merge_entity` is user-triggered.
 - Resolved loops drop out of briefings but stay in the graph (provenance).
 - Recency term is exactly 0.5 at 45 days (`test_recency_decay`).
 - Briefings hard-cap at 3.

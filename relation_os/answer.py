@@ -11,23 +11,29 @@ whole graph. Answers must be grounded: the prompt forbids inventing facts.
 """
 from __future__ import annotations
 
+import json
+import math
 import re
-import time
+from dataclasses import dataclass
 
 import jellyfish
 
-from .cli import event_suffix, render_path, shared_participants_suffix, slice_person_id
+from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
 from .engine import Engine
-from .extract import RELATIONS, mentions_self
+from .extract import RELATIONS, DateWindow, date_label, find_window, mentions_self
 from .llm import LLMClient
 
 PROMPT = """You are relationOs: a private memory of facts they \
 have saved about people they know.
 
-Today's date: {date}
+Now: {now}
 
-Facts (line format: F<id> P<person_id> <yymmdd saved> <category> <text> \
-[@event-date] [!yearly = repeats every year, e.g. birthdays] [!loop = open \
+Facts (line format: F<id> P<entity_id> <yymmdd hh:mm saved> <category> <text> \
+(<…ago> = how long since saved, precomputed) [@event-date (Ddd D Mon) — the \
+event's calendar day with its weekday, precomputed] \
+[(in 3w)/(5d ago) after a dated line = distance to that event, precomputed \
+— copy these, never compute your own] \
+[!yearly = repeats every year, e.g. birthdays] [!loop = open \
 follow-up]; categories: fam=family wrk=work hea=health int=interest \
 pre=preference evt=event. A fact may end in "| shared with:P<id>(name)" \
 to name other participants in the same claim/event; it belongs equally to \
@@ -43,10 +49,31 @@ are contact details the user was given. G lines are the gift log — \
 
 {context}
 
-Question: {question}
+{history}Question: {question}
 
 Rules:
 - Ground every claim in the facts above; never invent details.
+- The saved stamp (yymmdd hh:mm) is when the user told you a thing, in their
+  local time — not when it happened (@event-date is that). Use it to order
+  same-day facts and to say when something was saved ("this morning at 10:29").
+- Never compute a time, date, or duration: the Now header and each line's
+  (…ago) age are precomputed — copy the listed value. For "how long ago" read
+  the fact's (…ago); for the current time or date read the Now header.
+- Never derive a weekday from a yyyy-mm-dd date — that is date arithmetic too.
+  When naming the day of an event, copy the (Ddd D Mon) label printed beside
+  its @date ("Fri 24 Jul" -> "Friday, July 24th"). No label, no weekday.
+- "# dated within …" lines are events HAPPENING in that period; "# saved
+  within …" lines were merely recorded then. Answer questions about upcoming/
+  planned/scheduled things only from dated lines; answer "what did I tell
+  you"-style questions from saved lines. Never present a saved-line as an
+  event occurring in the period.
+- Day-parts are judged by the clock, not guessed:
+  Morning = before 12:00, afternoon = 12:00-17:00, evening = after 17:00
+  (so a 13:16 stamp is afternoon, never "this morning").
+- Lines under "Recent conversation", when present, are the exchange this
+  question continues. Use them only to work out what a short follow-up
+  ("how do you know?", "and her?") refers to; answer the final Question,
+  grounded in the facts above — never re-answer an earlier one.
 - Reason across facts when useful (interests + upcoming events + family).
 - For "how many" or "who" questions, silently enumerate every unique matching
   person from all relevant E lines before answering; do not stop at the first
@@ -58,18 +85,51 @@ Rules:
   names when the question asks how many siblings the user has.
 - Do not apply that sibling-chain rule to unrelated relationship types; only
   infer connections explicitly supported by the displayed E/PATH lines.
+- When two or more people above share the same name (distinct P-ids, one
+  canonical name), never leave a mention bare: tell them apart in prose by each
+  one's most telling fact ("Arjun — the one with the knee surgery"), so the
+  reader knows which one you mean.
 - Answer in 1-2 short sentences. Lead with the answer itself.
 - Speak plainly, as a friend recalling something. The line format is internal
-  scaffolding: never mention fact ids, person ids, categories, or when a fact
-  was saved, and never say "the facts"/"the records"/"it is noted that".
+  scaffolding: never mention fact ids, person ids, categories, or raw stamp
+  tokens, and never say "the facts"/"the records"/"it is noted that".
 - No preamble ("Based on..."), no restating the question, no markdown.
 - If you don't know, say so in one sentence and stop. Do not pad, and do not
   explain what you do have unless it actually bears on the question.
 
 Answer:"""
 
-MAX_PEOPLE = 3          # cap context: at most 3 slices per question
+# Cap context at 3 slices per question — the ≤3-person contract (CLAUDE.md /
+# §11). detect_people ranks by evidence bits, so truncation keeps the most
+# informative anchors, and graph expansion (edges_within) re-derives a group's
+# members from one hub anchor — an event node IS its roster (invariant 10), so
+# anchoring ten attendees individually bought nothing but token burn.
+MAX_PEOPLE = 3
+WINDOW_TOP_K = 12       # facts a date window may pull into the context
+# ...of which at most this many from the told arm (saved-then, not
+# happening-then): an active journal saves far more than it schedules, and
+# the saved block must never crowd the dated block out of the budget.
+WINDOW_TOLD_K = 6
+# A matched alias token must carry this fraction of the evidence the corpus can
+# support (er.Evidence.cap) to count as naming someone. Below it the token is a
+# label — 'ma', 'clg', 'ins' — shared by dozens of contacts: a category, not a
+# person. A FRACTION, not an absolute: cap scales with corpus size, and an
+# absolute floor would silently detect nobody in a small graph.
+DETECT_BITS_FRAC = 0.3
+# ...and no filter at all below this, because you cannot identify a label
+# without a corpus to identify it against. In a 2-person graph both named Arjun,
+# 'arjun' is in 100% of names and would score 0 bits — worthless by frequency,
+# yet the only name there is.
+LABEL_MIN_CORPUS = 20
 GLOBAL_TOP_K = 8        # fallback context size when no person detected
+AUGMENT_TOP_K = 4       # content-RRF lines added to a person/place-anchored context
+# Conversational working memory: a follow-up window, not a transcript. A short
+# deictic question ("how do you know?", "and her?") is answerable only against
+# the previous exchange; an hour later it is a new conversation. Small and
+# capped — the history block must never crowd facts out of the token budget.
+MAX_TURNS = 3
+TURN_TTL_S = 30 * 60
+TURN_ANSWER_CHARS = 240      # truncate long answers inside the history block
 # Deep enough for "how can A connect with B" through multi-hop colleague/
 # spouse/org chains; BFS stays trivial at CRM scale (invariant 8).
 PATH_DEPTH = 8
@@ -97,6 +157,94 @@ _GRAPH_QUERY_TERMS = _CONNECTION_TERMS | {
 } | {canon for canon in RELATIONS if "_" not in canon}
 
 
+def _fact_line(eng: Engine, r) -> str:
+    """One retrieved fact in the name-keyed line shape: saved stamp + a
+    precomputed (…ago) age.
+
+    The stamp (created_at, tenant tz) is what orders same-day facts and
+    answers "when did I tell you" — it was always stored, never serialized,
+    so the model literally could not sequence "reached mall" 10:29 against
+    "going for shopping" 10:31. The trailing (…ago) is the same created_at as
+    an elapsed-time bucket, so a "how long ago" answer copies a value rather
+    than subtracting two clocks (invariant 11 on the read path)."""
+    return (f"F{r['id']} [{r['canonical_name']}] "
+            f"{eng.local_stamp(r['created_at'])} {r['category']} {r['text']} "
+            f"({eng.age_phrase(r['created_at'])})")
+
+
+@dataclass(frozen=True)
+class QueryScope:
+    """What a question resolved to — the read path's typed contract between
+    understanding and context assembly, the synthesis twin of `Extraction`.
+
+    A question addresses orthogonal axes: WHO (resolved entity ids, never
+    names — invariant 12), WHEN (a DateWindow from the shared calendar,
+    never model arithmetic — invariant 11), and the structural flags that
+    stay derivable from the text. Before this existed, "is it a follow-up?"
+    was answered by what the question LACKED (no names, no self-word), so
+    "Anything coming up next month?" — which resolves a window and nothing
+    else — inherited a previous roster answer's ten anchors and dumped the
+    whole graph into the prompt. A scope that resolves ANY axis is
+    self-anchored; only a scope empty on every axis inherits.
+
+    Serialized (to_json) onto the conversation_turn it answered, so a
+    follow-up inherits the ids actually reasoned about — never a
+    re-detection over the answer's prose."""
+    entities: tuple[tuple[int, str], ...] = ()
+    window: DateWindow | None = None
+    inherited: bool = False
+
+    def as_dict(self) -> dict:
+        return {"entities": [[pid, nm] for pid, nm in self.entities],
+                "window": list(self.window) if self.window else None,
+                "inherited": self.inherited}
+
+    def to_json(self) -> str:
+        return json.dumps(self.as_dict())
+
+    @staticmethod
+    def parse(raw) -> "QueryScope | None":
+        """Stored-scope JSON -> QueryScope, or None on anything malformed —
+        a corrupt session row must degrade to prose fallback, never crash a
+        question."""
+        try:
+            d = json.loads(raw)
+            ents = tuple((int(p), str(n)) for p, n in (d.get("entities") or []))
+            w = d.get("window")
+            return QueryScope(
+                ents, DateWindow(str(w[0]), str(w[1])) if w else None)
+        except Exception:                                      # noqa: BLE001
+            return None
+
+
+@dataclass
+class PreparedAnswer:
+    """Phase 1 of synthesis (every DB read, no LLM call) — the synthesis twin
+    of Engine.prepare_note/PreparedNote. The server runs prepare() under the
+    lock, the LLM call outside it, and record_turn under it again
+    (invariant 16: the lock guards SQLite only, never network I/O)."""
+    question: str
+    people: list[tuple[int, str]]
+    context: str
+    history: str
+    prompt: str
+    scope: QueryScope = QueryScope()
+
+
+def _render_history(turns) -> str:
+    """Recent turns as a compact prompt block; '' when there are none."""
+    if not turns:
+        return ""
+    lines = []
+    for t in turns:
+        a = t["answer"]
+        if len(a) > TURN_ANSWER_CHARS:
+            a = a[:TURN_ANSWER_CHARS] + "…"
+        lines.append(f"user: {t['question']}\nyou: {a}")
+    return ("Recent conversation (the exchange this question continues):\n"
+            + "\n".join(lines) + "\n\n")
+
+
 def _is_graph_question(question: str) -> bool:
     """Whether a question needs relationship traversal rather than a self-fact
     scope. A first-person question whose answer is an edge ('who is my
@@ -115,31 +263,49 @@ class Synthesizer:
 
     # ---- person detection ----
     def detect_people(self, question: str) -> list[tuple[int, str]]:
-        """(person_id, canonical_name) for people mentioned in the question.
+        """(entity_id, canonical_name) for people mentioned in the question.
 
         Ids, not names: names are not unique (duplicate people awaiting a merge
         share one), so slicing by name would re-resolve to one arbitrary
         fragment and silently drop the others.
 
-        Word-level match against the alias table: exact (case-insensitive),
-        JW >= 0.93, or JW >= 0.85 combined with a phonetic match
-        ('arjoon' -> Arjun: JW 0.88 + Metaphone ARJN==ARJN)."""
-        from .er import phonetic_key
-        words = {w.strip("?,.!'\"").lower() for w in question.split() if len(w) > 2}
-        hits: dict[int, str] = {}
+        Token-level, weighed by information content — the same bit evidence ER
+        blocks on (§5), for the same reason. Comparing a question word against
+        the WHOLE alias string cannot see the name inside a label: JW("ma clg
+        keerthana", "keerthana") is far under any cutoff and the first-token key
+        is 'M', so "who is Keerthana" found nobody at all. Matching per token
+        fixes that; weighing by `agree_bits` stops the label tokens ('ma', 'clg')
+        from dragging in all 20 classmates. Ranked, because MAX_PEOPLE truncates
+        and the most informative match should survive, not an arbitrary one.
+        """
+        from . import er
+        words = [w.strip("?,.!'\"").lower() for w in question.split() if len(w) > 2]
+        words = [w for w in words if w]
+        if not words:
+            return []
+        ev = er.Evidence.for_tenant(self.eng.con, self.eng.tenant_id)
+        floor = (DETECT_BITS_FRAC * ev.cap
+                 if ev.n >= LABEL_MIN_CORPUS else -math.inf)
+        scored: dict[int, tuple[float, str]] = {}
         for r in self.eng.con.execute(
-                "SELECT a.person_id, a.name, a.phonetic_key, p.canonical_name "
-                "FROM alias a JOIN person p ON p.id = a.person_id "
-                "WHERE a.tenant_id=? AND p.kind != 'self'",
+                "SELECT t.entity_id, t.token, t.key, p.canonical_name "
+                "FROM alias_token t JOIN entity p ON p.id = t.entity_id "
+                "WHERE t.tenant_id=? AND p.kind != 'self'",
                 (self.eng.tenant_id,)):
-            alias = r["name"].lower()
-            def near(w: str) -> bool:
-                jw = jellyfish.jaro_winkler_similarity(alias, w)
-                return jw >= 0.93 or (jw >= 0.85
-                                      and phonetic_key(w) == r["phonetic_key"])
-            if alias in words or any(near(w) for w in words):
-                hits[r["person_id"]] = r["canonical_name"]
-        return list(hits.items())[:MAX_PEOPLE]
+            tok = r["token"]
+            for w in words:
+                jw = jellyfish.jaro_winkler_similarity(tok, w)
+                if not (tok == w or jw >= 0.93
+                        or (jw >= 0.85 and er.token_key(w) == r["key"])):
+                    continue
+                bits = ev.agree_bits(tok)
+                if bits < floor:
+                    continue                 # a label is not a mention of anyone
+                prev = scored.get(r["entity_id"])
+                if prev is None or bits > prev[0]:
+                    scored[r["entity_id"]] = (bits, r["canonical_name"])
+        best = sorted(scored.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        return [(pid, nm) for pid, (_, nm) in best[:MAX_PEOPLE]]
 
     # ---- context assembly ----
     def _same_moment(self, people_slices: str, pids: list[int]) -> str:
@@ -157,9 +323,9 @@ class Synthesizer:
             r["source_note_id"]
             for r in self.eng.con.execute(
                 f"SELECT source_note_id FROM fact "
-                f"WHERE tenant_id=? AND (person_id IN ({ph}) OR EXISTS ("
+                f"WHERE tenant_id=? AND (entity_id IN ({ph}) OR EXISTS ("
                 f"SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=fact.tenant_id "
-                f"AND fp.fact_id=fact.id AND fp.person_id IN ({ph}))) "
+                f"AND fp.fact_id=fact.id AND fp.entity_id IN ({ph}))) "
                 f"AND status='active' AND source_note_id IS NOT NULL",
                 (tid, *pids, *pids))
         }
@@ -169,7 +335,7 @@ class Synthesizer:
                 f"SELECT source_note_id FROM edge "
                 f"WHERE tenant_id=? AND status='active' "
                 f"AND source_note_id IS NOT NULL "
-                f"AND (person_a IN ({ph}) OR person_b IN ({ph}))",
+                f"AND (entity_a IN ({ph}) OR entity_b IN ({ph}))",
                 (tid, *pids, *pids))
         }
         if not note_ids:
@@ -177,84 +343,220 @@ class Synthesizer:
         nh = ",".join("?" * len(note_ids))
         rows = self.eng.con.execute(
             f"SELECT DISTINCT f.id, f.category, f.text, f.event_date, "
-            f"f.event_time, p.canonical_name FROM fact f "
-            f"JOIN person p ON p.id = f.person_id "
+            f"f.event_time, f.created_at, p.canonical_name FROM fact f "
+            f"JOIN entity p ON p.id = f.entity_id "
             f"WHERE f.tenant_id=? AND f.status='active' "
             f"AND f.source_note_id IN ({nh}) "
-            f"AND f.person_id NOT IN ({ph}) "
+            f"AND f.entity_id NOT IN ({ph}) "
             f"LIMIT 10",
             (tid, *note_ids, *pids)).fetchall()
-        lines = [f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
+        lines = [_fact_line(self.eng, r)
                  + event_suffix(r) + shared_participants_suffix(self.eng, r["id"])
                  for r in rows
                  if f"F{r['id']} " not in people_slices]
         return ("\n# recorded in the same note (same moment):\n"
                 + "\n".join(lines)) if lines else ""
 
-    def _graph_lines(self, pids: list[int], already: str) -> str:
+    def _graph_lines(self, pids: list[int], already: str,
+                     traversal: bool) -> str:
         """Traversal context: edge neighborhood of every detected entity, plus
-        connection chains from SELF to each — and, when ≥2 people are named,
-        the chain *between* them. That is what answers 'how can Davis connect
-        with Mathew': deterministic BFS, the LLM only phrases the PATH line."""
+        connection chains from SELF to each — and, when the question is ABOUT
+        connections ('how can Davis connect with Mathew'), the chain *between*
+        each pair. Deterministic BFS, the LLM only phrases the PATH line.
+
+        The pairwise block is gated on `traversal`: a connection chain answers
+        a connection question and nothing else, and ungated it emitted
+        O(n²)·paths lines for ANY multi-anchor question — the PATH avalanche
+        in the 'anything coming up next month?' trace."""
         lines: list[str] = []
         for e in self.eng.edges_within(
                 pids, depth=NEIGHBORHOOD_DEPTH, cap=NEIGHBORHOOD_CAP):
-            line = (f"E P{e['person_a']}({e['na']}) {e['relation']} "
-                    f"P{e['person_b']}({e['nb']})")
+            line = (f"E P{e['entity_a']}({e['na']}) {e['relation']} "
+                    f"P{e['entity_b']}({e['nb']})")
             if line not in already and line not in lines:
                 lines.append(line)
         for pid in pids:
             for path in self.eng.paths(self.eng.self_id, pid,
                                        max_depth=PATH_DEPTH):
                 lines.append(render_path(self.eng.con, path))
-        for i, a in enumerate(pids):
-            for b in pids[i + 1:]:
-                for path in self.eng.paths(a, b, max_depth=PATH_DEPTH):
-                    lines.append(render_path(self.eng.con, path, start_id=a))
+        if traversal:
+            for i, a in enumerate(pids):
+                for b in pids[i + 1:]:
+                    for path in self.eng.paths(a, b, max_depth=PATH_DEPTH):
+                        lines.append(render_path(self.eng.con, path, start_id=a))
         return ("\n# graph neighborhood and connection chains:\n"
                 + "\n".join(lines)) if lines else ""
 
-    def context(self, question: str, people: list[tuple[int, str]]) -> str:
-        if people:
+    def _window_lines(self, window: DateWindow, pids: list[int],
+                      already: str) -> str:
+        """Facts the asked date window selects (Engine.facts_in_window) —
+        the WHEN axis of the context, what actually answers 'anything coming
+        up next month?'. Before it, a date-scoped question had no retrieval
+        instrument at all: the answer surfaced only if the phrasing ('next
+        month') happened to survive verbatim into a fact's text for BM25 to
+        stumble on.
+
+        TWO labeled blocks, never one flat list — the two clocks the store
+        keeps (event_date = happens-then, created_at = told-then, the
+        local_stamp distinction carried into the context). Which clock a
+        question means ('anything coming up' vs 'what did I tell you') is the
+        question's INTENT, and the model is the system's intent reader — but
+        it can only select correctly if the arms stay distinguishable, so the
+        labels are the mechanism and a PROMPT rule the pinned contract (the
+        same division of labor as PATH lines: deterministic code proposes
+        labeled data, the model selects). Detecting direction here by phrase
+        ('coming up', 'upcoming') would be a hardcode — one phrasing, one
+        locale (see er.py's stopword lesson) — and clipping the window on it
+        would silently hide data instead of labeling it. Dated lines end in a
+        precomputed distance ('(in 3w)'; yearly occurrences also carry their
+        occurrence-year calendar label, since the stored year's weekday is
+        wrong) for the model to copy, never compute (invariant 11)."""
+        dated: list[str] = []
+        saved: list[str] = []
+        for r, wd in self.eng.facts_in_window(
+                window.start, window.end, entity_ids=pids or None,
+                cap=WINDOW_TOP_K, told_cap=WINDOW_TOLD_K):
+            if f"F{r['id']} " in already:
+                continue
+            line = (_fact_line(self.eng, r) + event_suffix(r)
+                    + shared_participants_suffix(self.eng, r["id"])
+                    + (" !loop" if r["is_loop"] else ""))
+            if wd:
+                delta = self.eng.day_delta_phrase(wd)
+                if r["recurrence"] == "yearly":
+                    delta = f"{date_label(wd)}, {delta}"
+                dated.append(line + f" ({delta})")
+            else:
+                saved.append(line)
+        parts = []
+        if dated:
+            parts.append(f"\n# dated within {window.start}..{window.end} "
+                         f"(the event itself happens then):\n"
+                         + "\n".join(dated))
+        if saved:
+            parts.append(f"\n# saved within {window.start}..{window.end} "
+                         f"(recorded then; NOT events happening then):\n"
+                         + "\n".join(saved))
+        return "".join(parts)
+
+    def _augment(self, question: str, already: str) -> str:
+        """Content-RRF safety net for a person/place-anchored context (ARCH-4):
+        a fact present in the graph must be reachable from ANY anchor. A thin or
+        ORPHAN anchor — "beach" with no attended/located_in edge — otherwise
+        short-circuits the people-branch to "no information" even though FTS on
+        the question trivially finds the SELF fact that names the beach in its
+        text. Always-on (a conditional "only when thin" adds a mode the user
+        can't predict) and deduped by F-id, so a rich slice pays ~nothing. The
+        precise instruments stay precise: _same_moment is unchanged; this only
+        guarantees reachability."""
+        lines: list[str] = []
+        for r in self.eng.ask(question, top=GLOBAL_TOP_K):
+            if f"F{r['id']} " in already:
+                continue
+            lines.append(_fact_line(self.eng, r) + event_suffix(r)
+                         + (" !loop" if r["is_loop"] else ""))
+            if len(lines) >= AUGMENT_TOP_K:
+                break
+        return ("\n# also relevant:\n" + "\n".join(lines)) if lines else ""
+
+    def context(self, question: str, people: list[tuple[int, str]],
+                window: DateWindow | None = None) -> str:
+        """Assemble context from the resolved axes. Axes COMPOSE (AND), they
+        never compete: 'what's coming up for Arjun next month' is Arjun's
+        slice ∩ the window, which the old people-else-window-else-global
+        branching could not even represent."""
+        if people or window:
             pids = [pid for pid, _ in people]
-            slices = "\n\n".join(slice_person_id(self.eng, pid) for pid in pids)
-            return (slices + self._graph_lines(pids, slices)
-                    + self._same_moment(slices, pids))
+            ctx = ""
+            if people:
+                slices = "\n\n".join(
+                    slice_entity_id(self.eng, pid) for pid in pids)
+                ctx = (slices
+                       + self._graph_lines(pids, slices,
+                                           traversal=_is_graph_question(question))
+                       + self._same_moment(slices, pids))
+            if window:
+                ctx += self._window_lines(window, pids, ctx)
+            out = (ctx + self._augment(question, ctx)).lstrip("\n")
+            return out or "(no matching facts)"
         if mentions_self(question) and not _is_graph_question(question):
             # A first-person-only question should search the tenant's reserved
             # SELF node, not fall back to unrelated whole-graph retrieval.
             rows = self.eng.ask(question, top=GLOBAL_TOP_K,
-                                person_id=self.eng.self_id)
+                                entity_id=self.eng.self_id)
             return "\n".join(
-                f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
+                _fact_line(self.eng, r)
                 + event_suffix(r)
                 + (" !loop" if r["is_loop"] else "")
                 for r in rows) or "(no matching facts)"
         rows = self.eng.ask(question, top=GLOBAL_TOP_K)
         lines = [
-            f"F{r['id']} [{r['canonical_name']}] {r['category']} {r['text']}"
+            _fact_line(self.eng, r)
             + event_suffix(r)
             + (" !loop" if r["is_loop"] else "")
             for r in rows]
-        pids = {r["person_id"] for r in rows}
+        pids = {r["entity_id"] for r in rows}
         if pids:                          # relationships of retrieved people
             ph = ",".join("?" * len(pids))
             for e in self.eng.con.execute(
                     f"SELECT e.relation, pa.canonical_name na, pb.canonical_name nb "
-                    f"FROM edge e JOIN person pa ON pa.id=e.person_a "
-                    f"JOIN person pb ON pb.id=e.person_b "
+                    f"FROM edge e JOIN entity pa ON pa.id=e.entity_a "
+                    f"JOIN entity pb ON pb.id=e.entity_b "
                     f"WHERE e.tenant_id=? AND e.status='active' "
-                    f"AND (e.person_a IN ({ph}) OR e.person_b IN ({ph}))",
+                    f"AND (e.entity_a IN ({ph}) OR e.entity_b IN ({ph}))",
                     (self.eng.tenant_id, *pids, *pids)):
                 lines.append(f"E {e['na']} {e['relation']} {e['nb']}")
         return "\n".join(dict.fromkeys(lines)) or "(no matching facts)"
 
     # ---- the synthesis call ----
-    def answer(self, question: str) -> dict:
+    def prepare(self, question: str) -> PreparedAnswer:
+        """Phase 1: resolve the question to a QueryScope, then assemble
+        context and prompt — DB reads only.
+
+        A question that resolves ANY axis — a person, a date window, or the
+        user — is self-anchored and never consults history. Only a scope
+        empty on every axis is a conversational follow-up ("how do you
+        know?"), and it inherits the PREVIOUS turn's stored scope: the ids
+        actually reasoned about, not a re-detection over the answer's prose
+        (one roster reply used to mint ten anchors that way — an event hub
+        anchor re-derives its attendees through edges instead). A turn
+        stored without a scope (pre-migration, or one that anchored nothing)
+        falls back to deterministic detect_people over the exchange — no
+        rewrite LLM call: the antecedent of a conversational follow-up is
+        the last thing said (same principle as reattribution's "that")."""
+        today = self.eng.today_date()
         people = self.detect_people(question)
-        ctx = self.context(question, people)
-        prompt = PROMPT.format(date=time.strftime("%Y-%m-%d"),
-                               context=ctx, question=question)
-        return {"answer": self.client.complete(prompt, temperature=0.3),
-                "people": [name for _, name in people],
-                "context": ctx}
+        window = find_window(question, today)
+        turns = self.eng.recent_turns(limit=MAX_TURNS, max_age_s=TURN_TTL_S)
+        retrieval_q = question
+        inherited = False
+        if turns and not people and window is None \
+                and not mentions_self(question):
+            last = turns[-1]
+            stored = QueryScope.parse(last["scope"]) if last["scope"] else None
+            if stored and stored.entities:
+                people = list(stored.entities)
+            else:
+                people = self.detect_people(
+                    f"{last['question']} {last['answer']}")
+            if stored and stored.window:
+                window = stored.window
+            # fallback query expansion for content retrieval
+            retrieval_q = f"{last['question']} {last['answer']} {question}"
+            inherited = bool(people or window)
+        scope = QueryScope(tuple(people), window, inherited)
+        ctx = self.context(retrieval_q, people, window)
+        history = _render_history(turns)
+        now = self.eng.local_now().strftime("%Y-%m-%d %H:%M (%A)")
+        prompt = PROMPT.format(now=now, context=ctx, history=history,
+                               question=question)
+        return PreparedAnswer(question, people, ctx, history, prompt, scope)
+
+    def answer(self, question: str) -> dict:
+        prep = self.prepare(question)
+        text = self.client.complete(prep.prompt, temperature=0.3)
+        self.eng.record_turn(question, text, prep.scope.to_json())
+        return {"answer": text,
+                "people": [name for _, name in prep.people],
+                "context": prep.context,
+                "scope": prep.scope.as_dict()}

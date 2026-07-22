@@ -1,0 +1,122 @@
+"""Phase 4.1: proactive briefing push. The server computes what's coming due
+(dated facts + open loops, yearly by nearest occurrence, capped at 3 per person)
+and dedups per fact per local day; the bot renders and pushes."""
+import time
+from datetime import date, timedelta
+
+from fastapi.testclient import TestClient
+
+import relation_os.telegram_bot as tb
+from relation_os.config import Config
+from relation_os.server import create_app
+from tests.conftest import make_engine, tenant_headers
+
+
+def test_due_briefings_picks_upcoming_and_caps_at_three():
+    e = make_engine()
+    ts = time.time()
+    today = e.today_date(ts)
+
+    def at(days):
+        return (today + timedelta(days=days)).isoformat()
+
+    e.ingest(f"person: Arjun; hea: knee surgery @{at(2)}")     # due (<=3)
+    e.ingest(f"person: Arjun; evt: conference @{at(10)}")      # too far
+    e.ingest(f"person: Arjun; wrk: review @{at(1)}")
+    e.ingest(f"person: Arjun; int: gym @{at(0)}")              # today
+    e.ingest(f"person: Arjun; pre: dinner @{at(3)}")           # 4th due -> capped out
+
+    due = e.due_briefings(within_days=3, today=ts)
+    arjun = next(d for d in due if d["entity"] == "Arjun")
+    texts = [f["text"] for f in arjun["briefing"]]
+    assert len(arjun["briefing"]) == 3                         # invariant 4 hard cap
+    assert "conference" not in " ".join(texts)                 # 10 days out excluded
+    assert arjun["briefing"][0]["days_until"] == 0             # soonest first
+
+
+def test_due_briefings_yearly_uses_nearest_occurrence():
+    e = make_engine()
+    ts = time.time()
+    tomorrow = e.today_date(ts) + timedelta(days=1)
+    bday = f"2000-{tomorrow.month:02d}-{tomorrow.day:02d}"     # years ago, recurs yearly
+    e.ingest(f"person: Meera; fam: birthday @{bday} !yearly")
+    due = e.due_briefings(within_days=3, today=ts)
+    meera = next(d for d in due if d["entity"] == "Meera")
+    assert meera["briefing"][0]["days_until"] == 1             # nearest occurrence, not 25 years
+
+
+def test_mark_notified_is_idempotent_per_day():
+    e = make_engine()
+    e.ingest("person: Arjun; hea: surgery @2026-07-17")
+    fid = e.con.execute("SELECT id FROM fact").fetchone()["id"]
+    assert e.mark_notified(fid, "2026-07-16") is True          # first push
+    assert e.mark_notified(fid, "2026-07-16") is False         # deduped same day
+    assert e.mark_notified(fid, "2026-07-17") is True          # a new day resets
+
+
+def _seed_due(c, h):
+    due_date = (date.today() + timedelta(days=1)).isoformat()
+    c.post("/notes", json={"text": f"person: Arjun; hea: surgery @{due_date}"},
+           headers=h)
+
+
+def test_get_due_briefings_is_a_pure_read(tmp_path):
+    """The manual peek must never consume that day's proactive push."""
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    h = tenant_headers()
+    _seed_due(c, h)
+    first = c.get("/due-briefings", headers=h).json()["due"]
+    assert first and first[0]["entity"] == "Arjun"
+    assert first[0]["briefing"][0]["text"] == "surgery"
+    # repeatable: no recording, so the same read returns the same thing
+    assert c.get("/due-briefings", headers=h).json()["due"] == first
+    # and the push is still available afterwards
+    assert c.post("/due-briefings/claim", headers=h).json()["due"]
+
+
+def test_claim_due_briefings_dedups_within_a_day(tmp_path):
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    h = tenant_headers()
+    _seed_due(c, h)
+    first = c.post("/due-briefings/claim", headers=h).json()["due"]
+    assert first and first[0]["entity"] == "Arjun"
+    # a second claim the same day returns nothing (already notified)
+    assert c.post("/due-briefings/claim", headers=h).json()["due"] == []
+    # but the pure read still shows it
+    assert c.get("/due-briefings", headers=h).json()["due"]
+
+
+def test_bot_push_due_briefings_claims_and_sends(monkeypatch):
+    sent, calls = [], []
+
+    def fake_http(method, url, payload=None, headers=None):
+        calls.append((method, url))
+        return {"due": [{"entity_id": 1, "entity": "Arjun", "briefing": [
+            {"fact_id": 5, "text": "knee surgery", "is_loop": False,
+             "days_until": 1, "event_date": "2026-07-17", "event_time": None}]}]}
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    monkeypatch.setattr(tb.Bot, "send",
+                        lambda self, chat, text: sent.append((chat, text)))
+    n = tb.Bot(Config()).push_due_briefings(999)
+    assert n == 1
+    # pushing CLAIMS (records), it does not use the pure read
+    assert calls[0][0] == "POST" and calls[0][1].endswith("/due-briefings/claim")
+    chat, text = sent[0]
+    assert chat == 999                        # chat_id == user_id for private chats
+    assert "Arjun" in text and "knee surgery" in text and "in 1 day" in text
+
+
+def test_bot_briefings_command_uses_the_pure_read(monkeypatch):
+    calls = []
+
+    def fake_http(method, url, payload=None, headers=None):
+        calls.append((method, url))
+        return {"due": [{"entity_id": 1, "entity": "Arjun", "briefing": [
+            {"fact_id": 5, "text": "knee surgery", "is_loop": True,
+             "days_until": 0, "event_date": "2026-07-16", "event_time": None}]}]}
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    out = tb.Bot(Config()).handle(1, "/briefings", user_id=1)
+    assert calls[0][0] == "GET" and calls[0][1].endswith("/due-briefings")
+    assert "Arjun" in out and "knee surgery" in out and "today" in out

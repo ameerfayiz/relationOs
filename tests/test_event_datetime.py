@@ -1,11 +1,12 @@
 """Pins event date/time handling: normalization, storage, scoring, slice format."""
+import re
 import sqlite3
 import time
 
 import pytest
 
 from relation_os import db
-from relation_os.cli import slice_person
+from relation_os.cli import slice_entity
 from relation_os.engine import Engine
 from tests.conftest import make_engine
 from relation_os.extract import RuleExtractor, normalize_event
@@ -80,9 +81,10 @@ def test_slice_renders_date_and_time():
     eng = engine()
     eng.ingest("person: Rashid; evt: met for coffee @2026-07-06 16:00")
     eng.ingest("person: Rashid; evt: dentist @2026-08-01")
-    lines = slice_person(eng, "Rashid")
+    lines = slice_entity(eng, "Rashid")
     assert "@2026-07-06 16:00" in lines
-    assert "@2026-08-01" in lines and "@2026-08-01 " not in lines   # no empty time
+    # date-only event carries no time suffix (the trailing (…ago) age may follow).
+    assert re.search(r"@2026-08-01(?! \d\d:\d\d)", lines)
 
 
 def test_prompt_carries_precomputed_calendar():

@@ -7,7 +7,7 @@ The two product scenarios these protect:
 """
 from relation_os import db
 from relation_os.answer import Synthesizer
-from relation_os.cli import render_path, slice_person_id
+from relation_os.cli import render_path, slice_entity_id
 from relation_os.db import SELF_ID
 from relation_os.engine import Engine
 from tests.conftest import make_engine
@@ -36,7 +36,7 @@ def test_org_and_person_never_cross_match():
     e = eng()
     e.ingest("person: Zoho; int: my neighbour's dog")
     e.ingest("org: Zoho; wrk: software company")
-    rows = e.con.execute("SELECT canonical_name, kind FROM person "
+    rows = e.con.execute("SELECT canonical_name, kind FROM entity "
                          "WHERE kind != 'self' ORDER BY kind").fetchall()
     assert [(r["canonical_name"], r["kind"]) for r in rows] == [
         ("Zoho", "org"), ("Zoho", "person")]
@@ -45,8 +45,8 @@ def test_org_and_person_never_cross_match():
 def test_org_slice_carries_kind_tag():
     e = eng()
     e.ingest("org: Zoho; wrk: software company")
-    pid = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
-    assert f"P{pid} Zoho | k:org" in slice_person_id(e, pid)
+    pid = e.con.execute("SELECT id FROM entity WHERE kind='org'").fetchone()[0]
+    assert f"P{pid} Zoho | k:org" in slice_entity_id(e, pid)
 
 
 # ---- relation normalization ----
@@ -55,19 +55,21 @@ def test_relation_synonyms_collapse():
     assert normalize_relation("Works For") == "works_at"
     assert normalize_relation("married to") == "spouse"
     assert normalize_relation("CEO of") == "leads"
-    assert normalize_relation("mentor") == "mentor"      # unknown kept raw
+    # Phase 4.2 added business relations, so "mentor" is now a known synonym.
+    assert normalize_relation("mentor") == "advises"
+    assert normalize_relation("rival") == "rival"        # unknown kept raw
 
 
 # ---- SELF node ----
 def test_self_node_is_seeded_once_and_excluded_from_listings():
     e = eng()
-    row = e.con.execute("SELECT * FROM person WHERE id=?", (SELF_ID,)).fetchone()
+    row = e.con.execute("SELECT * FROM entity WHERE id=?", (SELF_ID,)).fetchone()
     assert row["kind"] == "self"
     # 'user' as an edge endpoint resolves to SELF, creating no new node
     e.ingest("person: Rashid; fam: my flatmate; edge: Rashid flatmate user")
     edge = e.con.execute("SELECT * FROM edge").fetchone()
-    assert edge["person_b"] == SELF_ID
-    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind='self'"
+    assert edge["entity_b"] == SELF_ID
+    assert e.con.execute("SELECT COUNT(*) FROM entity WHERE kind='self'"
                          ).fetchone()[0] == 1
 
 
@@ -76,7 +78,7 @@ def test_paths_finds_the_modiji_chain():
     e = eng()
     modiji_graph(e)
     modiji = e.con.execute(
-        "SELECT id FROM person WHERE canonical_name='Modiji'").fetchone()[0]
+        "SELECT id FROM entity WHERE canonical_name='Modiji'").fetchone()[0]
     ps = e.paths(SELF_ID, modiji)
     assert ps, "me -> Aravind -> Suresh -> Krishnan -> Modiji must be reachable"
     rendered = render_path(e.con, ps[0])
@@ -89,7 +91,7 @@ def test_paths_finds_the_modiji_chain():
 def test_paths_returns_empty_when_unreachable():
     e = eng()
     e.ingest("person: Rashid; fam: my flatmate")     # a fact but no edges
-    rid = e.con.execute("SELECT id FROM person WHERE kind='person'").fetchone()[0]
+    rid = e.con.execute("SELECT id FROM entity WHERE kind='person'").fetchone()[0]
     assert e.paths(SELF_ID, rid) == []
     assert e.paths(SELF_ID, SELF_ID) == []
 
@@ -100,7 +102,7 @@ def test_paths_are_shortest_first():
     modiji_graph(e)
     e.ingest("person: Modiji; edge: Modiji knows user")   # now also direct
     modiji = e.con.execute(
-        "SELECT id FROM person WHERE canonical_name='Modiji'").fetchone()[0]
+        "SELECT id FROM entity WHERE canonical_name='Modiji'").fetchone()[0]
     ps = e.paths(SELF_ID, modiji)
     assert all(len(p) == 1 for p in ps), "only minimal-length paths returned"
 
@@ -113,7 +115,7 @@ def test_edges_within_covers_two_hops_of_org():
     e.ingest("person: Arjun; int: fountain pens; person: Suresh; "
              "fam: father of Arjun; org: Zoho; "
              "edge: Suresh parent Arjun; edge: Suresh works_at Zoho")
-    zoho = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
+    zoho = e.con.execute("SELECT id FROM entity WHERE kind='org'").fetchone()[0]
     rels = {r["relation"] for r in e.edges_within([zoho], depth=2)}
     assert rels == {"parent", "works_at"}
 

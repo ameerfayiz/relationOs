@@ -1,18 +1,21 @@
 """Ingest, retrieval (§6) and briefing ranking (§7)."""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import math
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+import zoneinfo
+from dataclasses import dataclass, field
 
 from . import embed, er
-from .db import now, tenant_self_id
-from .extract import (CHANNELS, KINDS, Extraction, clean_edge_attrs,
-                      is_self_mention, normalize_event, normalize_relation,
-                      role_relation, role_walk)
+from .db import now, tenant_self_id, tenant_tz
+from .extract import (CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF, Extraction,
+                      clean_edge_attrs, is_pronoun_mention, is_role_phrase,
+                      is_self_mention, normalize_event, normalize_extraction,
+                      normalize_relation, role_relation, role_walk)
 
 RRF_K = 60
 # Briefing weights (§7)
@@ -20,9 +23,15 @@ W_LOOP, W_REC, W_DATE, W_IMP = 3.0, 1.0, 2.0, 0.5
 LAMBDA = math.log(2) / 45.0          # 45-day recency half-life
 DATE_TAU_DAYS = 14.0
 
+# Self-relations too generic to distinguish one duplicate from another: "knows"
+# (which absorbs met/acquaintance/contact) is true of nearly everyone in the
+# graph, and "your knows" reads badly besides. describe_entity prefers a real
+# fact over it, and only falls back to it when there is nothing else to say.
+_GENERIC_SELF_RELATIONS = {"knows"}
+
 
 def _event_epoch(event_date, recurrence: str | None = None,
-                 today: float | None = None) -> float | None:
+                 today: float | None = None, tz=None) -> float | None:
     """event_date -> epoch seconds of the SCORING occurrence, or None.
 
     recurrence='yearly': return the occurrence nearest to `today` (this year's
@@ -42,7 +51,7 @@ def _event_epoch(event_date, recurrence: str | None = None,
         return None
     if recurrence != "yearly" or today is None:
         return time.mktime(t)
-    ty = time.localtime(today).tm_year
+    ty = _dt.datetime.fromtimestamp(today, tz).year   # tenant-tz year (tz=None: local)
     candidates = []
     for year in (ty - 1, ty, ty + 1):
         for day in (t.tm_mday, t.tm_mday - 1):  # Feb 29 -> Feb 28 off leap years
@@ -58,34 +67,263 @@ def _event_epoch(event_date, recurrence: str | None = None,
 @dataclass
 class PendingConfirm:
     mention: str
-    person_id: int          # the existing candidate to merge INTO (target)
+    entity_id: int          # the existing candidate to merge INTO (target)
     p: float
-    dup_id: int             # the person just created for this mention (source)
+    dup_id: int             # the entity just created for this mention (source)
 
 
 @dataclass
 class PendingReference:
-    """A contextual mention that names several existing graph entities.
+    """A mention that does not resolve to exactly one entity.
 
-    Unlike PendingConfirm, no person has been created.  The raw note waits
-    unchanged until the user selects one of these candidates.
+    Nothing has been created: the raw note waits unchanged until the user picks
+    a candidate — or, when `allow_new`, says none of them fit and the mention
+    names someone new. `kind` is what that someone would be created as.
+
+    `suspected_new` / `conflict` shape the QUESTION, not the machinery: the
+    note explicitly introduced a new same-named person, or the note contradicts
+    a one-value relation the candidate already holds. Both are render-time
+    context for the one immediate ask — the select flow never needs them, so
+    neither is persisted (no schema change).
     """
     id: int
     note_id: int
     reference: str
     candidate_ids: list[int]
+    kind: str = "person"
+    allow_new: bool = True
+    suspected_new: bool = False
+    # {"relation", "existing_id", "claimed"} — the slot-holder contradiction
+    conflict: dict | None = None
+    # The reference is a bare pronoun ("she"): render "Who do you mean by 'she'?"
+    # rather than "Which she?". allow_new is always False for a pronoun.
+    pronoun: bool = False
+
+
+@dataclass
+class _Analysis:
+    """One pass of reference analysis over an extraction.
+
+    Either every mention is accounted for (`reference is None` — `bindings`
+    names the entity for each mention that resolved to an existing one, and the
+    rest are new), or the first unresolved mention is here with the slate to
+    put in front of the user.
+    """
+    ext: Extraction
+    bindings: dict[str, int]
+    reference: str | None = None
+    kind: str = "person"
+    candidates: list[int] = field(default_factory=list)
+    allow_new: bool = True
+    suspected_new: bool = False
+    conflict: dict | None = None
+    pronoun: bool = False
+
+
+def _ordered_union(*id_lists: list[int]) -> list[int]:
+    """Concatenate id lists, first occurrence wins. Order is the slate's order:
+    the caller passes the best-ranked source first."""
+    seen: set[int] = set()
+    return [i for ids in id_lists for i in ids
+            if i is not None and not (i in seen or seen.add(i))]
+
+
+@dataclass
+class PreparedNote:
+    """The network-bound half of ingest, computed with NO DB access so it can run
+    OUTSIDE the SQLite lock (CLAUDE.md: the lock guards SQLite only). Holds the
+    extraction and the precomputed fact vectors (aligned by index with
+    `extraction.facts`). `embed()` is microseconds today; after the Phase 2
+    embedder swap it is a network call — the seam is here so that phase slots in
+    without re-touching the lock discipline."""
+    transcript: str
+    ts: float
+    extraction: Extraction
+    fact_vecs: list[bytes]         # to_blob(embed(f.text)) per fact, in order
+    note_vec: list[float]          # embed(transcript): the ER context vector (s_ctx)
+
+
+@dataclass
+class PreparedImport:
+    """A validated export dump plus a re-embedded vector per fact, computed with
+    NO DB access so the (network) embedding runs OUTSIDE the lock — same seam as
+    PreparedNote. `fact_vecs` is aligned by index with `payload["facts"]`."""
+    payload: dict
+    fact_vecs: list[bytes]
+
+
+def _norm_ident(channel: str, value: str) -> str | None:
+    """Canonical phone/email for identity comparison, or None when the value
+    carries no identity (blanks, short codes, channels that aren't unique).
+
+    Phones compare by their last 10 digits so "+91 98765 43210" and
+    "09876543210" are the same line; under 7 digits is a short code, not a
+    person. A missed match costs at most a review line — never a wrong merge.
+    """
+    v = (value or "").strip()
+    if channel == "email":
+        return v.lower() or None
+    if channel == "phone":
+        digits = re.sub(r"\D", "", v)
+        return digits[-10:] if len(digits) >= 7 else None
+    return None
 
 
 class Engine:
-    def __init__(self, con: sqlite3.Connection, extractor, tenant_id: int):
+    def __init__(self, con: sqlite3.Connection, extractor, tenant_id: int,
+                 embedder=None):
         self.con = con
         self.extractor = extractor
+        # Embedder is a swappable contract (invariant 6). Defaults to the lexical
+        # hashing embedder so tests and offline use stay byte-identical.
+        self.embedder = embedder or embed.HashEmbedder()
         self.tenant_id = tenant_id
         self.self_id = tenant_self_id(con, tenant_id)
+        # Per-tenant IANA timezone; None = server-local (pinned tests unchanged).
+        self.tz_name = tenant_tz(con, tenant_id)
 
-    def _owns_person(self, pid: int) -> bool:
+    def _tzinfo(self):
+        """Resolve the tenant's tzinfo, or None (server-local) — including when an
+        unknown name somehow slipped past validation."""
+        if not self.tz_name:
+            return None
+        try:
+            return zoneinfo.ZoneInfo(self.tz_name)
+        except Exception:                                          # noqa: BLE001
+            return None
+
+    def local_now(self, ts: float | None = None) -> _dt.datetime:
+        """The tenant-tz-aware wall clock for 'now' (or ts).
+
+        The single instant the synthesis Now: header renders its date, time and
+        weekday from, so they can never disagree — a 23:59 UTC stamp is already
+        tomorrow in Kolkata, and reading three separate clocks would split it
+        across two days (invariant 17)."""
+        ts = time.time() if ts is None else ts
+        return _dt.datetime.fromtimestamp(ts, self._tzinfo())
+
+    def today_date(self, ts: float | None = None) -> _dt.date:
+        """The calendar date 'now' (or ts) falls on in the tenant's timezone."""
+        return self.local_now(ts).date()
+
+    def local_ymd(self, ts: float) -> str:
+        """created_at -> 'yymmdd' in the tenant's timezone (slice rendering)."""
+        return _dt.datetime.fromtimestamp(ts, self._tzinfo()).strftime("%y%m%d")
+
+    def local_stamp(self, ts: float) -> str:
+        """created_at -> 'yymmdd HH:MM' in the tenant's timezone.
+
+        The saved stamp: when the user said it — the only clock same-day
+        facts have ("reached mall" 10:29 vs "going shopping" 10:31), and
+        what answers "when did I tell you that". event_date/event_time stay
+        the *happened-at* time; this is the *recorded-at* time (invariant 17:
+        both render in the tenant's calendar, never the server's)."""
+        return _dt.datetime.fromtimestamp(
+            ts, self._tzinfo()).strftime("%y%m%d %H:%M")
+
+    def age_phrase(self, created_at: float, now_ts: float | None = None) -> str:
+        """Coarse elapsed-time bucket since a fact was saved, precomputed for the
+        synthesis prompt to copy — invariant 11 ("never let the model do date
+        arithmetic") applied to the read path, the read-side twin of
+        date_anchors. Buckets: 'just now' (<1m), then 'Nm ago' / 'Nh ago' /
+        'Nd ago' in whichever unit fits.
+
+        Rounded to the NEAREST unit, not floored: a fact saved 2h41m ago is
+        "3h ago", not "2h ago" — flooring systematically undersells, worst in
+        the day bucket where "1d 23h" would read "1d ago". A round that spills
+        over (59m40s → 60m) promotes to the next unit ("1h ago") instead of
+        printing an out-of-range count.
+
+        Elapsed seconds only, so it is timezone-independent: a duration is
+        absolute, and the tenant tz shapes the Now: header and local_stamp but
+        never this. Clock skew (a future created_at) clamps to 'just now' rather
+        than reporting a negative age."""
+        now_ts = time.time() if now_ts is None else now_ts
+        secs = max(0.0, now_ts - created_at)
+        if secs < 60:
+            return "just now"
+        mins = round(secs / 60)
+        if mins < 60:
+            return f"{mins}m ago"
+        hours = round(secs / 3600)
+        if hours < 24:
+            return f"{hours}h ago"
+        return f"{round(secs / 86400)}d ago"
+
+    def day_delta_phrase(self, date_iso: str,
+                         today: _dt.date | None = None) -> str:
+        """Coarse day-granular distance of a calendar date from today, for the
+        synthesis prompt to copy — age_phrase's twin for the OTHER clock: that
+        one buckets created_at (elapsed, tz-free), this one buckets an
+        event_date in the tenant's calendar (invariant 17), and it must exist
+        for the same reason (invariant 11: a window answer says "in 3w"
+        because the line said so, never because the model subtracted dates).
+        Both directions, same rounding style: days under two weeks, then
+        weeks, then months (30.44-day mean, so "in 12mo" never misreads a
+        year as 13 lunar months)."""
+        d = _dt.date.fromisoformat(date_iso)
+        today = self.today_date() if today is None else today
+        n = (d - today).days
+        if n == 0:
+            return "today"
+        if n == 1:
+            return "tomorrow"
+        if n == -1:
+            return "yesterday"
+        mag = abs(n)
+        if mag < 14:
+            count = f"{mag}d"
+        elif mag < 61:
+            count = f"{round(mag / 7)}w"
+        else:
+            count = f"{round(mag / 30.44)}mo"
+        return f"in {count}" if n > 0 else f"{count} ago"
+
+    # ---------------- conversational working memory ----------------
+    def record_turn(self, question: str, answer: str,
+                    scope: str | None = None) -> None:
+        """Persist one Q/A exchange as context for short follow-ups
+        ("how do you know?"). Session state, not graph: absent from /export,
+        wiped by clear/import_graph (_WIPE_ORDER). `scope` is the resolved
+        QueryScope JSON the answer was built from — what a follow-up inherits
+        (the ids actually reasoned about), instead of re-detecting people over
+        the answer's PROSE, where one chatty roster reply minted ten anchors."""
+        self.con.execute(
+            "INSERT INTO conversation_turn(tenant_id, question, answer,"
+            " scope, created_at) VALUES(?,?,?,?,?)",
+            (self.tenant_id, question, answer, scope, now()))
+        self.con.commit()
+
+    def recent_turns(self, limit: int = 3,
+                     max_age_s: float = 1800.0) -> list[sqlite3.Row]:
+        """Latest Q/A turns inside the follow-up window, oldest first.
+
+        The TTL is enforced at read time (rows are cheap; a DELETE here would
+        make a read path a writer): a question an hour after the exchange is
+        a new conversation and must inherit nothing from the old one."""
+        rows = self.con.execute(
+            "SELECT question, answer, scope, created_at FROM conversation_turn "
+            "WHERE tenant_id=? AND created_at>=? ORDER BY id DESC LIMIT ?",
+            (self.tenant_id, time.time() - max_age_s, limit)).fetchall()
+        return rows[::-1]
+
+    def _extract(self, transcript: str, ts: float):
+        """Extract, then funnel through the ONE normalization boundary so every
+        extractor and every write path shares the same hygiene guards (B1/B5/B7/
+        B11) — the read-path twin of invariant 11's date_anchors. tz is passed to
+        the extractor only when set, so 2-arg test-double extractors stay
+        compatible; normalize_extraction is pure, so it is safe outside the lock
+        (invariant 16)."""
+        tz = self._tzinfo()
+        if tz is not None:
+            ext = self.extractor.extract(transcript, ts, tz=tz)
+        else:
+            ext = self.extractor.extract(transcript, ts)
+        return normalize_extraction(ext, transcript, ts, tz)
+
+    def _owns_entity(self, pid: int) -> bool:
         return self.con.execute(
-            "SELECT 1 FROM person WHERE id=? AND tenant_id=?",
+            "SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
             (pid, self.tenant_id)).fetchone() is not None
 
     def _owns_fact(self, fact_id: int) -> bool:
@@ -94,29 +332,62 @@ class Engine:
             (fact_id, self.tenant_id)).fetchone() is not None
 
     # ---------------- ingest ----------------
+    def prepare_note(self, transcript: str, ts: float | None = None) -> PreparedNote:
+        """Extract + embed with NO DB access, so the network work happens OUTSIDE
+        the lock (CLAUDE.md invariant). `ingest(prepared=...)` then runs entirely
+        under the lock without any network I/O."""
+        ts = now() if ts is None else ts
+        ext = self._extract(transcript, ts)
+        vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
+            [f.text for f in ext.facts])]
+        note_vec = self.embedder.embed(transcript)
+        return PreparedNote(transcript, ts, ext, vecs, note_vec)
+
+    def _new_note(self, transcript: str, ts: float) -> int:
+        return self.con.execute(
+            "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
+            (self.tenant_id, transcript, ts)).lastrowid
+
     def ingest(self, transcript: str, auto_confirm: bool = True,
                note_id: int | None = None, extraction: Extraction | None = None,
-               bindings: dict[str, int] | None = None) -> list[PendingConfirm]:
+               bindings: dict[str, int] | None = None,
+               prepared: PreparedNote | None = None,
+               applied_aliases: list[tuple[int, str]] | None = None,
+               ) -> list[PendingConfirm]:
         """Store note, extract, resolve people, persist facts/edges.
 
         Gray-zone resolutions: if auto_confirm, treat as match (demo mode);
         otherwise returned to caller to render a confirm chip.
+
+        `prepared` carries a pre-extracted, pre-embedded note so ingest performs
+        zero network I/O (it can run under the DB lock). When absent, ingest
+        extracts and embeds inline — every existing caller/test stays unchanged.
+
+        `applied_aliases`, when supplied, is an out-collector the write-receipt
+        reads: ingest appends (entity_id, spelling) for each declared nickname it
+        newly records. Aliases are the one write with no source_note_id
+        (invariant 2 predates the table), so they cannot be re-read by note like
+        facts/gifts/edges/contacts — the writer reports them, nobody guesses.
         """
-        ts = now()
+        if prepared is not None:
+            ts, ext = prepared.ts, prepared.extraction
+            fact_vecs, note_vec = prepared.fact_vecs, prepared.note_vec
+        else:
+            ts = now()
+            ext = extraction or self._extract(transcript, ts)
+            fact_vecs, note_vec = None, None       # er.resolve embeds inline (offline default)
         if note_id is None:
-            note_id = self.con.execute(
-                "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
-                (self.tenant_id, transcript, ts)).lastrowid
-        ext = extraction or self.extractor.extract(transcript, ts)
+            note_id = self._new_note(transcript, ts)
         bindings = bindings or {}
 
         pending: list[PendingConfirm] = []
         pid_of: dict[str, int] = {}
 
         for ent in ext.entities:
-            bound = bindings.get(self._reference_key(ent.mention))
-            if bound is not None:
-                pid_of[ent.mention] = bound
+            if is_pronoun_mention(ent.mention):
+                # A pronoun is never an entity — resolved to a recent person
+                # below, or dropped. Skipping here is the first half of the
+                # "never mint a 'she' node" guarantee.
                 continue
             if is_self_mention(ent.mention):
                 # Never create a node for the user (invariant 10); aliases stated
@@ -126,80 +397,156 @@ class Engine:
                         er.add_alias(self.con, self.self_id, a, self.tenant_id)
                 continue
             kind = ent.kind if ent.kind in KINDS else "person"
-            r = er.resolve(self.con, ent.mention, transcript, kind, self.tenant_id)
-            if r.decision == "match" or (r.decision == "confirm" and auto_confirm):
-                pid_of[ent.mention] = r.person_id
-                er.add_alias(self.con, r.person_id, ent.mention, self.tenant_id)
-            elif r.decision == "confirm":
-                dup = er.create_person(self.con, ent.mention, kind, self.tenant_id)
-                pid_of[ent.mention] = dup
-                pending.append(PendingConfirm(ent.mention, r.person_id, r.p, dup))
+            bound = bindings.get(self._reference_key(ent.mention))
+            if bound is not None:
+                # Already settled — by reference analysis, or by the user
+                # answering a parked question. Do not re-score it.
+                pid_of[ent.mention] = bound
+                if not self._is_role_reference(ent.mention):
+                    # A NAME the mention was tied to is a real alias and has to
+                    # be learned: aliases are what blocking searches, so an
+                    # unrecorded one makes the same question come back forever.
+                    # A role phrase is not a name — Abdul does not go by
+                    # "Disha's father".
+                    er.add_alias(self.con, bound, ent.mention, self.tenant_id)
             else:
-                pid_of[ent.mention] = er.create_person(self.con, ent.mention, kind, self.tenant_id)
+                r = er.resolve(self.con, ent.mention, transcript, kind, self.tenant_id,
+                               embedder=self.embedder, note_vec=note_vec)
+                if r.decision == "match" or (r.decision == "confirm" and auto_confirm):
+                    pid_of[ent.mention] = r.entity_id
+                    er.add_alias(self.con, r.entity_id, ent.mention, self.tenant_id)
+                elif r.decision == "confirm":
+                    # Only reachable for a caller that asked to ingest an
+                    # unresolved note anyway (auto_confirm=False, e.g. the CLI).
+                    # The server path resolves first and never lands here.
+                    dup = er.create_entity(self.con, ent.mention, kind, self.tenant_id)
+                    pid_of[ent.mention] = dup
+                    pending.append(PendingConfirm(ent.mention, r.entity_id, r.p, dup))
+                else:
+                    pid_of[ent.mention] = er.create_entity(
+                        self.con, ent.mention, kind, self.tenant_id)
             for a in ext.aliases.get(ent.mention, []):
-                er.add_alias(self.con, pid_of[ent.mention], a, self.tenant_id)
+                if self._apply_alias(pid_of[ent.mention], a) \
+                        and applied_aliases is not None:
+                    applied_aliases.append((pid_of[ent.mention], a))
 
-        for f in ext.facts:
+        # Pronouns resolve HERE — after the entity loop, so a person this note
+        # just introduced ("Met Priya. She's a doctor") is available in pid_of.
+        # Whatever still cannot be placed is stripped from the rows below, so no
+        # write path mints a 'she' node. On the /notes path analysis pre-bound
+        # the resolvable ones; this is their safety net and the sole mechanism
+        # for the correction/CLI path.
+        self._bind_and_strip_pronouns(ext, bindings, pid_of)
+
+        # Role-phrase references ("Arjun's daughter") are resolved HERE, never in
+        # the entity loop above: normalize_extraction (B1) demotes them from
+        # ext.entities so they can never mint a literal descriptor node whose
+        # tokens poison every later "Arjun" (invariant 10). For each, take the
+        # holder the analysis phase bound, else the base's lone related holder,
+        # else an anonymous person materialized and joined by the right edge —
+        # then apply any declared alias, so "Arjun's daughter is Nisha" renames
+        # the placeholder in place. Runs after the entity loop so a base named
+        # THIS note is in pid_of, and before facts/edges so both attach to her.
+        for mention, _, _ in self._extraction_references(ext):
+            if is_self_mention(mention) or not self._is_role_reference(mention):
+                continue
+            key = self._reference_key(mention)
+            holder = bindings.get(key)
+            if holder is None:
+                holder = next((pid for m, pid in pid_of.items()
+                               if self._reference_key(m) == key), None)
+            if holder is None:
+                holder = self._materialize_role_endpoint(
+                    mention, pid_of, bindings, note_id, ts)
+            if holder is None:
+                continue
+            pid_of[mention] = holder
+            for a in ext.aliases.get(mention, []):
+                if self._apply_alias(holder, a) and applied_aliases is not None:
+                    applied_aliases.append((holder, a))
+
+        for fi, f in enumerate(ext.facts):
             # Facts about the note-taker attach to the ONE reserved SELF row —
             # never to a newly created "speaker"/"I" node (invariant 10). This is
             # what makes "my name is Ameer" storable, and therefore correctable.
             pid = (self.self_id if is_self_mention(f.person)
                    else bindings.get(self._reference_key(f.person))
                    or pid_of.get(f.person)
-                   or self._resolve_or_create(f.person, transcript))
+                   or self._resolve_or_create(f.person, transcript, note_vec=note_vec))
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = "yearly" if (f.recurrence == "yearly" and date) else None
             fid = self.con.execute(
-                "INSERT INTO fact(tenant_id,person_id,text,category,event_date,event_time,"
+                "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,event_time,"
                 "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, pid, f.text, f.category, date, time_, recur,
                  int(f.is_loop), None, note_id, ts)).lastrowid
+            vec = (fact_vecs[fi] if fact_vecs is not None
+                   else embed.to_blob(self.embedder.embed(f.text)))
             self.con.execute(
                 "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",
-                (fid, self.tenant_id, embed.to_blob(embed.embed(f.text))))
+                (fid, self.tenant_id, vec))
             # A fact has one compatibility primary subject plus zero or more
             # additional participants. The primary is recorded here too, so a
             # fresh database has one uniform participant representation without
             # rewriting old fact rows.
             self.con.execute(
-                "INSERT INTO fact_participant(tenant_id,fact_id,person_id,role,"
+                "INSERT INTO fact_participant(tenant_id,fact_id,entity_id,role,"
                 "source_note_id,created_at) VALUES(?,?,?,?,?,?)",
                 (self.tenant_id, fid, pid, "subject", note_id, ts))
             participant_ids = {pid}
             for participant in f.participants:
                 participant_id = self._fact_participant_endpoint(
-                    participant.person, pid_of, transcript, bindings)
+                    participant.person, pid_of, transcript, bindings, note_vec=note_vec)
                 if participant_id in participant_ids:
                     continue
                 participant_ids.add(participant_id)
                 self.con.execute(
-                    "INSERT INTO fact_participant(tenant_id,fact_id,person_id,role,"
+                    "INSERT INTO fact_participant(tenant_id,fact_id,entity_id,role,"
                     "source_note_id,created_at) VALUES(?,?,?,?,?,?)",
                     (self.tenant_id, fid, participant_id, participant.role,
                      note_id, ts))
 
         for e in ext.edges:
-            pa = self._edge_endpoint(e.a, pid_of, transcript, bindings)
-            pb = self._edge_endpoint(e.b, pid_of, transcript, bindings)
+            pa = self._edge_endpoint(e.a, pid_of, transcript, bindings, note_vec=note_vec)
+            pb = self._edge_endpoint(e.b, pid_of, transcript, bindings, note_vec=note_vec)
             if pa == pb:                       # self-loop: extraction noise
                 continue
+            rel = normalize_relation(e.relation)
+            if rel in FUNCTIONAL_RELATIONS:
+                # One-value relation: the asserted target replaces any other —
+                # flip stale with provenance, never DELETE (invariant 1). The
+                # identity question, when one existed, was already settled by
+                # the analysis phase's conflict ask; by the time a note reaches
+                # ingest the subject IS this entity, so a divergent old value
+                # is a contradiction, exactly as correct.py treats it.
+                self._supersede_functional(pa, pb, rel, note_id)
             attrs = clean_edge_attrs(e.attrs)
-            self.con.execute(
-                "INSERT OR IGNORE INTO edge(tenant_id, person_a, person_b, relation, attrs,"
+            cur = self.con.execute(
+                "INSERT OR IGNORE INTO edge(tenant_id, entity_a, entity_b, relation, attrs,"
                 "source_note_id, created_at) VALUES(?,?,?,?,?,?,?)",
-                (self.tenant_id, pa, pb, normalize_relation(e.relation),
+                (self.tenant_id, pa, pb, rel,
                  json.dumps(attrs, sort_keys=True) if attrs else None,
                  note_id, ts))
+            if cur.rowcount == 0:
+                # UNIQUE(entity_a,entity_b,relation) collided. If the row is
+                # stale (retracted once), the note re-asserts it: revive by
+                # status flip — "remarried", "moved back". First sighting still
+                # wins on attrs/provenance; an already-active row is untouched.
+                self.con.execute(
+                    "UPDATE edge SET status='active', retracted_note_id=NULL "
+                    "WHERE tenant_id=? AND entity_a=? AND entity_b=? "
+                    "AND relation=? AND status='stale'",
+                    (self.tenant_id, pa, pb, rel))
 
         for c in ext.contacts:
             if is_self_mention(c.person) or not c.value.strip():
                 continue
             pid = (bindings.get(self._reference_key(c.person))
                    or pid_of.get(c.person)
-                   or self._resolve_or_create(c.person, transcript))
+                   or self._resolve_or_create(c.person, transcript, note_vec=note_vec))
             self.con.execute(
-                "INSERT OR IGNORE INTO contact(tenant_id, person_id, channel, value,"
+                "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
                 "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
                 (self.tenant_id, pid, c.channel if c.channel in CHANNELS else "other",
                  c.value.strip(), note_id, ts))
@@ -209,10 +556,10 @@ class Engine:
                 continue
             pid = (bindings.get(self._reference_key(g.person))
                    or pid_of.get(g.person)
-                   or self._resolve_or_create(g.person, transcript))
+                   or self._resolve_or_create(g.person, transcript, note_vec=note_vec))
             date, _ = normalize_event(g.event_date)
             self.con.execute(
-                "INSERT INTO gift(tenant_id, person_id, item, direction, occasion, event_date,"
+                "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion, event_date,"
                 "source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (self.tenant_id, pid, g.item.strip(),
                  g.direction if g.direction in ("given", "received") else "given",
@@ -222,7 +569,8 @@ class Engine:
         return pending
 
     def _edge_endpoint(self, mention: str, pid_of: dict[str, int],
-                       transcript: str, bindings: dict[str, int] | None = None) -> int:
+                       transcript: str, bindings: dict[str, int] | None = None,
+                       note_vec: list[float] | None = None) -> int:
         """Edge endpoint -> entity id. 'my'/'me'/'user' is the reserved SELF
         node — the one place self-reference is meaningful (invariant 10):
         'Rashid is my flatmate' becomes an edge SELF-flatmate-Rashid, which is
@@ -233,25 +581,27 @@ class Engine:
             return pid
         if mention in pid_of:
             return pid_of[mention]
-        return self._resolve_or_create(mention, transcript)
+        return self._resolve_or_create(mention, transcript, note_vec=note_vec)
 
     def _fact_participant_endpoint(self, mention: str, pid_of: dict[str, int],
                                    transcript: str,
-                                   bindings: dict[str, int] | None = None) -> int:
+                                   bindings: dict[str, int] | None = None,
+                                   note_vec: list[float] | None = None) -> int:
         """Resolve a shared-fact participant using the same guards as edges."""
-        return self._edge_endpoint(mention, pid_of, transcript, bindings)
+        return self._edge_endpoint(mention, pid_of, transcript, bindings, note_vec=note_vec)
 
-    def _resolve_or_create(self, mention: str, ctx: str, kind: str = "person") -> int:
-        r = er.resolve(self.con, mention, ctx, kind, self.tenant_id)
-        if r.person_id is not None and r.decision in ("match", "confirm"):
-            return r.person_id
-        return er.create_person(self.con, mention, kind, self.tenant_id)
+    def _resolve_or_create(self, mention: str, ctx: str, kind: str = "person",
+                           note_vec: list[float] | None = None) -> int:
+        r = er.resolve(self.con, mention, ctx, kind, self.tenant_id,
+                       embedder=self.embedder, note_vec=note_vec)
+        if r.entity_id is not None and r.decision in ("match", "confirm"):
+            return r.entity_id
+        return er.create_entity(self.con, mention, kind, self.tenant_id)
 
     # ---------------- reference disambiguation ----------------
-    # Possessive mentions: "Disha's dad", "Zoho's employee", "Arjun's best friend".
-    # Role words come from extract.ROLE_RELATION (entire RELATIONS vocabulary).
-    _ROLE_REF = re.compile(
-        r"^\s*(?P<base>.+?)['’]s\s+(?P<role>.+?)\s*$", re.I)
+    # Possessive mentions ("Disha's dad", "Zoho's employee", "Arjun's best
+    # friend") match extract.ROLE_REF — the single shared regex, imported so the
+    # extractor boundary (demotion) and the resolver stay in lockstep.
 
     @staticmethod
     def _reference_key(mention: str) -> str:
@@ -264,51 +614,65 @@ class Engine:
         choose which canonical entity the utterance refers to.
         """
         return [r["id"] for r in self.con.execute(
-            "SELECT DISTINCT p.id FROM person p JOIN alias a ON a.person_id=p.id "
+            "SELECT DISTINCT p.id FROM entity p JOIN alias a ON a.entity_id=p.id "
             "WHERE p.tenant_id=? AND p.kind=? AND lower(a.name)=lower(?) ORDER BY p.id",
             (self.tenant_id, kind, mention.strip()))]
+
+    def _alias_names(self, entity_id: int) -> list[str]:
+        """Every spelling this entity is known by."""
+        return [r["name"] for r in self.con.execute(
+            "SELECT name FROM alias WHERE tenant_id=? AND entity_id=?",
+            (self.tenant_id, entity_id))]
 
     def _walk_related(self, base_id: int, relation: str, walk: str) -> list[int]:
         """Active-edge candidates for a possessive role, directed correctly."""
         if walk == "parent_of_base":
             # X's dad/father: parents of X (also via inverted child edges)
             rows = self.con.execute(
-                "SELECT person_a AS id FROM edge WHERE tenant_id=? AND person_b=? "
+                "SELECT entity_a AS id FROM edge WHERE tenant_id=? AND entity_b=? "
                 "AND relation='parent' AND status='active' "
-                "UNION SELECT person_b AS id FROM edge WHERE tenant_id=? AND person_a=? AND "
+                "UNION SELECT entity_b AS id FROM edge WHERE tenant_id=? AND entity_a=? AND "
                 "relation='child' AND status='active'",
                 (self.tenant_id, base_id, self.tenant_id, base_id))
         elif walk == "child_of_base":
             # X's son/daughter: children of X
             rows = self.con.execute(
-                "SELECT person_b AS id FROM edge WHERE tenant_id=? AND person_a=? "
+                "SELECT entity_b AS id FROM edge WHERE tenant_id=? AND entity_a=? "
                 "AND relation='parent' AND status='active' "
-                "UNION SELECT person_a AS id FROM edge WHERE tenant_id=? AND person_b=? AND "
+                "UNION SELECT entity_a AS id FROM edge WHERE tenant_id=? AND entity_b=? AND "
                 "relation='child' AND status='active'",
                 (self.tenant_id, base_id, self.tenant_id, base_id))
         elif walk == "subject":
-            # Org's employee / group's member: role-holder is person_a
+            # Org's employee / group's member: role-holder is entity_a
             rows = self.con.execute(
-                "SELECT person_a AS id FROM edge WHERE tenant_id=? AND person_b=? "
+                "SELECT entity_a AS id FROM edge WHERE tenant_id=? AND entity_b=? "
                 "AND relation=? AND status='active'",
                 (self.tenant_id, base_id, relation))
         elif walk == "object":
-            # Person's workplace / school: role-holder is person_b
+            # Person's workplace / school: role-holder is entity_b
             rows = self.con.execute(
-                "SELECT person_b AS id FROM edge WHERE tenant_id=? AND person_a=? "
+                "SELECT entity_b AS id FROM edge WHERE tenant_id=? AND entity_a=? "
                 "AND relation=? AND status='active'",
                 (self.tenant_id, base_id, relation))
         else:  # either — spouse, sibling, friend, flatmate, colleague, knows
             rows = self.con.execute(
-                "SELECT CASE WHEN person_a=? THEN person_b ELSE person_a END AS id "
-                "FROM edge WHERE tenant_id=? AND (person_a=? OR person_b=?) AND relation=? "
+                "SELECT CASE WHEN entity_a=? THEN entity_b ELSE entity_a END AS id "
+                "FROM edge WHERE tenant_id=? AND (entity_a=? OR entity_b=?) AND relation=? "
                 "AND status='active'",
                 (base_id, self.tenant_id, base_id, base_id, relation))
         return [r["id"] for r in rows]
 
+    def _is_role_reference(self, mention: str) -> bool:
+        """True for "Disha's dad" — a mention that describes an entity by its
+        relationship instead of naming it. Delegates to the shared predicate so
+        the extractor boundary and the resolver never diverge. Such a mention can
+        only ever be answered with an entity the graph already holds: "someone
+        else" would create a person literally called "Disha's dad"."""
+        return is_role_phrase(mention)
+
     def _role_candidates(self, mention: str, bindings: dict[str, int]) -> list[int] | None:
         """Return graph candidates for "Disha's dad", or None if not a role ref."""
-        m = self._ROLE_REF.match(mention)
+        m = ROLE_REF.match(mention)
         if not m:
             return None
         relation = role_relation(m.group("role"))
@@ -329,16 +693,122 @@ class Engine:
         walk = role_walk(m.group("role"), relation)
         return self._walk_related(base_id, relation, walk)
 
-    def _extraction_references(self, ext: Extraction) -> list[tuple[str, str]]:
-        refs: list[tuple[str, str]] = [(e.mention, e.kind) for e in ext.entities]
-        refs += [(f.person, "person") for f in ext.facts]
-        refs += [(p.person, "person") for f in ext.facts for p in f.participants]
-        refs += [(e.a, "person") for e in ext.edges]
-        refs += [(e.b, "person") for e in ext.edges]
-        refs += [(c.person, "person") for c in ext.contacts]
-        refs += [(g.person, "person") for g in ext.gifts]
+    # Role phrases where "X's <role>" denotes a PERSON related to X (kinship +
+    # close ties). When no holder exists yet — "Arjun's daughter" before the
+    # daughter is named — the holder is materialized as an anonymous person
+    # joined to X by the right edge, then named in place by a later note, rather
+    # than minted as a literal "Arjun's daughter" entity (invariant 10: a role
+    # phrase is a reference, never a name). Work/study/place roles are excluded:
+    # their holder is an org/place, or an anonymous "employee" is pure noise.
+    _ROLE_MATERIALIZE = {"parent", "child", "spouse", "sibling",
+                         "friend", "flatmate", "colleague", "knows"}
+
+    def _resolve_base_id(self, base: str, pid_of: dict[str, int],
+                         bindings: dict[str, int]) -> int | None:
+        """The base of a role phrase → a single entity id, or None if it is
+        unknown or ambiguous. Consults this note's bindings and freshly-created
+        entities (pid_of) before the graph, so a base introduced in the SAME
+        note ("Met Arjun, his daughter …") is resolvable."""
+        key = self._reference_key(base)
+        if is_self_mention(base):
+            return self.self_id
+        if key in bindings:
+            return bindings[key]
+        for mention, pid in pid_of.items():
+            if self._reference_key(mention) == key:
+                return pid
+        for kind in ("person", "org", "place", "group", "event"):
+            ids = self._exact_candidates(base, kind)
+            if ids:
+                return ids[0] if len(ids) == 1 else None
+        return None
+
+    def _materialize_role_endpoint(self, mention: str, pid_of: dict[str, int],
+                                   bindings: dict[str, int], note_id: int,
+                                   ts: float) -> int | None:
+        """"Arjun's daughter" with no such holder yet → an anonymous person
+        joined to the resolved base by the correct edge. Returns the holder's id
+        (a lone existing one, or the one just created), or None when the phrase
+        can't be materialized (non-kinship role, unknown/ambiguous base)."""
+        m = ROLE_REF.match(mention)
+        if not m:
+            return None
+        relation = role_relation(m.group("role"))
+        if relation is None or relation not in self._ROLE_MATERIALIZE:
+            return None
+        base_id = self._resolve_base_id(m.group("base").strip(), pid_of, bindings)
+        if base_id is None:
+            return None
+        walk = role_walk(m.group("role"), relation)
+        holders = self._walk_related(base_id, relation, walk)
+        if len(holders) == 1:
+            return holders[0]           # analysis normally binds this; be safe
+        if len(holders) > 1:
+            return None                 # ambiguous — leave for the ask path
+        # No holder: create an anonymous person, NO alias (the descriptor must
+        # never enter blocking), and the edge that makes the role query find her.
+        new_id = er.create_entity(self.con, mention.strip(), "person",
+                                  self.tenant_id, alias=False)
+        if walk == "parent_of_base":
+            a, b, rel = new_id, base_id, "parent"     # new is base's parent
+        elif walk == "child_of_base":
+            a, b, rel = base_id, new_id, "parent"     # base is new's parent
+        else:                                          # spouse/sibling/friend/…
+            a, b, rel = base_id, new_id, relation
+        self.con.execute(
+            "INSERT OR IGNORE INTO edge(tenant_id, entity_a, entity_b, relation,"
+            "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, a, b, rel, note_id, ts))
+        return new_id
+
+    def _apply_alias(self, entity_id: int, alias: str) -> bool:
+        """Add an alias, promoting a role placeholder to its real name. "Arjun's
+        daughter" was a stand-in canonical_name with no alias of its own; the
+        first real name she is given ("Nisha") becomes her canonical name, so
+        she displays as Nisha, not the descriptor — and a two-hop "granddaughter"
+        can never be read off the descriptor. Real people are untouched: the
+        guard fires only when the current name is itself a role phrase.
+
+        Returns True when this spelling was newly recorded. The write-receipt
+        (note_writeset) reports the declared nicknames a note applied, but the
+        alias table carries no note provenance (invariant 2 predates it), so the
+        newness is reported here at write time rather than re-derived after."""
+        existed = self.con.execute(
+            "SELECT 1 FROM alias WHERE tenant_id=? AND entity_id=? "
+            "AND lower(name)=lower(?)",
+            (self.tenant_id, entity_id, alias)).fetchone() is not None
+        er.add_alias(self.con, entity_id, alias, self.tenant_id)
+        if self._is_role_reference(alias):
+            return not existed
+        row = self.con.execute(
+            "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+        if row and self._is_role_reference(row["canonical_name"]):
+            self.con.execute(
+                "UPDATE entity SET canonical_name=? WHERE id=? AND tenant_id=?",
+                (alias, entity_id, self.tenant_id))
+        return not existed
+
+    def _extraction_references(self, ext: Extraction) -> list[tuple[str, str, bool]]:
+        """Every mention the extraction names, deduped, as (mention, kind,
+        is_new). Only the entity list can carry the explicit-new marker —
+        facts/edges/gifts refer to people by name, they cannot introduce one."""
+        refs: list[tuple[str, str, bool]] = [
+            (e.mention, e.kind, e.is_new) for e in ext.entities]
+        refs += [(f.person, "person", False) for f in ext.facts]
+        refs += [(p.person, "person", False)
+                 for f in ext.facts for p in f.participants]
+        refs += [(e.a, "person", False) for e in ext.edges]
+        refs += [(e.b, "person", False) for e in ext.edges]
+        refs += [(c.person, "person", False) for c in ext.contacts]
+        refs += [(g.person, "person", False) for g in ext.gifts]
+        # An alias key that no longer names an entity is a role phrase B1 demoted
+        # from ext.entities but that still carries a real name ("Arjun's daughter
+        # is Nisha"): keep it referenced so analysis can resolve/ask and the role
+        # loop can apply its alias. For an ordinary entity the key dedupes away.
+        refs += [(name, "person", False) for name in ext.aliases]
         seen = set()
-        return [(m, k) for m, k in refs
+        return [(m, k, n) for m, k, n in refs
                 if m and self._reference_key(m) not in seen
                 and not seen.add(self._reference_key(m))]
 
@@ -372,15 +842,277 @@ class Engine:
                     f"{fact.person}'s {fact.relation.replace('_', ' ')}",
                     fact.relation))
 
+    # What one mention turned out to mean.
+    BIND, ASK, NEW = "bind", "ask", "new"
+    DROP = "drop"          # a pronoun with no antecedent: write nothing, never create
+
+    def _resolve_mention(self, mention: str, kind: str, transcript: str,
+                         note_vec: list[float] | None,
+                         evidence: "er.Evidence",
+                         is_new: bool = False
+                         ) -> tuple[str, int | None, list[int]]:
+        """Decide what one mention refers to: (decision, entity_id, candidates).
+
+        Two INDEPENDENT sources of candidates, unioned — neither is sufficient:
+
+        * exact alias equality is structural and has no score. A same-name
+          collision has no safe score-based winner, so two rows literally called
+          "Sahal" are always a question, whatever ER makes of them.
+        * ER's rival slate is evidential, and it sees what string equality
+          cannot: "Sahal" against the contact "Ma Hst Sahal" is a match on
+          tokens and nothing at all on strings.
+
+        Asking about only the first set is what let bare-"Sahal" duplicates breed
+        — they were the only *exact* matches, so the labelled contacts ER ranked
+        top were never offered, and picking neither minted another bare "Sahal"
+        for the next note to be asked about instead.
+
+        Writes only to er_log (invariant 7). No entity, alias or fact is created
+        here: that is the caller's job once the mention is unambiguous.
+        """
+        exact = self._exact_candidates(mention, kind)
+        r = er.resolve(self.con, mention, transcript, kind, self.tenant_id,
+                       embedder=self.embedder, note_vec=note_vec,
+                       evidence=evidence)
+        rivals = (r.rivals if r.decision == "confirm"
+                  else [r.entity_id] if r.decision == "match" else [])
+        contested = [pid for pid in rivals if pid not in set(exact)]
+
+        if is_new:
+            # The note EXPLICITLY introduced this as a distinct new person
+            # ("met another Sahal"). Binding to an existing row would be the
+            # exact silent merge the marker exists to prevent — but creating
+            # blind would trust a fallible extractor flag with a duplicate
+            # node, so when anyone plausibly matches, the user confirms with
+            # one tap ("someone else" creates). Nobody matching means the
+            # name is simply new: asking then would be noise.
+            slate = _ordered_union(rivals, exact)
+            if slate:
+                return self.ASK, None, slate
+            return self.NEW, None, []
+        if len(exact) > 1:
+            # A same-name collision has no safe score-based winner (invariant 3),
+            # whatever ER makes of it.
+            return self.ASK, None, _ordered_union(rivals, exact)
+        if len(exact) == 1:
+            if contested:
+                # Something OTHER than the literal name-holder is in the running:
+                # the labelled contact "Ma Hst Sahal" against a person recorded
+                # as plain "Sahal". Both go up.
+                return self.ASK, None, _ordered_union(rivals, exact)
+            # One row literally carries this name and nothing competes for it.
+            # That is identity, not a gray zone — ER's score is beside the point,
+            # and it is timid here anyway: a cold-start corpus caps a token at
+            # ~log2(N+1) bits, so the only Abhijith in a 3-name graph scores
+            # "confirm" against himself. Asking "which Abhijith?" of a graph
+            # holding exactly one is noise, and noise is how a user learns to tap
+            # through questions without reading them.
+            return self.BIND, exact[0], []
+        if r.decision == "match":
+            return self.BIND, r.entity_id, []
+        if r.decision == "confirm":
+            # rivals first: they are ranked, and invariant 3 wants the whole
+            # slate, not the one that happened to win on context.
+            return self.ASK, None, _ordered_union(r.rivals, exact)
+        return self.NEW, None, []
+
+    def _entity_kind(self, pid: int) -> str | None:
+        row = self.con.execute(
+            "SELECT kind FROM entity WHERE id=? AND tenant_id=?",
+            (pid, self.tenant_id)).fetchone()
+        return row["kind"] if row else None
+
+    def _slot_holders(self, eid: int, relation: str) -> list[int]:
+        """Current active target(s) of a one-value relation for this entity.
+        spouse is symmetric (stored in either direction); the rest read
+        left→right, so the slot lives on entity_a."""
+        if relation == "spouse":
+            rows = self.con.execute(
+                "SELECT CASE WHEN entity_a=? THEN entity_b ELSE entity_a END AS id "
+                "FROM edge WHERE tenant_id=? AND (entity_a=? OR entity_b=?) "
+                "AND relation='spouse' AND status='active'",
+                (eid, self.tenant_id, eid, eid))
+        else:
+            rows = self.con.execute(
+                "SELECT entity_b AS id FROM edge WHERE tenant_id=? AND entity_a=? "
+                "AND relation=? AND status='active'",
+                (self.tenant_id, eid, relation))
+        return [r["id"] for r in rows]
+
+    def _functional_conflict(self, ext: Extraction, bindings: dict[str, int],
+                             fresh: set[str]
+                             ) -> tuple[str, list[int], dict] | None:
+        """First one-value-relation contradiction between the note's edges and
+        the graph, or None.
+
+        A conflicting value is simultaneously the strongest implicit signal of
+        a same-name-different-person collision AND a routine life update (job
+        change) — only the user can tell which, so it is an ask, never a guess.
+        Questioned endpoint: a person THIS pass bound by name. A binding the
+        user just confirmed (`fresh` excludes it) or one derived structurally
+        (role phrase) is settled identity — its conflict is an update, applied
+        by ingest's supersession, not re-asked. When the slot owner is SELF
+        ("my wife is Disha" against a recorded spouse), the recorded holder
+        joins the slate: the mention may be her nickname, and answering with
+        her both binds and teaches the alias.
+        """
+        for e in ext.edges:
+            rel = normalize_relation(e.relation)
+            if rel not in FUNCTIONAL_RELATIONS:
+                continue
+            pairs = (((e.a, e.b), (e.b, e.a)) if rel == "spouse"
+                     else ((e.a, e.b),))
+            for owner_m, other_m in pairs:
+                own = (self.self_id if is_self_mention(owner_m)
+                       else bindings.get(self._reference_key(owner_m)))
+                # An unbound slot OWNER is a new entity: no slot, no conflict.
+                # An unbound TARGET is the opposite — it will be created, so it
+                # is definitionally different from every current holder ("works
+                # at CultGym" where CultGym is new is the case that matters
+                # most, not an exemption).
+                if own is None:
+                    continue
+                oth = (self.self_id if is_self_mention(other_m)
+                       else bindings.get(self._reference_key(other_m)))
+                if oth == own:
+                    continue
+                holders = [h for h in self._slot_holders(own, rel)
+                           if oth is None or h != oth]
+                if not holders:
+                    continue
+                if (self._reference_key(owner_m) in fresh
+                        and self._entity_kind(own) == "person"):
+                    return owner_m, [own], {
+                        "relation": rel, "existing_id": holders[0],
+                        "claimed": other_m}
+                if (self._reference_key(other_m) in fresh
+                        and self._entity_kind(oth) == "person"):
+                    person_holders = [h for h in holders
+                                      if self._entity_kind(h) == "person"]
+                    return other_m, _ordered_union(person_holders, [oth]), {
+                        "relation": rel, "existing_id": holders[0],
+                        "claimed": None}
+                # No questionable endpoint (SELF↔pre-bound): a plain update —
+                # ingest's supersession applies it.
+        return None
+
+    def _last_note_people(self) -> list[int]:
+        """Distinct persons named in the most recent note that named anyone —
+        the antecedent window for a pronoun. Primary subjects AND participants
+        ('Abhijith married Archana' makes a following 'she' ambiguous, correctly).
+        SELF is excluded: 'she'/'he' is never the note-taker. Ordered for a
+        stable slate."""
+        rows = self.con.execute(
+            "WITH people(nid, eid) AS ("
+            "  SELECT f.source_note_id, f.entity_id FROM fact f "
+            "  JOIN entity e ON e.id=f.entity_id "
+            "  WHERE f.tenant_id=? AND f.status='active' AND e.kind='person' "
+            "  AND f.entity_id!=? "
+            "  UNION "
+            "  SELECT f.source_note_id, fp.entity_id FROM fact_participant fp "
+            "  JOIN fact f ON f.id=fp.fact_id AND f.tenant_id=fp.tenant_id "
+            "  JOIN entity e ON e.id=fp.entity_id "
+            "  WHERE fp.tenant_id=? AND f.status='active' AND e.kind='person' "
+            "  AND fp.entity_id!=?) "
+            "SELECT DISTINCT eid FROM people WHERE nid=("
+            "  SELECT MAX(nid) FROM people) ORDER BY eid",
+            (self.tenant_id, self.self_id, self.tenant_id, self.self_id)).fetchall()
+        return [r["eid"] for r in rows]
+
+    def _resolve_pronoun(self, bindings: dict[str, int],
+                         pid_of: dict[str, int] | None = None
+                         ) -> tuple[str, int | None, list[int]]:
+        """Who a bare 'she'/'he'/'they' refers to: (decision, entity_id, slate).
+
+        Salience, tightest first — a pronoun points at the last person actually
+        talked about, so ambiguity is 'two people at the SAME level', never
+        'two people ever':
+          * persons THIS note names (pid_of = created/resolved this ingest;
+            bindings = pre-bound by analysis or the caller): one binds, several
+            ask;
+          * else the most recent PRIOR note's persons: one binds, several ask;
+          * nobody to point at → DROP (write nothing; NEVER create a 'she' node).
+        Gender is deliberately ignored — guessing it from a stored name
+        misgenders real people, and a recency miss has a one-sentence exit
+        ('no — that was Priya') through the reattribution layer.
+        """
+        this_pass: list[int] = []
+        for src in ((pid_of or {}).values(), bindings.values()):
+            for pid in src:
+                if (pid != self.self_id and pid not in this_pass
+                        and self._entity_kind(pid) == "person"):
+                    this_pass.append(pid)
+        pool = this_pass or self._last_note_people()
+        if len(pool) == 1:
+            return self.BIND, pool[0], []
+        if len(pool) >= 2:
+            return self.ASK, None, pool
+        return self.DROP, None, []
+
+    def _bind_and_strip_pronouns(self, ext: Extraction, bindings: dict[str, int],
+                                 pid_of: dict[str, int] | None = None) -> None:
+        """Ingest-side guarantee (every write path funnels here): resolve each
+        pronoun to a binding where recency allows, then REMOVE every row still
+        pointing at an unresolved pronoun — so a 'she' the engine could not
+        place is dropped, never materialized as an entity. An AMBIGUOUS pronoun
+        this deep (analysis would have parked it) is also dropped: ingest cannot
+        ask, and a wrong guess is worse than a dropped row."""
+        for mention, _, _ in self._extraction_references(ext):
+            key = self._reference_key(mention)
+            if key in bindings or not is_pronoun_mention(mention):
+                continue
+            decision, pid, _ = self._resolve_pronoun(bindings, pid_of)
+            if decision == self.BIND:
+                bindings[key] = pid
+
+        def loose(m: str) -> bool:      # an unresolved pronoun row must not write
+            return (is_pronoun_mention(m)
+                    and self._reference_key(m) not in bindings)
+
+        ext.entities = [e for e in ext.entities
+                        if not is_pronoun_mention(e.mention)]
+        ext.facts = [f for f in ext.facts if not loose(f.person)]
+        for f in ext.facts:
+            f.participants = [p for p in f.participants if not loose(p.person)]
+        ext.edges = [e for e in ext.edges
+                     if not (loose(e.a) or loose(e.b))]
+        ext.contacts = [c for c in ext.contacts if not loose(c.person)]
+        ext.gifts = [g for g in ext.gifts if not loose(g.person)]
+
     def _analyze_references(self, transcript: str, bindings: dict[str, int],
-                            ts: float) -> tuple[Extraction, str | None, list[int], dict[str, int]]:
-        """Extract once, bind unique role references, return first ambiguity."""
-        ext = self.extractor.extract(transcript, ts)
+                            ts: float, ext: Extraction | None = None,
+                            note_vec: list[float] | None = None) -> _Analysis:
+        """Resolve every mention in the note, stopping at the first that needs
+        the user. Extraction (a network call) may be supplied pre-computed so it
+        can happen OUTSIDE the lock; only the analysis below touches the DB.
+
+        Confident matches are bound here, so ingest does not re-resolve them.
+        """
+        ext = self._extract(transcript, ts) if ext is None else ext
         bindings = dict(bindings)
         self._add_inferred_shared_participants(ext, bindings)
-        for mention, kind in self._extraction_references(ext):
+        # One corpus snapshot per kind, not per mention: token frequencies must
+        # not shift between two mentions of the same note, and re-deriving them
+        # per mention rescans every alias for nothing.
+        evidence: dict[str, er.Evidence] = {}
+        fresh: set[str] = set()          # keys bound by THIS pass, not the caller
+        for mention, kind, is_new in self._extraction_references(ext):
             key = self._reference_key(mention)
             if key in bindings or is_self_mention(mention):
+                continue
+            if is_pronoun_mention(mention):
+                # A pronoun points at a recent person, never names a new one.
+                # Resolved after named mentions in the same note are bound
+                # (they come first in _extraction_references), so "Met Priya.
+                # She's a doctor" sees Priya as this-pass. allow_new is False:
+                # tapping a chip must never create an entity called "she".
+                decision, pid, cands = self._resolve_pronoun(bindings)
+                if decision == self.BIND:
+                    bindings[key] = pid
+                elif decision == self.ASK:
+                    return _Analysis(ext, bindings, mention, "person", cands,
+                                     allow_new=False, pronoun=True)
+                # DROP: no antecedent — leave unbound, ingest strips the row.
                 continue
             role_ids = self._role_candidates(mention, bindings)
             if role_ids is not None:
@@ -388,54 +1120,125 @@ class Engine:
                     bindings[key] = role_ids[0]
                     continue
                 if len(role_ids) > 1:
-                    return ext, mention, role_ids, bindings
+                    return _Analysis(ext, bindings, mention, "person", role_ids,
+                                     allow_new=False)
                 continue
-            candidates = self._exact_candidates(mention, kind if kind in KINDS else "person")
-            if len(candidates) > 1:
-                return ext, mention, candidates, bindings
-        return ext, None, [], bindings
+            kind = kind if kind in KINDS else "person"
+            if kind not in evidence:
+                evidence[kind] = er.Evidence.for_tenant(self.con, self.tenant_id, kind)
+            decision, pid, candidates = self._resolve_mention(
+                mention, kind, transcript, note_vec, evidence[kind], is_new=is_new)
+            if decision == self.ASK:
+                return _Analysis(ext, bindings, mention, kind, candidates,
+                                 suspected_new=is_new)
+            if decision == self.BIND:
+                bindings[key] = pid
+                fresh.add(key)
+        # Every mention settled — now the structural identity check. A note
+        # asserting a one-value relation the bound entity already holds with a
+        # DIFFERENT target is either an update (job change) or a same-name
+        # different-person collision; only the user can tell which. Checked only
+        # for FRESH binds: a binding the user just confirmed (select_reference
+        # re-analysis) must not re-ask the question it answers.
+        conflict = self._functional_conflict(ext, bindings, fresh)
+        if conflict is not None:
+            mention, cand_ids, payload = conflict
+            return _Analysis(ext, bindings, mention, "person", cand_ids,
+                             conflict=payload)
+        return _Analysis(ext, bindings)
 
-    def defer_or_ingest(self, transcript: str) -> dict:
-        """Hold a note only when an existing-reference choice is required."""
-        ts = now()
-        ext, reference, candidates, bindings = self._analyze_references(transcript, {}, ts)
-        if reference is None:
-            # _analyze_references may have deterministically resolved a
-            # possessive phrase such as "Disha's father". Preserve that
-            # binding so ingest attaches the fact to Abdul rather than
-            # creating a literal "Disha's father" person.
-            pending = self.ingest(transcript, auto_confirm=False, extraction=ext,
-                                  bindings=bindings)
-            note_id = self.con.execute(
-                "SELECT MAX(id) FROM note WHERE tenant_id=?",
-                (self.tenant_id,)).fetchone()[0]
-            return {"note_id": note_id, "pending_confirms": pending,
-                    "pending_reference": None}
-        note_id = self.con.execute(
-            "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
-            (self.tenant_id, transcript, ts)).lastrowid
+    def _park(self, note_id: int, a: _Analysis, ts: float) -> PendingReference:
+        """Hold the note and return the choice to put to the user."""
         rid = self.con.execute(
-            "INSERT INTO pending_reference(tenant_id,note_id,reference,candidate_ids,"
-            "bindings,created_at) VALUES(?,?,?,?,?,?)",
-            (self.tenant_id, note_id, reference, json.dumps(candidates),
-             json.dumps(bindings), ts)).lastrowid
+            "INSERT INTO pending_reference(tenant_id,note_id,reference,kind,"
+            "candidate_ids,bindings,created_at) VALUES(?,?,?,?,?,?,?)",
+            (self.tenant_id, note_id, a.reference, a.kind,
+             json.dumps(a.candidates), json.dumps(a.bindings), ts)).lastrowid
         self.con.commit()
-        return {"note_id": note_id, "pending_confirms": [],
-                "pending_reference": PendingReference(rid, note_id, reference, candidates)}
+        # suspected_new/conflict/pronoun shape the immediate question only; the
+        # select flow re-analyzes from scratch, so none needs a column.
+        return PendingReference(rid, note_id, a.reference, a.candidates,
+                                a.kind, a.allow_new,
+                                suspected_new=a.suspected_new,
+                                conflict=a.conflict, pronoun=a.pronoun)
 
-    def select_reference(self, reference_id: int, candidate_id: int) -> dict:
-        """Apply one user choice, then either ask the next one or ingest once."""
+    def defer_or_ingest(self, transcript: str,
+                        prepared: PreparedNote | None = None) -> dict:
+        """Hold a note only when an existing-reference choice is required.
+
+        `prepared` (from prepare_note, computed outside the lock) supplies the
+        extraction + fact vectors so this method does zero network I/O."""
+        prepared = prepared if prepared is not None else self.prepare_note(transcript)
+        ts = prepared.ts
+        a = self._analyze_references(transcript, {}, ts, ext=prepared.extraction,
+                                     note_vec=prepared.note_vec)
+        note_id = self._new_note(transcript, ts)
+        if a.reference is not None:
+            return {"note_id": note_id, "pending_confirms": [],
+                    "pending_reference": self._park(note_id, a, ts),
+                    "applied_aliases": []}
+        # Analysis bound every mention it could resolve — a possessive phrase
+        # such as "Disha's father", and every name that matched one entity
+        # outright — so ingest attaches to Abdul rather than creating a literal
+        # "Disha's father", and never re-scores a name analysis already settled.
+        applied_aliases: list[tuple[int, str]] = []
+        pending = self.ingest(transcript, auto_confirm=False, note_id=note_id,
+                              prepared=prepared, bindings=a.bindings,
+                              applied_aliases=applied_aliases)
+        return {"note_id": note_id, "pending_confirms": pending,
+                "pending_reference": None, "applied_aliases": applied_aliases}
+
+    def reference_transcript(self, reference_id: int) -> str:
+        """Validate a still-pending reference and return its note transcript, so
+        the caller can re-extract OUTSIDE the lock before committing the choice."""
+        row = self.con.execute(
+            "SELECT n.raw_transcript FROM pending_reference r "
+            "JOIN note n ON n.id=r.note_id "
+            "WHERE r.id=? AND r.tenant_id=? AND r.status='pending'",
+            (reference_id, self.tenant_id)).fetchone()
+        if row is None:
+            raise ValueError("unknown or already resolved reference")
+        return row["raw_transcript"]
+
+    def _create_for_reference(self, row) -> int:
+        """The user said none of the candidates fit: this mention names someone
+        new. Creating it HERE, on the answer, is the whole point — a speculative
+        node minted at ask-time and never confirmed is exactly the junk that
+        poisons the next note's candidate slate."""
+        if self._is_role_reference(row["reference"]) or is_pronoun_mention(
+                row["reference"]):
+            # A role phrase ("Disha's father") or a pronoun ("she") can only
+            # mean someone already in the graph — creating "she" as a person is
+            # exactly the bug this whole path prevents. allow_new is False for
+            # both, so a well-behaved client never reaches here.
+            raise ValueError("this reference must name an existing entity")
+        kind = row["kind"] if row["kind"] in KINDS else "person"
+        return er.create_entity(self.con, row["reference"], kind, self.tenant_id)
+
+    def select_reference(self, reference_id: int, candidate_id: int | None = None,
+                         prepared: PreparedNote | None = None) -> dict:
+        """Apply one user choice, then either ask the next one or ingest once.
+
+        `candidate_id=None` means "none of these" — the mention names someone
+        new, who is created now and bound, so the re-analysis below cannot ask
+        about it again.
+
+        `prepared` supplies the re-extraction done outside the lock; the
+        status='pending' re-check below guards the gap since it was read."""
         row = self.con.execute(
             "SELECT * FROM pending_reference WHERE id=? AND tenant_id=? AND status='pending'",
             (reference_id, self.tenant_id)).fetchone()
         if row is None:
             raise ValueError("unknown or already resolved reference")
-        candidates = json.loads(row["candidate_ids"])
-        if candidate_id not in candidates:
-            raise ValueError("candidate is not offered for this reference")
-        if not self._owns_person(candidate_id):
-            raise ValueError("candidate is not offered for this reference")
         bindings = json.loads(row["bindings"])
+        if candidate_id is None:
+            candidate_id = self._create_for_reference(row)
+        else:
+            candidates = json.loads(row["candidate_ids"])
+            if candidate_id not in candidates:
+                raise ValueError("candidate is not offered for this reference")
+            if not self._owns_entity(candidate_id):
+                raise ValueError("candidate is not offered for this reference")
         bindings[self._reference_key(row["reference"])] = candidate_id
         self.con.execute(
             "UPDATE pending_reference SET status='resolved', bindings=? "
@@ -444,28 +1247,74 @@ class Engine:
         note = self.con.execute(
             "SELECT raw_transcript FROM note WHERE id=? AND tenant_id=?",
             (row["note_id"], self.tenant_id)).fetchone()
-        ts = now()
-        ext, reference, next_candidates, bindings = self._analyze_references(
-            note["raw_transcript"], bindings, ts)
-        if reference is not None:
-            rid = self.con.execute(
-                "INSERT INTO pending_reference(tenant_id,note_id,reference,candidate_ids,"
-                "bindings,created_at) VALUES(?,?,?,?,?,?)",
-                (self.tenant_id, row["note_id"], reference, json.dumps(next_candidates),
-                 json.dumps(bindings), ts)).lastrowid
-            self.con.commit()
+        ts = prepared.ts if prepared is not None else now()
+        pre_ext = prepared.extraction if prepared is not None else None
+        note_vec = prepared.note_vec if prepared is not None else None
+        a = self._analyze_references(note["raw_transcript"], bindings, ts,
+                                     ext=pre_ext, note_vec=note_vec)
+        if a.reference is not None:
             return {"note_id": row["note_id"], "pending_confirms": [],
-                    "pending_reference": PendingReference(
-                        rid, row["note_id"], reference, next_candidates)}
+                    "pending_reference": self._park(row["note_id"], a, ts),
+                    "applied_aliases": []}
+        applied_aliases: list[tuple[int, str]] = []
         pending = self.ingest(note["raw_transcript"], auto_confirm=False,
-                              note_id=row["note_id"], extraction=ext, bindings=bindings)
+                              note_id=row["note_id"], extraction=a.ext,
+                              prepared=prepared, bindings=a.bindings,
+                              applied_aliases=applied_aliases)
         self.con.execute(
             "UPDATE pending_reference SET status='completed' "
             "WHERE note_id=? AND tenant_id=?",
             (row["note_id"], self.tenant_id))
         self.con.commit()
         return {"note_id": row["note_id"], "pending_confirms": pending,
-                "pending_reference": None}
+                "pending_reference": None, "applied_aliases": applied_aliases}
+
+    def note_writeset(self, note_id: int,
+                      applied_aliases: list[tuple[int, str]] = ()) -> dict:
+        """Everything a note wrote — the receipt behind the save-ack.
+
+        Facts, gifts, edges and contacts all keep `source_note_id` (invariant 2),
+        so a note's write set is a plain provenance read: a saved gift is no
+        longer swallowed by a fact count (B6), and a fact-less-but-non-empty note
+        (a gift, a nickname) never renders "saved 0 fact(s):" (B8). Declared
+        aliases carry no note provenance (the alias table predates it), so ingest
+        reports the ones it applied via `applied_aliases`; an alias that equals
+        the entity's own name is a role-placeholder promotion ("Arjun's daughter
+        is Nisha"), not a nickname, so it is dropped rather than echoed as
+        "Nisha also means Nisha". Pure read — safe under or outside the lock."""
+        tid = self.tenant_id
+        facts = [dict(r) for r in self.con.execute(
+            "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
+            "f.event_time, p.canonical_name "
+            "FROM fact f JOIN entity p ON p.id=f.entity_id "
+            "WHERE f.tenant_id=? AND f.source_note_id=?", (tid, note_id))]
+        gifts = [dict(r) for r in self.con.execute(
+            "SELECT g.id, g.item, g.direction, g.occasion, g.event_date, "
+            "p.canonical_name FROM gift g JOIN entity p ON p.id=g.entity_id "
+            "WHERE g.tenant_id=? AND g.source_note_id=?", (tid, note_id))]
+        # source_note_id on an edge is the note that first asserted it, and an
+        # INSERT OR IGNORE collision keeps the original — so this is exactly the
+        # edges THIS note created, never a duplicate it merely re-touched.
+        edges = [dict(r) for r in self.con.execute(
+            "SELECT e.relation, pa.canonical_name AS a_name, "
+            "pb.canonical_name AS b_name FROM edge e "
+            "JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
+            "WHERE e.tenant_id=? AND e.source_note_id=? AND e.status='active'",
+            (tid, note_id))]
+        contacts = [dict(r) for r in self.con.execute(
+            "SELECT c.channel, c.value, p.canonical_name FROM contact c "
+            "JOIN entity p ON p.id=c.entity_id "
+            "WHERE c.tenant_id=? AND c.source_note_id=?", (tid, note_id))]
+        aliases = []
+        for entity_id, alias in applied_aliases:
+            row = self.con.execute(
+                "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
+                (entity_id, tid)).fetchone()
+            if row and alias.casefold() != row["canonical_name"].casefold():
+                aliases.append({"entity_id": entity_id, "alias": alias,
+                                "canonical_name": row["canonical_name"]})
+        return {"facts": facts, "gifts": gifts, "edges": edges,
+                "contacts": contacts, "aliases": aliases}
 
     # ---------------- correction (§ supersession) ----------------
     def supersede_fact(self, old_fact_id: int, new_fact_id: int | None = None) -> None:
@@ -483,16 +1332,45 @@ class Engine:
                 (old_fact_id, new_fact_id, self.tenant_id))
         self.con.commit()
 
-    def retract_edge(self, person_a: int, person_b: int, relation: str,
+    def _supersede_functional(self, pa: int, pb: int, relation: str,
+                              note_id: int) -> None:
+        """Retract the OLD target(s) of a one-value relation being re-asserted
+        with a new target. spouse clears both endpoints' other marriages; the
+        rest clear entity_a's slot. Status flip with provenance — the old edge
+        stays auditable (invariant 1).
+
+        Scoped to edges from EARLIER notes: one utterance cannot both assert
+        and retract — a single note naming two targets for the same slot is
+        contradictory input to keep verbatim, and a correction always spans
+        notes. (Also why a seeded/imported multi-spouse graph stays possible,
+        which the ambiguous-role ask then puts to the user.)"""
+        if relation == "spouse":
+            self.con.execute(
+                "UPDATE edge SET status='stale', retracted_note_id=? "
+                "WHERE tenant_id=? AND relation='spouse' AND status='active' "
+                "AND (source_note_id IS NULL OR source_note_id<>?) AND ("
+                "(entity_a=? AND entity_b!=?) OR (entity_b=? AND entity_a!=?) OR "
+                "(entity_a=? AND entity_b!=?) OR (entity_b=? AND entity_a!=?))",
+                (note_id, self.tenant_id, note_id,
+                 pa, pb, pa, pb, pb, pa, pb, pa))
+        else:
+            self.con.execute(
+                "UPDATE edge SET status='stale', retracted_note_id=? "
+                "WHERE tenant_id=? AND relation=? AND status='active' "
+                "AND (source_note_id IS NULL OR source_note_id<>?) "
+                "AND entity_a=? AND entity_b!=?",
+                (note_id, self.tenant_id, relation, note_id, pa, pb))
+
+    def retract_edge(self, entity_a: int, entity_b: int, relation: str,
                      note_id: int | None = None) -> bool:
         """Retract a wrong relationship. Same rule as facts: status flip, never
         DELETE — a retracted edge must stay auditable, and traversal simply
         stops seeing it."""
         cur = self.con.execute(
             "UPDATE edge SET status='stale', retracted_note_id=? "
-            "WHERE tenant_id=? AND person_a=? AND person_b=? AND relation=? "
+            "WHERE tenant_id=? AND entity_a=? AND entity_b=? AND relation=? "
             "AND status='active'",
-            (note_id, self.tenant_id, person_a, person_b, relation))
+            (note_id, self.tenant_id, entity_a, entity_b, relation))
         self.con.commit()
         return cur.rowcount > 0
 
@@ -501,22 +1379,22 @@ class Engine:
         """Manual retraction by edge rowid (shown in GET /graph). Same append-
         only flip as retract_edge — never DELETE."""
         row = self.con.execute(
-            "SELECT rowid AS id, person_a, person_b, relation FROM edge "
+            "SELECT rowid AS id, entity_a, entity_b, relation FROM edge "
             "WHERE rowid=? AND tenant_id=? AND status='active'",
             (edge_id, self.tenant_id)).fetchone()
         if row is None:
             return None
-        self.retract_edge(row["person_a"], row["person_b"], row["relation"],
+        self.retract_edge(row["entity_a"], row["entity_b"], row["relation"],
                           note_id=note_id)
         return row
 
-    def active_facts(self, person_id: int) -> list[sqlite3.Row]:
+    def active_facts(self, entity_id: int) -> list[sqlite3.Row]:
         return self.con.execute(
             "SELECT f.* FROM fact f WHERE f.tenant_id=? AND f.status='active' "
-            "AND (f.person_id=? OR EXISTS ("
+            "AND (f.entity_id=? OR EXISTS ("
             "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-            "AND fp.fact_id=f.id AND fp.person_id=?)) ORDER BY f.created_at DESC",
-            (self.tenant_id, person_id, person_id)).fetchall()
+            "AND fp.fact_id=f.id AND fp.entity_id=?)) ORDER BY f.created_at DESC",
+            (self.tenant_id, entity_id, entity_id)).fetchall()
 
     # ---------------- graph traversal ----------------
     def _adjacency(self) -> dict[int, list[tuple[int, str, bool]]]:
@@ -525,10 +1403,10 @@ class Engine:
         Retracted edges are invisible to traversal."""
         adj: dict[int, list[tuple[int, str, bool]]] = {}
         for e in self.con.execute(
-                "SELECT person_a, person_b, relation FROM edge "
+                "SELECT entity_a, entity_b, relation FROM edge "
                 "WHERE tenant_id=? AND status='active'", (self.tenant_id,)):
-            adj.setdefault(e["person_a"], []).append((e["person_b"], e["relation"], True))
-            adj.setdefault(e["person_b"], []).append((e["person_a"], e["relation"], False))
+            adj.setdefault(e["entity_a"], []).append((e["entity_b"], e["relation"], True))
+            adj.setdefault(e["entity_b"], []).append((e["entity_a"], e["relation"], False))
         return adj
 
     def paths(self, a: int, b: int, max_depth: int = 4,
@@ -571,7 +1449,9 @@ class Engine:
                      cap: int = 20) -> list[sqlite3.Row]:
         """Every edge reachable within `depth` hops of any root — the
         neighborhood that answers 'whom do I know from <org>' (person->org is
-        hop 1, that person's family/friends are hop 2)."""
+        hop 1, that person's family/friends are hop 2). Rows carry `id`
+        (edge.rowid, the same id GET /graph and /delete-edge use) so a
+        person-scoped graph view can reference an edge, not just phrase it."""
         adj = self._adjacency()
         reach = set(roots)
         frontier = set(roots)
@@ -582,98 +1462,290 @@ class Engine:
             return []
         ph = ",".join("?" * len(reach))
         return self.con.execute(
-            f"SELECT e.*, pa.canonical_name na, pa.kind ka, "
+            f"SELECT e.rowid AS id, e.*, pa.canonical_name na, pa.kind ka, "
             f"pb.canonical_name nb, pb.kind kb FROM edge e "
-            f"JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
+            f"JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
             f"WHERE e.tenant_id=? AND e.status='active' "
-            f"AND e.person_a IN ({ph}) AND e.person_b IN ({ph}) LIMIT {int(cap)}",
+            f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) LIMIT {int(cap)}",
             (self.tenant_id, *reach, *reach)).fetchall()
+
+    def resolve_lookup(self, name: str, kind: str = "person",
+                       note_vec: list[float] | None = None
+                       ) -> tuple[str, int | None, list[int]]:
+        """Resolve a name a READ path was handed: (decision, entity_id, ids).
+
+        Invariant 3 is not a property of the write path — it is a property of
+        ambiguous names, and "/facts arjun" against two Arjuns has no more of a
+        safe winner than an ingest does. Same slate as `_resolve_mention` (exact
+        aliases ∪ ER rivals), so a listing and an ingest never disagree about
+        who is a candidate.
+
+        What a read must NOT do is `_park`. Parking exists to hold a note's
+        unwritten content until the answer arrives; a lookup carries no payload,
+        so the chosen id travels in the callback itself and nothing is persisted.
+        A parked read would leave a `pending_reference` row behind every time a
+        user idly listed a name and never tapped — the junk accumulation
+        invariant 3 exists to prevent.
+
+        The mention IS the whole query here, so `transcript=name`: there is no
+        surrounding note for s_ctx to score against. Pass `note_vec` to keep the
+        embed outside the DB lock (invariant 16).
+        """
+        kind = kind if kind in KINDS else "person"
+        return self._resolve_mention(
+            name, kind, name, note_vec,
+            er.Evidence.for_tenant(self.con, self.tenant_id, kind))
 
     def describe_entity(self, pid: int) -> dict:
         """Identify an entity well enough for a human to recognise it in a
         confirm chip: kind + the one fact that most distinguishes it.
         '/confirm 7 4' is unanswerable; 'the Zoho where Doshak works' is not."""
         p = self.con.execute(
-            "SELECT id, canonical_name, kind FROM person WHERE id=? AND tenant_id=?",
+            "SELECT id, canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
             (pid, self.tenant_id)).fetchone()
         if p is None:
             return {"id": pid, "name": "?", "kind": "person", "hint": None}
         # Candidate choices should first explain the person's relation to the
         # note-taker — "your spouse" distinguishes duplicate names better than
-        # an arbitrary old fact.
+        # an arbitrary old fact. But a generic "knows" (every contact "knows"
+        # the user) neither reads well as "your knows" nor tells two duplicates
+        # apart, so it yields to a real distinguishing fact.
         self_edge = self.con.execute(
             "SELECT relation FROM edge WHERE tenant_id=? AND status='active' AND "
-            "((person_a=? AND person_b=?) OR (person_a=? AND person_b=?)) "
+            "((entity_a=? AND entity_b=?) OR (entity_a=? AND entity_b=?)) "
             "LIMIT 1",
             (self.tenant_id, pid, self.self_id, self.self_id, pid)).fetchone()
-        if self_edge:
+        hint = None
+        if self_edge and self_edge["relation"] not in _GENERIC_SELF_RELATIONS:
             hint = f"your {self_edge['relation'].replace('_', ' ')}"
-        else:
-            hint = None
+        if hint is None:                        # the single most-distinguishing fact
             top = self.briefing_by_id(pid, top=1)
             if top:
                 hint = top[0][1]["text"]
-        if hint is None:                        # no facts: describe by relationship
+        if hint is None:                        # no facts: a non-generic edge
             e = self.con.execute(
                 "SELECT e.relation, pa.canonical_name na, pb.canonical_name nb, "
-                "e.person_a FROM edge e "
-                "JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
+                "e.entity_a FROM edge e "
+                "JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
                 "WHERE e.tenant_id=? AND e.status='active' "
-                "AND (e.person_a=? OR e.person_b=?) LIMIT 1",
-                (self.tenant_id, pid, pid)).fetchone()
+                "AND (e.entity_a=? OR e.entity_b=?) "
+                "AND e.relation NOT IN (%s) LIMIT 1"
+                % ",".join("?" * len(_GENERIC_SELF_RELATIONS)),
+                (self.tenant_id, pid, pid, *_GENERIC_SELF_RELATIONS)).fetchone()
             if e:
-                other = e["nb"] if e["person_a"] == pid else e["na"]
+                other = e["nb"] if e["entity_a"] == pid else e["na"]
                 hint = f"{e['relation'].replace('_', ' ')} {other}"
+        if hint is None and self_edge:          # last resort: "your knows" beats nothing
+            hint = f"your {self_edge['relation'].replace('_', ' ')}"
         return {"id": pid, "name": p["canonical_name"], "kind": p["kind"],
                 "hint": hint}
 
-    def merge_person(self, dup_id: int, target_id: int) -> None:
+    def merge_entity(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
         aliases and edges move; provenance untouched; dup row removed."""
-        if not (self._owns_person(dup_id) and self._owns_person(target_id)):
+        if not (self._owns_entity(dup_id) and self._owns_entity(target_id)):
             raise ValueError("merge targets must belong to this tenant")
         if dup_id == self.self_id or target_id == self.self_id:
             raise ValueError("cannot merge SELF")
         c = self.con
         tid = self.tenant_id
-        c.execute("UPDATE fact SET person_id=? WHERE person_id=? AND tenant_id=?",
+        c.execute("UPDATE fact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("UPDATE OR IGNORE fact_participant SET person_id=? "
-                  "WHERE person_id=? AND tenant_id=?",
+        c.execute("UPDATE OR IGNORE fact_participant SET entity_id=? "
+                  "WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("DELETE FROM fact_participant WHERE person_id=? AND tenant_id=?",
+        c.execute("DELETE FROM fact_participant WHERE entity_id=? AND tenant_id=?",
                   (dup_id, tid))
-        c.execute("UPDATE OR IGNORE contact SET person_id=? WHERE person_id=? AND tenant_id=?",
+        c.execute("UPDATE OR IGNORE contact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("DELETE FROM contact WHERE person_id=? AND tenant_id=?", (dup_id, tid))
-        c.execute("UPDATE gift SET person_id=? WHERE person_id=? AND tenant_id=?",
+        c.execute("DELETE FROM contact WHERE entity_id=? AND tenant_id=?", (dup_id, tid))
+        c.execute("UPDATE gift SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("UPDATE media SET person_id=? WHERE person_id=? AND tenant_id=?",
+        c.execute("UPDATE media SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("UPDATE OR IGNORE alias SET person_id=? WHERE person_id=? AND tenant_id=?",
+        c.execute("UPDATE OR IGNORE alias SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("DELETE FROM alias WHERE person_id=? AND tenant_id=?", (dup_id, tid))
-        c.execute("UPDATE OR IGNORE edge SET person_a=? WHERE person_a=? AND tenant_id=?",
+        c.execute("DELETE FROM alias WHERE entity_id=? AND tenant_id=?", (dup_id, tid))
+        # The token index follows its alias, or the merged-away name stops
+        # blocking and the survivor becomes unfindable by that spelling.
+        c.execute("UPDATE OR IGNORE alias_token SET entity_id=? "
+                  "WHERE entity_id=? AND tenant_id=?", (target_id, dup_id, tid))
+        c.execute("DELETE FROM alias_token WHERE entity_id=? AND tenant_id=?",
+                  (dup_id, tid))
+        c.execute("UPDATE OR IGNORE edge SET entity_a=? WHERE entity_a=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("UPDATE OR IGNORE edge SET person_b=? WHERE person_b=? AND tenant_id=?",
+        c.execute("UPDATE OR IGNORE edge SET entity_b=? WHERE entity_b=? AND tenant_id=?",
                   (target_id, dup_id, tid))
-        c.execute("DELETE FROM edge WHERE tenant_id=? AND (person_a=? OR person_b=?)",
+        c.execute("DELETE FROM edge WHERE tenant_id=? AND (entity_a=? OR entity_b=?)",
                   (tid, dup_id, dup_id))
-        c.execute("DELETE FROM person WHERE id=? AND tenant_id=?", (dup_id, tid))
+        c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
+
+    def split_fact(self, fact_id: int, target_id: int | None = None,
+                   new_name: str | None = None,
+                   correction_note_id: int | None = None) -> dict:
+        """merge_entity's inverse — the recovery path for a silent wrong bind.
+
+        "That wasn't the Sahal I know": the note behind `fact_id` was filed
+        against the wrong same-named person. No detector can catch every such
+        collision at ingest time (the distinguishing information is often not
+        in the note), so being able to repair one cheaply is what makes silent
+        binding safe at all. Everything that note wrote against that entity
+        moves to the right person: facts supersede-and-recreate (invariant 1 —
+        the misattribution stays auditable as stale history, never rewritten),
+        edges retract-and-recreate, vectors copy by blob (same text, same
+        embedder space — zero network, safe under the lock).
+
+        Where they move: `target_id` names an EXISTING person ("it was Shahal,
+        not Sahal"); otherwise a new entity is created — named `new_name` when
+        the correction names someone unknown, else a namesake ("that was
+        another Sahal"). A namesake makes the name ambiguous ON PURPOSE: every
+        future bare mention hits the ≥2-candidates path and asks (self-heal).
+
+        `correction_note_id` is provenance for WHY the rows flipped — the
+        correction utterance's note — falling back to the original note.
+        """
+        f = self.con.execute(
+            "SELECT * FROM fact WHERE id=? AND tenant_id=?",
+            (fact_id, self.tenant_id)).fetchone()
+        if f is None:
+            raise ValueError(f"unknown fact: {fact_id}")
+        wrong, note_id = f["entity_id"], f["source_note_id"]
+        if wrong == self.self_id:
+            raise ValueError("cannot split facts off the reserved SELF entity")
+        ent = self.con.execute(
+            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
+            (wrong, self.tenant_id)).fetchone()
+        if target_id is not None:
+            if target_id == wrong:
+                raise ValueError("that is the person the facts are already on")
+            if target_id == self.self_id:
+                raise ValueError("cannot move facts onto the reserved SELF entity")
+            tgt = self.con.execute(
+                "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
+                (target_id, self.tenant_id)).fetchone()
+            if tgt is None:
+                raise ValueError(f"unknown entity: {target_id}")
+            if tgt["kind"] != ent["kind"]:
+                raise ValueError(
+                    f"cannot move facts from a {ent['kind']} to a {tgt['kind']}")
+            new_pid, new_name_out = target_id, tgt["canonical_name"]
+        else:
+            new_pid = er.create_entity(
+                self.con, (new_name or ent["canonical_name"]).strip(),
+                ent["kind"], self.tenant_id)
+            new_name_out = (new_name or ent["canonical_name"]).strip()
+        retract_ref = correction_note_id or note_id
+        c, tid = self.con, self.tenant_id
+
+        moved_facts = 0
+        for old in c.execute(          # fetchall: the loop inserts into `fact`
+                "SELECT * FROM fact WHERE tenant_id=? AND source_note_id=? "
+                "AND entity_id=? AND status='active'",
+                (tid, note_id, wrong)).fetchall():
+            nid = c.execute(
+                "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,"
+                "event_time,recurrence,is_loop,status,supersedes_fact_id,"
+                "source_note_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, new_pid, old["text"], old["category"], old["event_date"],
+                 old["event_time"], old["recurrence"], old["is_loop"], "active",
+                 old["id"], note_id, old["created_at"])).lastrowid
+            c.execute(   # same text, same embedder space: the vector transfers
+                "INSERT INTO fact_vec(fact_id, tenant_id, embedding) "
+                "SELECT ?, tenant_id, embedding FROM fact_vec WHERE fact_id=? "
+                "AND tenant_id=?", (nid, old["id"], tid))
+            # Participants follow; the wrongly-bound subject becomes the new one.
+            for fp in c.execute(
+                    "SELECT * FROM fact_participant WHERE tenant_id=? AND fact_id=?",
+                    (tid, old["id"])).fetchall():
+                c.execute(
+                    "INSERT OR IGNORE INTO fact_participant(tenant_id,fact_id,"
+                    "entity_id,role,source_note_id,created_at) VALUES(?,?,?,?,?,?)",
+                    (tid, nid, new_pid if fp["entity_id"] == wrong else fp["entity_id"],
+                     fp["role"], fp["source_note_id"], fp["created_at"]))
+            c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
+                      (old["id"], tid))
+            moved_facts += 1
+        # A shared fact owned by someone else may still list the wrong person as
+        # a participant — repoint those rows (they carry no status column).
+        # Scoped to OTHER entities' still-active facts: the stale (moved) facts'
+        # participant rows are history and must keep their old attribution.
+        c.execute(
+            "UPDATE OR IGNORE fact_participant SET entity_id=? WHERE tenant_id=? "
+            "AND source_note_id=? AND entity_id=? AND fact_id IN ("
+            "SELECT id FROM fact WHERE tenant_id=? AND source_note_id=? "
+            "AND entity_id!=? AND status='active')",
+            (new_pid, tid, note_id, wrong, tid, note_id, wrong))
+
+        moved_edges = 0
+        for e in c.execute(
+                "SELECT rowid AS id, * FROM edge WHERE tenant_id=? AND "
+                "source_note_id=? AND (entity_a=? OR entity_b=?) "
+                "AND status='active'", (tid, note_id, wrong, wrong)).fetchall():
+            c.execute("UPDATE edge SET status='stale', retracted_note_id=? "
+                      "WHERE rowid=? AND tenant_id=?", (retract_ref, e["id"], tid))
+            c.execute(
+                "INSERT OR IGNORE INTO edge(tenant_id,entity_a,entity_b,relation,"
+                "attrs,source_note_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                (tid, new_pid if e["entity_a"] == wrong else e["entity_a"],
+                 new_pid if e["entity_b"] == wrong else e["entity_b"],
+                 e["relation"], e["attrs"], note_id, e["created_at"]))
+            moved_edges += 1
+
+        for table in ("contact", "gift"):
+            c.execute(
+                f"UPDATE OR IGNORE {table} SET entity_id=? WHERE tenant_id=? "
+                f"AND source_note_id=? AND entity_id=?",
+                (new_pid, tid, note_id, wrong))
+        c.commit()
+        return {"new_entity_id": new_pid, "name": new_name_out,
+                "moved_facts": moved_facts, "moved_edges": moved_edges,
+                "target_existed": target_id is not None}
+
+    def add_alias_explicit(self, name: str, alias: str) -> dict:
+        """User-declared nickname: '/alias Dishana = Disha'. Resolves the base
+        by exact alias (or '#<id>'), then teaches the spelling — after which
+        both names resolve to her and neither ever asks. Ambiguous base returns
+        the slate instead of guessing (invariant 3)."""
+        name, alias = name.strip(), alias.strip()
+        if not name or not alias:
+            raise ValueError("both a name and an alias are required")
+        if is_self_mention(alias):
+            raise ValueError(f"{alias!r} is reserved for the note-taker")
+        if is_self_mention(name):
+            ids = [self.self_id]
+        elif name.startswith("#") and name[1:].isdigit():
+            pid = int(name[1:])
+            ids = [pid] if (self._owns_entity(pid) and pid != self.self_id) else []
+        else:
+            ids = []
+            for kind in ("person", "org", "place", "group", "event"):
+                ids = self._exact_candidates(name, kind)
+                if ids:
+                    break
+        if not ids:
+            raise ValueError(f"no entity called {name!r} — say a note about "
+                             f"them first, or use #<id> from /entities")
+        if len(ids) > 1:
+            return {"added": False,
+                    "candidates": [self.describe_entity(i) for i in ids]}
+        er.add_alias(self.con, ids[0], alias, self.tenant_id)
+        self.con.commit()
+        return {"added": True, "entity_id": ids[0], "alias": alias,
+                "entity": self.describe_entity(ids[0])}
 
     def attach_media(self, person_mention: str, local_path: str,
                      tg_file_id: str | None = None,
                      caption: str | None = None) -> tuple[int, int]:
         """Attach a photo to a person (resolve mention, create if new).
-        Returns (media_id, person_id)."""
+        Returns (media_id, entity_id)."""
         # Media follows the same reserved-SELF invariant as facts and edges:
         # "me"/"my"/"myself"/"user" must never create a second user entity.
         pid = (self.self_id if is_self_mention(person_mention)
                else self._resolve_or_create(person_mention,
                                             caption or person_mention))
         mid = self.con.execute(
-            "INSERT INTO media(tenant_id, person_id, local_path, tg_file_id, caption, created_at)"
+            "INSERT INTO media(tenant_id, entity_id, local_path, tg_file_id, caption, created_at)"
             " VALUES(?,?,?,?,?,?)",
             (self.tenant_id, pid, local_path, tg_file_id, caption, now())).lastrowid
         self.con.commit()
@@ -683,13 +1755,14 @@ class Engine:
         if is_self_mention(person):
             pid = self.self_id
         else:
-            r = er.resolve(self.con, person, person, tenant_id=self.tenant_id)
-            if r.person_id is None:
+            r = er.resolve(self.con, person, person, tenant_id=self.tenant_id,
+                           embedder=self.embedder)
+            if r.entity_id is None:
                 return []
-            pid = r.person_id
+            pid = r.entity_id
         return self.con.execute(
-            "SELECT m.*, p.canonical_name FROM media m JOIN person p ON p.id=m.person_id "
-            "WHERE m.tenant_id=? AND m.person_id=? ORDER BY m.created_at DESC",
+            "SELECT m.*, p.canonical_name FROM media m JOIN entity p ON p.id=m.entity_id "
+            "WHERE m.tenant_id=? AND m.entity_id=? ORDER BY m.created_at DESC",
             (self.tenant_id, pid)).fetchall()
 
     def resolve_loop(self, fact_id: int) -> None:
@@ -700,29 +1773,42 @@ class Engine:
 
     # ---------------- retrieval (§6) ----------------
     def ask(self, query: str, person: str | None = None, top: int = 5,
-            *, person_id: int | None = None) -> list[sqlite3.Row]:
-        """Retrieve facts, optionally scoped to an already-resolved entity id."""
-        if person and person_id is not None:
-            raise ValueError("pass either person or person_id, not both")
-        pid = person_id
+            *, entity_id: int | None = None,
+            query_vec: list[float] | None = None) -> list[sqlite3.Row]:
+        """Retrieve facts, optionally scoped to an already-resolved entity id.
+
+        `query_vec` lets the caller embed the query BEFORE taking the lock (a
+        network call once the embedder is semantic — Phase 2 query path)."""
+        if person and entity_id is not None:
+            raise ValueError("pass either person or entity_id, not both")
+        if query_vec is None:
+            query_vec = self.embedder.embed(query)
+        pid = entity_id
         if person:
-            r = er.resolve(self.con, person, query, tenant_id=self.tenant_id)
-            pid = r.person_id
+            r = er.resolve(self.con, person, query, tenant_id=self.tenant_id,
+                           embedder=self.embedder, note_vec=query_vec)
+            pid = r.entity_id
         pfilter = (
-            "AND (f.person_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
-            "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.person_id=?))"
+            "AND (f.entity_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
+            "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.entity_id=?))"
             if pid is not None else "")
         pargs = (self.tenant_id, *((pid, pid) if pid is not None else ()))
 
-        # Retriever 1: BM25 via FTS5
-        fts_q = " OR ".join(t for t in query.lower().split() if t.isalnum()) or query
-        lex = [r["id"] for r in self.con.execute(
-            f"SELECT f.id FROM fact_fts ft JOIN fact f ON f.id=ft.rowid "
-            f"WHERE fact_fts MATCH ? AND f.tenant_id=? AND f.status='active' {pfilter} "
-            f"ORDER BY bm25(fact_fts) LIMIT 20", (fts_q, *pargs))]
+        # Retriever 1: BM25 via FTS5. Build the MATCH query from word tokens only
+        # — never pass raw user text (an apostrophe or "?" is FTS5 syntax and
+        # crashes the query). If nothing survives tokenization, skip FTS entirely
+        # and let the cosine retriever carry the query (RRF tolerates an empty list).
+        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        lex: list[int] = []
+        if tokens:
+            fts_q = " OR ".join(tokens)
+            lex = [r["id"] for r in self.con.execute(
+                f"SELECT f.id FROM fact_fts ft JOIN fact f ON f.id=ft.rowid "
+                f"WHERE fact_fts MATCH ? AND f.tenant_id=? AND f.status='active' {pfilter} "
+                f"ORDER BY bm25(fact_fts) LIMIT 20", (fts_q, *pargs))]
 
         # Retriever 2: brute-force cosine
-        qv = embed.embed(query)
+        qv = query_vec
         scored = []
         for r in self.con.execute(
                 f"SELECT f.id, v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
@@ -741,41 +1827,612 @@ class Engine:
             return []
         ph = ",".join("?" * len(ordered))
         rows = self.con.execute(
-            f"SELECT f.*, p.canonical_name FROM fact f JOIN person p ON p.id=f.person_id "
+            f"SELECT f.*, p.canonical_name FROM fact f JOIN entity p ON p.id=f.entity_id "
             f"WHERE f.tenant_id=? AND f.id IN ({ph})",
             (self.tenant_id, *ordered)).fetchall()
         by_id = {r["id"]: r for r in rows}
         return [by_id[i] for i in ordered if i in by_id]
 
+    def facts_in_window(self, start: str, end: str,
+                        entity_ids: list[int] | None = None,
+                        cap: int = 12, told_cap: int | None = None
+                        ) -> list[tuple[sqlite3.Row, str | None]]:
+        """Active facts a date window selects — the read instrument for
+        "anything coming up next month?" (extract.find_window resolves the
+        phrase; this resolves the facts). Content retrieval cannot answer a
+        question whose only selector is a date range: RRF finds "next month"
+        as WORDS, so "nikah on 12th next month" surfaced only when the phrasing
+        happened to survive into the fact text. This selects by the indexed
+        date columns instead.
+
+        Three arms, deduped by fact id, `cap`-bounded:
+        - event: one-shot facts with event_date inside [start, end];
+        - yearly: recurrence='yearly' facts whose OCCURRENCE falls inside the
+          window (invariant 13 — a birthday stored as 1990-08-12 IS "coming up"
+          every August; a plain BETWEEN would drop every birthday), sharing
+          _event_epoch's Feb-29 -> Feb-28 fallback;
+        - told: when the window is not entirely in the future, facts SAVED in
+          it (created_at, tenant-tz day bounds — invariant 17). "What did I
+          tell you yesterday" is about the recording act, which lives on
+          whatever entity the note was about, so this arm answers it even when
+          the fact carries no event_date. A future window skips it: nothing
+          can have been told in the future. `told_cap` (default: cap) bounds
+          this arm alone — a week window over an active journal saves far
+          more than it schedules, and the told rows must never crowd the
+          dated ones out of the context budget.
+
+        Returns (row, window_date) pairs: window_date is the ISO day the row
+        occupies in the window (the occurrence for yearly rows), for the
+        caller to render a precomputed distance phrase (invariant 11 — the
+        model copies "in 3w", it never subtracts dates). None for told-only
+        rows, whose _fact_line already carries the saved age. Event rows come
+        soonest-first, told-only rows newest-first."""
+        pfilter = (
+            "AND (f.entity_id IN ({ids}) OR EXISTS (SELECT 1 FROM "
+            "fact_participant fp WHERE fp.tenant_id=f.tenant_id "
+            "AND fp.fact_id=f.id AND fp.entity_id IN ({ids})))".format(
+                ids=",".join("?" * len(entity_ids)))
+            if entity_ids else "")
+        pargs = tuple(entity_ids) * 2 if entity_ids else ()
+        base = (f"SELECT f.*, p.canonical_name FROM fact f "
+                f"JOIN entity p ON p.id=f.entity_id "
+                f"WHERE f.tenant_id=? AND f.status='active' {pfilter} ")
+
+        dated: list[tuple[str, sqlite3.Row]] = []           # (window_date, row)
+        for r in self.con.execute(
+                base + "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
+                "AND f.event_date BETWEEN ? AND ? ORDER BY f.event_date "
+                f"LIMIT {int(cap)}",
+                (self.tenant_id, *pargs, start, end)):
+            dated.append((r["event_date"], r))
+        start_d = _dt.date.fromisoformat(start)
+        end_d = _dt.date.fromisoformat(end)
+        for r in self.con.execute(
+                base + "AND f.recurrence='yearly' AND f.event_date IS NOT NULL",
+                (self.tenant_id, *pargs)):
+            try:
+                t = time.strptime(r["event_date"], "%Y-%m-%d")
+            except (ValueError, TypeError):
+                continue
+            for year in range(start_d.year, end_d.year + 1):
+                for day in (t.tm_mday, t.tm_mday - 1):  # Feb 29 -> Feb 28
+                    try:
+                        occ = _dt.date(year, t.tm_mon, day)
+                    except ValueError:
+                        continue
+                    if start_d <= occ <= end_d:
+                        dated.append((occ.isoformat(), r))
+                    break
+        dated.sort(key=lambda dr: (dr[0], dr[1]["id"]))
+
+        told: list[sqlite3.Row] = []
+        if start_d <= self.today_date():
+            tz = self._tzinfo()
+            lo = _dt.datetime.combine(start_d, _dt.time.min, tz).timestamp()
+            hi = _dt.datetime.combine(
+                end_d + _dt.timedelta(days=1), _dt.time.min, tz).timestamp()
+            told = self.con.execute(
+                base + "AND f.created_at >= ? AND f.created_at < ? "
+                f"ORDER BY f.created_at DESC "
+                f"LIMIT {int(cap if told_cap is None else told_cap)}",
+                (self.tenant_id, *pargs, lo, hi)).fetchall()
+
+        out: list[tuple[sqlite3.Row, str | None]] = []
+        seen: set[int] = set()
+        for wd, r in dated:
+            if r["id"] not in seen and len(out) < cap:
+                seen.add(r["id"])
+                out.append((r, wd))
+        for r in told:
+            if r["id"] not in seen and len(out) < cap:
+                seen.add(r["id"])
+                out.append((r, None))
+        return out
+
     # ---------------- briefing (§7) ----------------
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
-        r = er.resolve(self.con, person, person, tenant_id=self.tenant_id)
-        if r.person_id is None:
+        r = er.resolve(self.con, person, person, tenant_id=self.tenant_id,
+                       embedder=self.embedder)
+        if r.entity_id is None:
             return []
-        return self.briefing_by_id(r.person_id, top, today)
+        return self.briefing_by_id(r.entity_id, top, today)
 
-    def briefing_by_id(self, person_id: int, top: int = 3,
+    def briefing_by_id(self, entity_id: int, top: int = 3,
                        today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
         today = today or time.time()
         row = self.con.execute(
-            "SELECT importance FROM person WHERE id=? AND tenant_id=?",
-            (person_id, self.tenant_id)).fetchone()
+            "SELECT importance FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
         if row is None:
             return []
         imp = row[0]
         out = []
         for f in self.con.execute(
-                "SELECT f.*, p.canonical_name FROM fact f JOIN person p ON p.id=f.person_id "
+                "SELECT f.*, p.canonical_name FROM fact f JOIN entity p ON p.id=f.entity_id "
                 "WHERE f.tenant_id=? AND f.status='active' AND "
-                "(f.person_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
-                "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.person_id=?))",
-                (self.tenant_id, person_id, person_id)):
+                "(f.entity_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
+                "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.entity_id=?))",
+                (self.tenant_id, entity_id, entity_id)):
             dt_days = max(0.0, (today - f["created_at"]) / 86400.0)
             score = W_LOOP * f["is_loop"] + W_REC * math.exp(-LAMBDA * dt_days) + W_IMP * imp
-            ed = _event_epoch(f["event_date"], f["recurrence"], today)
+            ed = _event_epoch(f["event_date"], f["recurrence"], today, self._tzinfo())
             if ed is not None:
                 score += W_DATE * math.exp(-abs(ed - today) / 86400.0 / DATE_TAU_DAYS)
             out.append((score, f))
         out.sort(key=lambda x: -x[0])
         return out[:top]
+
+    # ---------------- proactive briefings (Phase 4.1) ----------------
+    def due_briefings(self, within_days: int = 3,
+                      today: float | None = None) -> list[dict]:
+        """Dated facts and open loops whose (nearest) occurrence is in
+        [today, today+within_days], grouped by person and hard-capped at 3 each
+        (invariant 4). Recurrence='yearly' uses the nearest occurrence, so a
+        birthday surfaces every year. Days are counted in the tenant's timezone."""
+        today = today or time.time()
+        tz = self._tzinfo()
+        today_d = self.today_date(today)
+        groups: dict[int, dict] = {}
+        for f in self.con.execute(
+                "SELECT f.*, p.canonical_name FROM fact f "
+                "JOIN entity p ON p.id=f.entity_id "
+                "WHERE f.tenant_id=? AND f.status='active' AND f.event_date IS NOT NULL",
+                (self.tenant_id,)):
+            ed = _event_epoch(f["event_date"], f["recurrence"], today, tz)
+            if ed is None:
+                continue
+            delta = (self.today_date(ed) - today_d).days
+            if not 0 <= delta <= within_days:
+                continue
+            g = groups.setdefault(f["entity_id"], {
+                "entity_id": f["entity_id"], "entity": f["canonical_name"], "facts": []})
+            g["facts"].append((delta, f))
+        out = []
+        for g in groups.values():
+            g["facts"].sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
+            out.append({
+                "entity_id": g["entity_id"], "entity": g["entity"],
+                "briefing": [{"fact_id": f["id"], "text": f["text"],
+                              "is_loop": bool(f["is_loop"]), "days_until": delta,
+                              "event_date": f["event_date"], "event_time": f["event_time"]}
+                             for delta, f in g["facts"][:3]]})
+        out.sort(key=lambda x: x["briefing"][0]["days_until"])
+        return out
+
+    # ---------------- export / import (Phase 4.3) ----------------
+    def _dump(self, sql: str) -> list[dict]:
+        """Tenant-scoped rows as plain dicts, minus the redundant tenant_id."""
+        return [{k: r[k] for k in r.keys() if k != "tenant_id"}
+                for r in self.con.execute(sql, (self.tenant_id,))]
+
+    def export(self) -> dict:
+        """Full tenant dump — the backup story. Stale facts and retracted edges
+        are INCLUDED: history is the product (invariant 1), and provenance
+        (source_note_id + the notes themselves) must survive a round trip
+        (invariant 2). Media is metadata only; blobs stay on disk."""
+        return {
+            "tenant_id": self.tenant_id,
+            "exported_at": now(),
+            "entities": self._dump(
+                "SELECT id, canonical_name, kind, importance, created_at FROM entity "
+                "WHERE tenant_id=? ORDER BY id"),
+            "aliases": self._dump(
+                "SELECT entity_id, name FROM alias "
+                "WHERE tenant_id=? ORDER BY entity_id, name"),
+            "notes": self._dump(
+                "SELECT id, raw_transcript, created_at FROM note "
+                "WHERE tenant_id=? ORDER BY id"),
+            "facts": self._dump(                     # every status, including stale
+                "SELECT * FROM fact WHERE tenant_id=? ORDER BY id"),
+            "fact_participants": self._dump(
+                "SELECT fact_id, entity_id, role, source_note_id, created_at "
+                "FROM fact_participant WHERE tenant_id=? ORDER BY fact_id, entity_id"),
+            "edges": self._dump(                     # every status, including stale
+                "SELECT rowid AS id, entity_a, entity_b, relation, attrs, status, "
+                "source_note_id, retracted_note_id, created_at FROM edge "
+                "WHERE tenant_id=? ORDER BY rowid"),
+            "contacts": self._dump(
+                "SELECT id, entity_id, channel, value, source_note_id, created_at "
+                "FROM contact WHERE tenant_id=? ORDER BY id"),
+            "gifts": self._dump(
+                "SELECT id, entity_id, item, direction, occasion, event_date, "
+                "source_note_id, created_at FROM gift WHERE tenant_id=? ORDER BY id"),
+            "media": self._dump(
+                "SELECT id, entity_id, kind, local_path, tg_file_id, caption, "
+                "created_at FROM media WHERE tenant_id=? ORDER BY id"),
+        }
+
+    # Wipe order: children before parents. Every one of these tables is
+    # tenant-scoped, so a wipe never reaches another tenant's rows.
+    _WIPE_ORDER = ("conversation_turn", "notification_log", "fact_vec",
+                   "pending_reference", "er_log",
+                   "media", "gift", "contact", "edge", "fact_participant",
+                   "fact", "alias_token", "alias", "note", "entity")
+
+    def _wipe_tenant(self) -> dict:
+        """DELETE every graph row for this tenant; return what was removed.
+
+        The caller owns the transaction and must have deferred FK checks — this
+        is one half of a destructive operation, never a complete one: it leaves
+        the tenant without the SELF node invariant 10 requires, and the FTS index
+        stale. Use `clear()` or `import_graph()`, which finish the job.
+        """
+        removed = {t: self.con.execute(
+            f"SELECT COUNT(*) FROM {t} WHERE tenant_id=?",
+            (self.tenant_id,)).fetchone()[0] for t in ("entity", "fact", "note")}
+        for table in self._WIPE_ORDER:
+            self.con.execute(f"DELETE FROM {table} WHERE tenant_id=?",
+                             (self.tenant_id,))
+        return removed
+
+    def _ensure_self(self) -> None:
+        """Re-seed the tenant's reserved SELF node if the wipe took it (invariant
+        10). A tenant without SELF can never answer "how do I know X" again."""
+        if self.con.execute(
+                "SELECT 1 FROM entity WHERE tenant_id=? AND kind='self'",
+                (self.tenant_id,)).fetchone() is None:
+            self.con.execute(
+                "INSERT INTO entity(tenant_id, canonical_name, kind, importance,"
+                " created_at) VALUES(?, 'me', 'self', 1.0, 0)", (self.tenant_id,))
+
+    def clear(self) -> dict:
+        """Delete this tenant's entire graph. Irreversible: there is no snapshot
+        behind it, so every caller must confirm with the user first.
+
+        What survives: the tenant row itself (with its timezone — a setting, not
+        data) and its reserved SELF node, re-seeded empty. The user keeps talking
+        to the same bot; it just no longer remembers anything.
+        """
+        con = self.con
+        con.commit()                    # start from a clean transaction boundary
+        con.execute("PRAGMA defer_foreign_keys=ON")
+        try:
+            removed = self._wipe_tenant()
+            self._ensure_self()
+            con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        self.self_id = tenant_self_id(con, self.tenant_id)   # SELF was re-seeded
+        return {"removed": removed}
+
+    def prepare_import(self, payload: dict) -> PreparedImport:
+        """Validate an export dump and embed every fact — NO DB access, so the
+        embedding (a network call under GeminiEmbedder) runs outside the lock.
+
+        Vectors are recomputed here rather than carried in the dump: vectors from
+        different embedders are not comparable (invariant 6), so re-embedding is
+        what lets a dump restore into a store on any embedder.
+        """
+        if not isinstance(payload, dict) or not all(
+                isinstance(payload.get(k), list)
+                for k in ("entities", "notes", "facts")):
+            raise ValueError(
+                "not a relation_os export: expected entities, notes and facts lists")
+        vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
+            [str(f.get("text") or "") for f in payload["facts"]])]
+        return PreparedImport(payload, vecs)
+
+    def import_graph(self, prepared: PreparedImport) -> dict:
+        """REPLACE this tenant's whole graph with an exported dump.
+
+        Destructive by design. Append-only (invariant 1) is a rule about how a
+        graph EVOLVES:
+        merging a dump into a live graph would either duplicate every entity or
+        silently reconcile ids, and a silent wrong merge is exactly what invariant
+        3 forbids. Replacing the whole tenant is the one semantics a user can
+        actually predict — so callers must confirm first, and the restore is
+        atomic: any bad row rolls the tenant back to what it was.
+
+        Ids are remapped, never reused: entity ids are globally unique across
+        tenants, so a dump's ids belong to the store that produced it. Stale facts
+        and retracted edges come back as they were — history is the product.
+        er_log and the notification log are NOT in the dump and do not survive:
+        they index rows that no longer exist.
+        """
+        payload, vecs = prepared.payload, prepared.fact_vecs
+        if len(vecs) != len(payload["facts"]):
+            raise ValueError("prepared vectors do not match the dump's facts")
+        con, ts = self.con, now()
+        con.commit()                    # start from a clean transaction boundary
+        # Deferring FK checks to COMMIT is what makes a whole-tenant wipe legal:
+        # fact.supersedes_fact_id and every source_note_id point inside the set
+        # being deleted, so row-at-a-time enforcement would reject the deletes.
+        # SQLite resets this pragma at COMMIT/ROLLBACK.
+        con.execute("PRAGMA defer_foreign_keys=ON")
+        try:
+            removed = self._wipe_tenant()
+            counts = self._restore(payload, vecs, ts)
+            # The FTS index is external-content with an insert trigger only, so a
+            # delete leaves it stale and SQLite reuses the freed rowids — a stale
+            # entry would then match a brand-new fact. Rebuild from the fact table.
+            con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        self.self_id = tenant_self_id(con, self.tenant_id)   # SELF was re-inserted
+        return {"restored": counts, "removed": removed,
+                "source_tenant": payload.get("tenant_id"),
+                "exported_at": payload.get("exported_at")}
+
+    def _restore(self, payload: dict, vecs: list[bytes], ts: float) -> dict:
+        """Insert a dump's rows under fresh ids. Caller owns the transaction."""
+        con = self.con
+
+        def _ref(mapping: dict, old, table: str, optional: bool = False):
+            """Old id -> new id, or a hard error: a dangling reference means the
+            dump is inconsistent, and half a graph is worse than none."""
+            if old is None:
+                return None
+            new = mapping.get(old)
+            if new is None:
+                if optional:
+                    return None
+                raise ValueError(
+                    f"export references unknown {table} id {old}")
+            return new
+
+        notes: dict = {}
+        for n in payload["notes"]:
+            notes[n.get("id")] = con.execute(
+                "INSERT INTO note(tenant_id, raw_transcript, created_at)"
+                " VALUES(?,?,?)",
+                (self.tenant_id, str(n.get("raw_transcript") or ""),
+                 n.get("created_at") or ts)).lastrowid
+
+        entities: dict = {}
+        for p in payload["entities"]:
+            kind = p.get("kind") or "person"
+            if kind not in KINDS and kind != "self":
+                raise ValueError(f"export has an unknown entity kind: {kind!r}")
+            entities[p.get("id")] = con.execute(
+                "INSERT INTO entity(tenant_id, canonical_name, kind, importance,"
+                " created_at) VALUES(?,?,?,?,?)",
+                (self.tenant_id, str(p.get("canonical_name") or "?"), kind,
+                 float(p.get("importance") or 1.0),
+                 p.get("created_at") or ts)).lastrowid
+        # A dump with no SELF (hand-rolled, or from an older schema) gets a fresh
+        # one rather than a tenant that can never answer "how do I know X".
+        self._ensure_self()
+
+        for a in payload.get("aliases", []):
+            pid = _ref(entities, a.get("entity_id"), "entity")
+            name = str(a.get("name") or "")
+            # A dump from before the phonetic_key drop still carries the field;
+            # it is ignored rather than rejected — nothing reads it any more.
+            con.execute(
+                "INSERT OR IGNORE INTO alias(tenant_id, entity_id, name)"
+                " VALUES(?,?,?)",
+                (self.tenant_id, pid, a.get("name")))
+            # Tokens are derived, never carried in the dump: a restore rebuilds
+            # them so an old export still blocks correctly under the current
+            # tokenizer (and so a hand-rolled dump cannot poison the index).
+            er.index_tokens(con, pid, name, self.tenant_id)
+
+        facts: dict = {}
+        for f, vec in zip(payload["facts"], vecs):
+            fid = con.execute(
+                "INSERT INTO fact(tenant_id, entity_id, text, category, event_date,"
+                " event_time, recurrence, is_loop, status, source_note_id,"
+                " created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (self.tenant_id, _ref(entities, f.get("entity_id"), "entity"),
+                 str(f.get("text") or ""), f.get("category"), f.get("event_date"),
+                 f.get("event_time"), f.get("recurrence"),
+                 1 if f.get("is_loop") else 0, f.get("status") or "active",
+                 _ref(notes, f.get("source_note_id"), "note"),
+                 f.get("created_at") or ts)).lastrowid
+            facts[f.get("id")] = fid
+            con.execute(
+                "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",
+                (fid, self.tenant_id, vec))
+        # Second pass: a fact's supersedes target may be inserted after it, and the
+        # correction chain is what answers "why did it once think this?".
+        for f in payload["facts"]:
+            if f.get("supersedes_fact_id") is not None:
+                con.execute(
+                    "UPDATE fact SET supersedes_fact_id=? WHERE id=?",
+                    (_ref(facts, f["supersedes_fact_id"], "fact"),
+                     facts[f.get("id")]))
+
+        for fp in payload.get("fact_participants", []):
+            con.execute(
+                "INSERT OR IGNORE INTO fact_participant(tenant_id, fact_id,"
+                " entity_id, role, source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, _ref(facts, fp.get("fact_id"), "fact"),
+                 _ref(entities, fp.get("entity_id"), "entity"), fp.get("role"),
+                 _ref(notes, fp.get("source_note_id"), "note"),
+                 fp.get("created_at") or ts))
+
+        edges = 0
+        for e in payload.get("edges", []):
+            try:
+                attrs = clean_edge_attrs(json.loads(e["attrs"])) if e.get("attrs") else {}
+            except (ValueError, TypeError):     # a hand-edited dump; the edge stands
+                attrs = {}
+            edges += con.execute(
+                "INSERT OR IGNORE INTO edge(tenant_id, entity_a, entity_b, relation,"
+                " attrs, status, source_note_id, retracted_note_id, created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
+                (self.tenant_id, _ref(entities, e.get("entity_a"), "entity"),
+                 _ref(entities, e.get("entity_b"), "entity"),
+                 normalize_relation(str(e.get("relation") or "")),
+                 json.dumps(attrs, sort_keys=True) if attrs else None,
+                 e.get("status") or "active",
+                 _ref(notes, e.get("source_note_id"), "note", optional=True),
+                 _ref(notes, e.get("retracted_note_id"), "note", optional=True),
+                 e.get("created_at") or ts)).rowcount
+
+        contacts = 0
+        for c in payload.get("contacts", []):
+            channel = c.get("channel") or "other"
+            contacts += con.execute(
+                "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
+                " source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, _ref(entities, c.get("entity_id"), "entity"),
+                 channel if channel in CHANNELS else "other",
+                 str(c.get("value") or ""), _ref(notes, c.get("source_note_id"), "note"),
+                 c.get("created_at") or ts)).rowcount
+
+        for g in payload.get("gifts", []):
+            con.execute(
+                "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion,"
+                " event_date, source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (self.tenant_id, _ref(entities, g.get("entity_id"), "entity"),
+                 str(g.get("item") or ""), g.get("direction") or "given",
+                 g.get("occasion"), g.get("event_date"),
+                 _ref(notes, g.get("source_note_id"), "note"),
+                 g.get("created_at") or ts))
+
+        for m in payload.get("media", []):
+            # Metadata only, exactly as exported: blobs live on disk and are not in
+            # the dump, so a restored row may point at a file this store lacks.
+            con.execute(
+                "INSERT INTO media(tenant_id, entity_id, kind, local_path,"
+                " tg_file_id, caption, created_at) VALUES(?,?,?,?,?,?,?)",
+                (self.tenant_id, _ref(entities, m.get("entity_id"), "entity"),
+                 m.get("kind") or "photo", str(m.get("local_path") or ""),
+                 m.get("tg_file_id"), m.get("caption"), m.get("created_at") or ts))
+
+        return {"entities": len(entities), "notes": len(notes), "facts": len(facts),
+                "edges": edges, "contacts": contacts,
+                "gifts": len(payload.get("gifts", [])),
+                "media": len(payload.get("media", []))}
+
+    def _idents_disjoint(self, idents: list[tuple[str, str]],
+                         entity_id: int) -> bool:
+        """True when this entry and `entity_id` BOTH carry identifiers on some
+        shared channel and none match. Disjoint phones/emails mean different
+        people, so a name-only resemblance is not worth a review line."""
+        mine: dict[str, set[str]] = {}
+        for ch, key in idents:
+            mine.setdefault(ch, set()).add(key)
+        if not mine:
+            return False
+        theirs: dict[str, set[str]] = {}
+        for row in self.con.execute(
+                "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=?",
+                (self.tenant_id, entity_id)):
+            key = _norm_ident(row["channel"], row["value"])
+            if key:
+                theirs.setdefault(row["channel"], set()).add(key)
+        shared = [ch for ch in mine if theirs.get(ch)]
+        return bool(shared) and all(mine[ch].isdisjoint(theirs[ch])
+                                    for ch in shared)
+
+    def import_contacts(self, entries: list[dict], source: str = "import") -> dict:
+        """Bulk-import contacts (CSV/vCard already parsed to entries).
+
+        Provenance: every row anchors to ONE synthetic note for the whole file
+        (invariant 2 holds without inventing a note per contact).
+
+        Batch ER policy — identifiers first, name math second. A phone/email is
+        a hard identifier and outranks name similarity in both directions:
+        shared identifier + a plausibly similar name = the same contact exported
+        twice (SIM/Google dups), merged silently; disjoint identifiers on both
+        sides = different people, so a prefix-alike name ("Ma Cls Denoy" vs
+        "Ma Cls Megna") produces NO review line. Only genuinely ambiguous rows
+        remain: a single exact-alias hit merges; a shared identifier under an
+        unlike name ("Mom" vs "Amma") or a name-match with no identifier
+        evidence is listed in `needs_review` for a later /merge. A 200-row
+        import must never fire 200 confirm chips (invariant 3 is about
+        interactive resolution).
+        """
+        ts = now()
+        note_id = self._new_note(
+            f"(contact import: {source}; {len(entries)} entries)", ts)
+        created, merged, review = [], [], []
+        # (channel, normalized value) -> holders, over rows already stored AND
+        # rows added earlier in this same file (dups travel together).
+        ident_index: dict[tuple[str, str], set[int]] = {}
+        for row in self.con.execute(
+                "SELECT entity_id, channel, value FROM contact WHERE tenant_id=?",
+                (self.tenant_id,)):
+            key = _norm_ident(row["channel"], row["value"])
+            if key:
+                ident_index.setdefault((row["channel"], key), set()).add(
+                    row["entity_id"])
+        for entry in entries:
+            name = (entry.get("name") or "").strip()
+            if not name:
+                continue
+            idents = []
+            for c in entry.get("contacts", []):
+                channel = c.get("channel", "other")
+                key = _norm_ident(channel, c.get("value") or "")
+                if key:
+                    idents.append((channel, key))
+            holders: set[int] = set()
+            for ident in idents:
+                holders |= ident_index.get(ident, set())
+            exact = self._exact_candidates(name)
+            if len(exact) == 1:                       # unambiguous existing person
+                pid = exact[0]
+                merged.append({"entity_id": pid, "name": name})
+            else:
+                r = er.resolve(self.con, name, name, "person", self.tenant_id,
+                               embedder=self.embedder)
+                holder = next(iter(holders)) if len(holders) == 1 else None
+                # A shared phone/email is worth far more than any name score, so
+                # the identifier decides and the name only vetoes the absurd. The
+                # name score must NOT gate this: "Arjun Rao" vs "Arjun Rao Zoho"
+                # reads as a contradiction to a token scorer (the extra 'zoho'
+                # agrees with nothing) while the phone says plainly it is one
+                # person.
+                if holder is not None and any(
+                        er.names_compatible(name, nm) for nm in
+                        self._alias_names(holder)):
+                    # Same identifier AND a compatible name: merge, keeping this
+                    # file's spelling as an alias.
+                    pid = holder
+                    er.add_alias(self.con, pid, name, self.tenant_id)
+                    merged.append({"entity_id": pid, "name": name})
+                else:
+                    pid = er.create_entity(self.con, name, "person",
+                                           self.tenant_id)
+                    created.append({"entity_id": pid, "name": name})
+                    if len(holders) == 1:             # shared identifier, unlike name
+                        target = next(iter(holders))
+                    elif (r.entity_id is not None
+                          and r.decision in ("match", "confirm")
+                          and not self._idents_disjoint(idents, r.entity_id)):
+                        target = r.entity_id
+                    else:
+                        target = None
+                    if target is not None:
+                        # Carry describe_entity so the review line is answerable
+                        # without opening the DB (invariant 3) — a batch summary
+                        # must say WHICH entity it means, never a bare id pair.
+                        review.append({"dup_id": pid, "target_id": target,
+                                       "name": name, "p": round(r.p, 2),
+                                       "target": self.describe_entity(target),
+                                       "dup": self.describe_entity(pid)})
+            for c in entry.get("contacts", []):
+                value = (c.get("value") or "").strip()
+                if not value:
+                    continue
+                channel = c.get("channel", "other")
+                self.con.execute(
+                    "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel,"
+                    " value, source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                    (self.tenant_id, pid,
+                     channel if channel in CHANNELS else "other",
+                     value, note_id, ts))
+                key = _norm_ident(channel, value)
+                if key:
+                    ident_index.setdefault((channel, key), set()).add(pid)
+        self.con.commit()
+        return {"note_id": note_id, "created": created, "merged": merged,
+                "needs_review": review}
+
+    def mark_notified(self, fact_id: int, sent_date: str) -> bool:
+        """Record that `fact_id` was pushed on `sent_date` (tenant-local). Returns
+        True only when newly recorded — the UNIQUE constraint makes repeated polls
+        idempotent, so a fact is never pushed twice in one day."""
+        cur = self.con.execute(
+            "INSERT OR IGNORE INTO notification_log(tenant_id,fact_id,sent_date,created_at)"
+            " VALUES(?,?,?,?)", (self.tenant_id, fact_id, sent_date, now()))
+        self.con.commit()
+        return cur.rowcount > 0

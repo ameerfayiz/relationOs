@@ -76,11 +76,11 @@ def test_stale_facts_vanish_from_every_read_path():
     old = facts(e)[0]["id"]
     e.supersede_fact(old)
 
-    from relation_os.cli import slice_person_id
-    pid = e.con.execute("SELECT id FROM person WHERE canonical_name='Arjun'"
+    from relation_os.cli import slice_entity_id
+    pid = e.con.execute("SELECT id FROM entity WHERE canonical_name='Arjun'"
                         ).fetchone()[0]
     assert e.briefing_by_id(pid) == []                     # briefing
-    assert "Infosys" not in slice_person_id(e, pid)        # slice
+    assert "Infosys" not in slice_entity_id(e, pid)        # slice
     assert e.ask("Infosys") == []                          # RRF retrieval
 
 
@@ -93,12 +93,12 @@ def test_functional_edge_retracted_on_conflict():
     c.apply("org: voicestack; edge: user works_at voicestack")
 
     live = e.con.execute(
-        "SELECT p.canonical_name FROM edge e JOIN person p ON p.id=e.person_b "
-        "WHERE e.status='active' AND e.person_a=?", (SELF_ID,)).fetchall()
+        "SELECT p.canonical_name FROM edge e JOIN entity p ON p.id=e.entity_b "
+        "WHERE e.status='active' AND e.entity_a=?", (SELF_ID,)).fetchall()
     assert [r[0] for r in live] == ["voicestack"]
     # the wrong edge is retracted, not deleted — still auditable
     dead = e.con.execute(
-        "SELECT status, retracted_note_id FROM edge e JOIN person p ON p.id=e.person_b "
+        "SELECT status, retracted_note_id FROM edge e JOIN entity p ON p.id=e.entity_b "
         "WHERE p.canonical_name='voicetech'").fetchone()
     assert dead["status"] == "stale" and dead["retracted_note_id"] is not None
 
@@ -117,8 +117,8 @@ def test_retracted_edge_vanishes_from_traversal():
     e = eng()
     e.ingest("person: Aravind; org: BJP; edge: Aravind friend user; "
              "edge: Aravind member_of BJP")
-    bjp = e.con.execute("SELECT id FROM person WHERE kind='org'").fetchone()[0]
-    ar = e.con.execute("SELECT id FROM person WHERE canonical_name='Aravind'"
+    bjp = e.con.execute("SELECT id FROM entity WHERE kind='org'").fetchone()[0]
+    ar = e.con.execute("SELECT id FROM entity WHERE canonical_name='Aravind'"
                        ).fetchone()[0]
     assert e.paths(SELF_ID, bjp), "reachable before retraction"
 
@@ -207,12 +207,12 @@ def test_self_facts_attach_to_reserved_node():
     """'my name is Ameer' is storable — and therefore correctable."""
     e = eng()
     e.ingest("person: user; pre: name is Amor")
-    row = e.con.execute("SELECT person_id, text FROM fact").fetchone()
-    assert row["person_id"] == SELF_ID
+    row = e.con.execute("SELECT entity_id, text FROM fact").fetchone()
+    assert row["entity_id"] == SELF_ID
     # and no junk 'user'/'I' person was created
-    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind='self'"
+    assert e.con.execute("SELECT COUNT(*) FROM entity WHERE kind='self'"
                          ).fetchone()[0] == 1
-    assert e.con.execute("SELECT COUNT(*) FROM person WHERE kind='person'"
+    assert e.con.execute("SELECT COUNT(*) FROM entity WHERE kind='person'"
                          ).fetchone()[0] == 0
 
 
@@ -228,14 +228,15 @@ def test_correcting_your_own_name():
 # ---- end to end through the server ----
 def test_message_endpoint_routes_correction(tmp_path):
     # provider=rule here, so the payload must satisfy the dictation grammar AND
-    # read as a correction ("not X" trips the rule classifier). With an LLM
-    # provider this is plain speech: "actually he works at Voicestack".
+    # read as a correction. Phase 0.4: only the "X, not Y" contrast shape (comma
+    # before "not") signals a correction — a bare " not " is an ordinary note.
+    # With an LLM provider this is plain speech: "actually he works at Voicestack".
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
     c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
            headers=h)
     r = c.post("/message", json={
-        "text": "person: Arjun; wrk: works at Voicestack not Infosys"},
+        "text": "person: Arjun; wrk: works at Voicestack, not Infosys"},
                headers=h).json()
     assert r["intent"] == CORRECTION
     assert r["retracted_facts"], "the wrong fact must be retracted"
@@ -250,7 +251,7 @@ def test_forget_endpoint(tmp_path):
     listed = c.get("/facts", headers=h).json()["facts"]
     assert len(listed) == 1
     assert listed[0]["text"] == "works at Infosys"
-    assert listed[0]["person"] == "Arjun"
+    assert listed[0]["entity"] == "Arjun"
     fid = listed[0]["fact_id"]
     assert c.post(f"/forget/{fid}", headers=h).json()["forgotten"] == fid
     assert c.get("/brief/Arjun", headers=h).status_code == 404      # nothing active left

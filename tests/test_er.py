@@ -1,0 +1,242 @@
+"""Entity-resolution unit tests (§5). Pins invariant 7: every scoring pass is
+logged to er_log, and the decision label attaches to the *winning* candidate."""
+from relation_os import er
+from tests.conftest import make_engine
+
+
+def make():
+    return make_engine()
+
+
+def test_er_log_labels_best_candidate_not_last():
+    # Phase 0.3 / invariant 7: with multiple candidates, the final decision must
+    # be written to the highest-scoring candidate's er_log row — not the last one
+    # iterated. Winner is created first (smaller id -> iterated first, so a naive
+    # "last log id" would mislabel the loser and leave the winner as "?").
+    e = make()
+    con, tid = e.con, e.tenant_id
+    winner = er.create_entity(con, "Jon", tenant_id=tid)     # exact -> P=0.73 confirm
+    loser = er.create_entity(con, "Jonas", tenant_id=tid)    # weak  -> P=0.31
+    assert winner < loser
+    con.execute("DELETE FROM er_log")                        # isolate this pass
+
+    r = er.resolve(con, "Jon", "Jon", tenant_id=tid)
+    assert r.decision == "confirm" and r.entity_id == winner
+
+    win = con.execute("SELECT decision FROM er_log WHERE tenant_id=? AND "
+                      "candidate_entity=?", (tid, winner)).fetchone()
+    lose = con.execute("SELECT decision FROM er_log WHERE tenant_id=? AND "
+                       "candidate_entity=?", (tid, loser)).fetchone()
+    assert win["decision"] == "confirm"      # the winner carries the decision
+    assert lose["decision"] == "?"           # the loser stays unlabeled
+
+
+def test_er_log_records_every_candidate():
+    # Invariant 7: one er_log row per candidate scored, always.
+    e = make()
+    con, tid = e.con, e.tenant_id
+    er.create_entity(con, "Jon", tenant_id=tid)
+    er.create_entity(con, "Jonas", tenant_id=tid)
+    con.execute("DELETE FROM er_log")
+    er.resolve(con, "Jon", "Jon", tenant_id=tid)
+    n = con.execute("SELECT COUNT(*) FROM er_log WHERE tenant_id=?", (tid,)).fetchone()[0]
+    assert n == 2
+
+
+# --- token evidence (§5) -----------------------------------------------------
+# A user's contact list is "label + name": "Ma Clg Keerthana", "Ins Meenu".
+# Which part is the label is knowable only from the corpus, never from a list.
+
+LABELLED = ([f"Ma Clg Person{i}" for i in range(20)]
+            + [f"Ins Contact{i}" for i in range(15)]
+            + ["Ma Clg Keerthana", "Ma Clg Sahala La", "Ins Meenu",
+               "Meenu Moms", "Ma Cls Meenu", "Ma Cls Meenu Docom"])
+
+
+def labelled_graph():
+    e = make_engine()
+    e.import_contacts([{"name": n, "contacts": []} for n in LABELLED],
+                      source="contacts.vcf")
+    return e
+
+
+def test_a_prefixed_contact_is_found_by_its_name():
+    """The reported bug. Keying an alias on its FIRST token sent every
+    "Ma Clg …" contact to 'M': the label was indexed and the name was not,
+    and saying "Keerthana" matched nothing. Tokens are indexed individually."""
+    e = labelled_graph()
+    r = er.resolve(e.con, "Keerthana", "Keerthana", "person", e.tenant_id,
+                   embedder=e.embedder)
+    assert r.decision == "match"
+    name = e.con.execute("SELECT canonical_name FROM entity WHERE id=?",
+                         (r.entity_id,)).fetchone()[0]
+    assert name == "Ma Clg Keerthana"
+
+
+def test_every_rival_is_offered_when_the_name_is_ambiguous():
+    """Four people are called Meenu. The evidence for each is IDENTICAL, so the
+    one with the best context is not an answer, it is a coin flip — invariant 3.
+    All four go to the user."""
+    e = labelled_graph()
+    r = er.resolve(e.con, "Meenu", "Meenu", "person", e.tenant_id,
+                   embedder=e.embedder)
+    assert r.decision == "confirm"          # never a silent merge
+    names = {e.con.execute("SELECT canonical_name FROM entity WHERE id=?",
+                           (p,)).fetchone()[0] for p in r.rivals}
+    assert names == {"Ins Meenu", "Meenu Moms", "Ma Cls Meenu",
+                     "Ma Cls Meenu Docom"}
+
+
+def test_a_shared_label_never_merges_strangers():
+    """20 contacts share "Ma Clg". A new one must not be dragged into that block:
+    the label is evidence of a category, never of identity."""
+    e = labelled_graph()
+    r = er.resolve(e.con, "Ma Clg Vishnu Prasad", "Ma Clg Vishnu Prasad",
+                   "person", e.tenant_id, embedder=e.embedder)
+    assert r.decision == "new" and r.entity_id is None
+
+
+def test_evidence_is_absolute_never_normalized():
+    """A bare label must not score like a name.
+
+    Any scorer that divides by the mention's total weight makes rarity cancel:
+    "Ins" would score a perfect 1.0 against all 15 Ins* contacts, because 100%
+    of its worthless information matched. Bits add; they do not average.
+    """
+    e = labelled_graph()
+    ev = er.Evidence.for_tenant(e.con, e.tenant_id)
+    label = er.match_bits("Ins", "Ins Meenu", ev)
+    name = er.match_bits("Keerthana", "Ma Clg Keerthana", ev)
+    assert label < name                      # the whole point
+    assert 0 < label < 2.0                   # weak positive, not a perfect score
+    r = er.resolve(e.con, "Ins", "Ins", "person", e.tenant_id, embedder=e.embedder)
+    assert r.decision != "match"
+
+
+def test_a_token_everybody_has_is_worth_nothing_either_way():
+    """As u -> 1 the m/u model inverts: agreement pays negative bits and
+    DISagreement pays positive ones, because P(disagree|match)=1-m exceeds
+    P(disagree|non-match)=1-u. Clamping m >= u makes a universal token worth
+    ~zero bits in both directions, which is the honest answer."""
+    ev = er.Evidence({"ma": 99, "keerthana": 1}, 100)
+    assert abs(ev.agree_bits("ma")) < 0.15
+    assert abs(ev.disagree_bits("ma")) < 0.15
+    assert ev.agree_bits("keerthana") > 5.0
+
+
+def test_repeating_a_token_does_not_multiply_its_evidence():
+    """Seeing "Ma Clg" twelve times is not twelve independent observations."""
+    ev = er.Evidence({"ma": 20, "clg": 20}, 40)
+    once = er.match_bits("Ma Clg", "Ma Clg Keerthana", ev)
+    spam = er.match_bits("Ma Clg " * 12, "Ma Clg Keerthana", ev)
+    assert once == spam
+
+
+def test_a_mention_with_no_tokens_resolves_to_nobody():
+    """Punctuation and whitespace carry zero evidence. Zero must not read as a
+    0-bit tie in which every candidate is equally plausible."""
+    e = labelled_graph()
+    for junk in ("   ", "!!!", ""):
+        r = er.resolve(e.con, junk, junk, "person", e.tenant_id,
+                       embedder=e.embedder)
+        assert r.decision == "new" and r.entity_id is None
+
+
+def test_phonetic_agreement_survives_tokenisation():
+    """Sreedhar/Sridhar are JW 0.895 — under any sane fuzz cutoff — but share
+    the metaphone SRTHR. Losing that channel when moving to tokens would give up
+    the one thing the old first-token key was actually good at."""
+    e = make_engine()
+    pid = er.create_entity(e.con, "Sridhar", tenant_id=e.tenant_id)
+    r = er.resolve(e.con, "Sreedhar", "Sreedhar", "person", e.tenant_id,
+                   embedder=e.embedder)
+    assert r.decision in ("match", "confirm") and r.entity_id == pid
+
+
+def test_non_latin_names_tokenise_and_never_cross_match():
+    """metaphone() returns '' for Malayalam/CJK/Cyrillic, so the key falls back
+    to the token. A [a-z] regex would yield zero tokens and collapse every
+    non-Latin contact into one block."""
+    e = make_engine()
+    amir = er.create_entity(e.con, "അമീര് ഫായിസ്", tenant_id=e.tenant_id)
+    er.create_entity(e.con, "李伟", tenant_id=e.tenant_id)
+    assert er.tokens("അമീര് ഫായിസ്")            # not one empty token
+    r = er.resolve(e.con, "അമീര്", "അമീര്", "person", e.tenant_id,
+                   embedder=e.embedder)
+    assert r.entity_id == amir
+    other = er.resolve(e.con, "李明", "李明", "person", e.tenant_id,
+                       embedder=e.embedder)
+    assert other.decision == "new"           # a different name, not a near-miss
+
+
+# --- the token index must never drift from the alias table -------------------
+
+def test_every_alias_write_indexes_its_tokens():
+    """alias and alias_token must never drift: an alias missing from the index
+    is invisible to blocking, and nothing errors — it just resolves to nobody.
+    er.add_alias is the only sanctioned writer of either."""
+    e = make_engine()
+    pid = er.create_entity(e.con, "Ma Clg Keerthana", tenant_id=e.tenant_id)
+    er.add_alias(e.con, pid, "Keerthu", e.tenant_id)
+    indexed = {r["token"] for r in e.con.execute(
+        "SELECT token FROM alias_token WHERE tenant_id=? AND entity_id=?",
+        (e.tenant_id, pid))}
+    assert indexed == {"ma", "clg", "keerthana", "keerthu"}
+    assert er.resolve(e.con, "Keerthu", "Keerthu", "person", e.tenant_id,
+                      embedder=e.embedder).entity_id == pid
+
+
+def test_merge_repoints_the_token_index():
+    """A merged-away spelling must keep blocking, or the survivor becomes
+    unfindable by the name the user actually said."""
+    e = make_engine()
+    keep = er.create_entity(e.con, "Ma Clg Keerthana", tenant_id=e.tenant_id)
+    dup = er.create_entity(e.con, "Keerthana Menon", tenant_id=e.tenant_id)
+    e.merge_entity(dup, keep)
+    assert e.con.execute(
+        "SELECT COUNT(*) FROM alias_token WHERE tenant_id=? AND entity_id=?",
+        (e.tenant_id, dup)).fetchone()[0] == 0
+    r = er.resolve(e.con, "Menon", "Menon", "person", e.tenant_id,
+                   embedder=e.embedder)
+    assert r.entity_id == keep          # the dup's spelling still finds the survivor
+
+
+def test_clear_wipes_the_token_index():
+    """_WIPE_ORDER must list every tenant-scoped table — a missed one orphans
+    rows instead of deleting them."""
+    e = make_engine()
+    er.create_entity(e.con, "Ma Clg Keerthana", tenant_id=e.tenant_id)
+    e.clear()
+    assert e.con.execute(
+        "SELECT COUNT(*) FROM alias_token WHERE tenant_id=?",
+        (e.tenant_id,)).fetchone()[0] == 0
+
+
+def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
+    """alias.phonetic_key was the first-token metaphone blocking key; alias_token
+    .key replaced it per-token and nothing read the column afterwards. A NOT NULL
+    column beside an index named alias_phon reads like the blocking key it is
+    not, so connect() drops both — index first, or SQLite refuses the column."""
+    import sqlite3
+    from relation_os import db
+
+    path = str(tmp_path / "old.db")
+    con = db.connect(path)
+    tid = db.ensure_tenant(con, "cli")
+    er.create_entity(con, "Ma Clg Keerthana", tenant_id=tid)
+    con.execute("ALTER TABLE alias ADD COLUMN phonetic_key TEXT NOT NULL DEFAULT ''")
+    con.execute("CREATE INDEX alias_phon ON alias(phonetic_key)")
+    con.commit()
+    con.close()
+
+    con = db.connect(path)                          # connect() migrates
+    assert "phonetic_key" not in {r["name"] for r in
+                                  con.execute("PRAGMA table_info(alias)")}
+    assert "alias_phon" not in {r[0] for r in con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='alias'")}
+    # The drop is schema-only: aliases and blocking are untouched by it.
+    assert con.execute("SELECT COUNT(*) FROM alias").fetchone()[0] == 1
+    assert er.resolve(con, "Keerthana", "Keerthana", "person", tid).entity_id is not None
+    con.close()
+
+    db.connect(path).close()                        # re-open is a no-op, not an error

@@ -46,8 +46,19 @@ class RuleIntentClassifier:
     _CHITCHAT = {"hi", "hello", "hey", "yo", "thanks", "thank you", "ok", "okay",
                  "cool", "nice", "good morning", "good night", "bye"}
     _CORRECTS = ("actually", "sorry i meant", "sorry, i meant", "i meant",
-                 "no i meant", "correction", "not ", "that's wrong",
+                 "no i meant", "correction", "that's wrong",
                  "thats wrong", "i was wrong", "scratch that", "forget that")
+    # The "X, not Y" contrast shape is what actually signals a correction.
+    # A bare " not " anywhere ("Arjun is not coming") is an ordinary note — routing
+    # it to the corrector can auto-supersede a topically-close fact (Phase 0.4).
+    _CONTRAST = re.compile(r",\s*not\s+\w", re.I)
+    # Wrong-person corrections: "that was another Sahal" / "it was the other
+    # Sahal" / "that wasn't Sahal, it was Shahal". The pronoun+was prefix is
+    # required — "the other Sahal called me" is a plain note, not a correction.
+    _REATTR = re.compile(
+        r"\b(?:it|that|he|she)\s+(?:was|is)\s+(?:actually\s+)?"
+        r"(?:another|a\s+different|the\s+other)\b", re.I)
+    _WASNT = re.compile(r"\bwasn'?t\s+\w+.*?\b(?:it|that)\s+was\b", re.I)
 
     @staticmethod
     def _ask_token(low: str) -> str:
@@ -78,23 +89,31 @@ class RuleIntentClassifier:
         if self._is_question(s, low):
             return Intent(QUESTION, s)
         # a correction retracts something already stored; check before NOTE
-        if any(low.startswith(c) or f", {c}" in low or f" {c}" in low
-               for c in self._CORRECTS):
+        if (self._CONTRAST.search(low) or self._REATTR.search(low)
+                or self._WASNT.search(low) or any(
+                low.startswith(c) or f", {c}" in low or f" {c}" in low
+                for c in self._CORRECTS)):
             return Intent(CORRECTION, s)
         return Intent(NOTE, s)
 
 
 PROMPT = """Classify what the user wants. They are talking to a personal memory \
-assistant that stores facts about people they know.
+assistant that stores facts about the people they know — INCLUDING themselves.
 
 Message: "{text}"
 
 Kinds:
-- note: they are TELLING you something NEW to remember about a person
-  ("met Arjun yesterday", "Rashid is my flatmate", "Priya got promoted")
+- note: they are TELLING you something to remember about a person, including
+  themselves. Facts, life events, plans, and how someone is doing all count —
+  even first-person or short-lived ones ("met Arjun yesterday", "Rashid is my
+  flatmate", "Priya got promoted", "I have a headache now", "I had a haircut",
+  "I'm feeling sick today", "I'm starting a new job"). If it states something
+  that happened or is true, it is a note — not chitchat.
 - correction: they are FIXING something they told you before — it contradicts
   or replaces stored information ("sorry I meant Voicestack, not Voicetech",
   "actually his name is Ameer", "no, she works at Zoho now", "that's wrong").
+  Also when a previous statement was about the WRONG PERSON: "that was another
+  Sahal", "it was Shahal, not Sahal", "no — the other Sahal".
   A correction retracts; a note only adds. If it says a previous statement was
   mistaken, or contrasts a right value against a wrong one, it is a correction.
 - question: they are ASKING about what you already know
@@ -102,8 +121,10 @@ Kinds:
   A question does NOT need a question mark.
 - photo: they want to see a stored picture ("show me a picture of Arjun",
   "show my photos"). For their own photo, set person to literal "user".
-- chitchat: greeting, thanks, or anything with nothing to store and nothing to
-  answer ("hi", "thanks", "ok")
+- chitchat: ONLY contentless social filler that states no fact — a greeting,
+  thanks, or acknowledgement ("hi", "thanks", "ok", "lol", "good morning").
+  A first-person statement about the user's own health, day, or life is a
+  note, NOT chitchat.
 
 person: the person named, for kind=photo. Otherwise null.
 

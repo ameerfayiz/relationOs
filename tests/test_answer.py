@@ -26,7 +26,7 @@ def names(people):
 
 
 def test_detect_people_exact_alias_and_typo():
-    """Returns (person_id, canonical_name): ids, because names are not unique."""
+    """Returns (entity_id, canonical_name): ids, because names are not unique."""
     s = synth(engine())
     assert s.detect_people("What gift should I get Arjun?") == [(1, "Arjun")]
     assert names(s.detect_people("gift for AJ?")) == ["Arjun"]          # alias
@@ -52,6 +52,20 @@ def test_prompt_demands_brief_plain_answers():
     assert "Do not pad" in PROMPT
     assert "siblings of a sibling" in PROMPT
     assert "do not stop at the first" in PROMPT
+
+
+def test_prompt_forbids_time_arithmetic_and_defines_dayparts():
+    """B2 (ARCH-2): invariant 11 ('never let the model do date arithmetic')
+    applied to synthesis. The header carries a precomputed Now: clock and each
+    fact line an (…ago) age; the rules forbid computing a time/date/duration and
+    pin day-parts to the clock so a 1:16 PM fact is never called 'this morning'."""
+    from relation_os.answer import PROMPT
+    assert "Now: {now}" in PROMPT
+    assert "copy the listed value" in PROMPT
+    assert "Never compute a time, date, or duration" in PROMPT
+    assert "Morning = before 12:00" in PROMPT
+    assert "afternoon = 12:00-17:00" in PROMPT
+    assert "evening = after 17:00" in PROMPT
 
 
 def test_context_falls_back_to_rrf():
@@ -313,3 +327,65 @@ def test_same_moment_from_edge_place_coattendance():
     assert "same moment" in ctx
     assert "[Riswan]" in ctx and "was with us at the beach" in ctx
     assert "@2026-07-14" in ctx
+
+
+def test_orphan_place_anchor_still_surfaces_the_moment_fact():
+    """B4 / ARCH-4: 'who was at beach' must find the SELF fact naming the beach,
+    even though the beach entity is an ORPHAN (the extractor emitted no attended/
+    located_in edge). The people-branch is a UNION: slices + graph + same-moment
+    THEN a content-RRF augment, so a person/place anchor narrows but never
+    suppresses a fact that plain FTS trivially finds."""
+    e = make_engine()
+    e.ingest("place: beach; person: Disha; person: Arjun; "
+             "evt: went to the beach with Disha and Arjun @2026-07-18 "
+             "| with: Disha, Arjun; "
+             "edge: user knows Disha; edge: user knows Arjun")   # NO beach edge
+    s = synth(e)
+    people = s.detect_people("who was there in beach")
+    assert names(people) == ["beach"]                 # the orphan place is the anchor
+    ctx = s.context("who was there in beach", people)
+    assert "went to the beach with Disha and Arjun" in ctx
+    assert "# also relevant:" in ctx
+
+
+def test_augment_does_not_repeat_a_fact_already_in_the_slice():
+    """Dedupe by F-id: a rich slice pays ~nothing, the augment never doubles."""
+    e = make_engine()
+    e.ingest("person: Arjun; int: collects vintage fountain pens")
+    s = synth(e)
+    people = s.detect_people("what does arjun collect")
+    assert names(people) == ["Arjun"]
+    ctx = s.context("what does arjun collect", people)
+    assert ctx.count("collects vintage fountain pens") == 1
+
+
+def test_a_prefixed_contact_is_found_by_a_bare_first_name():
+    """The question path had the same bug ER did: comparing a question word to
+    the WHOLE alias string cannot see the name inside a label. JW("ma clg
+    keerthana", "keerthana") is far under the cutoff and the first-token key is
+    'M', so "who is Keerthana" detected nobody."""
+    e = make_engine()
+    e.import_contacts(
+        [{"name": n, "contacts": []} for n in
+         [f"Ma Clg Person{i}" for i in range(20)]
+         + ["Ma Clg Keerthana", "Ins Meenu", "Meenu Moms", "Ma Cls Meenu"]],
+        source="c.vcf")
+    s = Synthesizer(e, None)
+    assert [nm for _, nm in s.detect_people("who is Keerthana")] \
+        == ["Ma Clg Keerthana"]
+    # every Meenu, not the one that sorted first
+    assert set(nm for _, nm in s.detect_people("who is Meenu")) \
+        == {"Ins Meenu", "Meenu Moms", "Ma Cls Meenu"}
+
+
+def test_a_label_is_not_a_mention_of_anyone():
+    """'Ma Clg' names a category shared by 20 contacts. Matching on it would
+    drag 20 slices into a 3-slice context budget."""
+    e = make_engine()
+    e.import_contacts(
+        [{"name": n, "contacts": []} for n in
+         [f"Ma Clg Person{i}" for i in range(20)] + ["Ma Clg Keerthana"]],
+        source="c.vcf")
+    s = Synthesizer(e, None)
+    assert s.detect_people("who is in Ma Clg") == []
+    assert s.detect_people("how are you") == []

@@ -4,16 +4,18 @@
   python -m relation_os.cli ask   "what does arjun like"
   python -m relation_os.cli brief Arjun
   python -m relation_os.cli slice Arjun     # token-lean LLM context (§11 format)
+  python -m relation_os.cli export [out.json]            # full tenant JSON backup
+  python -m relation_os.cli import-contacts contacts.csv # CSV/vCard: ADDS people
+  python -m relation_os.cli import-graph dump.json --replace  # REPLACES the graph
 """
 from __future__ import annotations
 
 import json
 import sys
-import time
 
-from . import db
+from . import db, importer
 from .engine import Engine
-from .extract import RuleExtractor
+from .extract import RuleExtractor, date_label
 
 DB_PATH = "relation_os.db"
 
@@ -29,7 +31,7 @@ def render_path(con, path: list[tuple[str, bool, int]],
     if start_id is None:
         head = "me"
     else:
-        r = con.execute("SELECT id, canonical_name, kind FROM person WHERE id=?",
+        r = con.execute("SELECT id, canonical_name, kind FROM entity WHERE id=?",
                         (start_id,)).fetchone()
         if r is None or r["kind"] == "self":
             head = "me"
@@ -37,7 +39,7 @@ def render_path(con, path: list[tuple[str, bool, int]],
             head = f"P{r['id']}({r['canonical_name']})"
     out = f"PATH {head}"
     for rel, fwd, node in path:
-        r = con.execute("SELECT canonical_name FROM person WHERE id=?",
+        r = con.execute("SELECT canonical_name FROM entity WHERE id=?",
                         (node,)).fetchone()
         name = r["canonical_name"] if r else "?"
         arrow = f" -{rel}-> " if fwd else f" <-{rel}- "
@@ -51,20 +53,30 @@ def _col(row, name):
 
 
 def event_suffix(f) -> str:
-    """§11 date token: ' @yyyy-mm-dd' with optional ' hh:mm'. Empty if no date."""
+    """§11 date token: ' @yyyy-mm-dd [hh:mm] (Ddd D Mon)'. Empty if no date.
+
+    The calendar label is precomputed here — the ONE place an event_date
+    becomes rendered text — so no consumer (synthesis prompt, slice, bot
+    receipt) ever derives a weekday from the ISO date; that is calendar
+    arithmetic and models get it wrong (invariant 11: the bot called Friday
+    2026-07-24 "this Thursday"). A yearly fact labels month+day only: its
+    stored year is the first occurrence, whose weekday is wrong for every
+    later year."""
     date = _col(f, "event_date")
     if not date:
         return ""
     t = _col(f, "event_time")
-    return f" @{date}" + (f" {t}" if t else "")
+    label = date_label(date, weekday=_col(f, "recurrence") != "yearly")
+    return (f" @{date}" + (f" {t}" if t else "")
+            + (f" ({label})" if label else ""))
 
 
 def shared_participants_suffix(eng: Engine, fact_id: int) -> str:
     """Serialize non-primary shared-fact participants for synthesis context."""
     rows = eng.con.execute(
         "SELECT p.id, p.canonical_name, fp.role FROM fact_participant fp "
-        "JOIN fact f ON f.id=fp.fact_id JOIN person p ON p.id=fp.person_id "
-        "WHERE fp.tenant_id=? AND fp.fact_id=? AND fp.person_id!=f.person_id "
+        "JOIN fact f ON f.id=fp.fact_id JOIN entity p ON p.id=fp.entity_id "
+        "WHERE fp.tenant_id=? AND fp.fact_id=? AND fp.entity_id!=f.entity_id "
         "ORDER BY p.id",
         (eng.tenant_id, fact_id)).fetchall()
     if not rows:
@@ -89,17 +101,17 @@ def edge_attr_suffix(e) -> str:
             if attrs else "")
 
 
-def slice_person(eng: Engine, person: str, k: int = 15) -> str:
+def slice_entity(eng: Engine, person: str, k: int = 15) -> str:
     """Serialize the §11 line format for a person named by string.
-    Resolves the name, then defers to slice_person_id."""
+    Resolves the name, then defers to slice_entity_id."""
     from . import er
     r = er.resolve(eng.con, person, person, tenant_id=eng.tenant_id)
-    if r.person_id is None:
+    if r.entity_id is None:
         return f"(unknown person: {person})"
-    return slice_person_id(eng, r.person_id, k)
+    return slice_entity_id(eng, r.entity_id, k)
 
 
-def slice_person_id(eng: Engine, pid: int, k: int = 15) -> str:
+def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     """Serialize the §11 line format: P-line + top-K facts + 1-hop edges.
 
     Keyed by person id, never by name: with duplicate people sharing a name,
@@ -110,41 +122,42 @@ def slice_person_id(eng: Engine, pid: int, k: int = 15) -> str:
     items = eng.briefing_by_id(pid, top=k)
     con = eng.con
     p = con.execute(
-        "SELECT * FROM person WHERE id=? AND tenant_id=?",
+        "SELECT * FROM entity WHERE id=? AND tenant_id=?",
         (pid, eng.tenant_id)).fetchone()
     if p is None:
         return f"(unknown person id: {pid})"
     aliases = ",".join(r["name"] for r in con.execute(
-        "SELECT name FROM alias WHERE tenant_id=? AND person_id=? AND name<>?",
+        "SELECT name FROM alias WHERE tenant_id=? AND entity_id=? AND name<>?",
         (eng.tenant_id, pid, p["canonical_name"])))
     lines = [f"P{pid} {p['canonical_name']}"
              + (f" | k:{p['kind']}" if p["kind"] != "person" else "")
              + (f" | a:{aliases}" if aliases else "")
              + f" | i:{p['importance']:.1f}"]
     for _, f in items:
-        d = time.strftime("%y%m%d", time.localtime(f["created_at"]))
-        line = (f"F{f['id']} P{f['person_id']} {d} {f['category']} "
+        d = eng.local_stamp(f["created_at"])        # tenant-tz 'yymmdd HH:MM'
+        line = (f"F{f['id']} P{f['entity_id']} {d} {f['category']} "
                 f"{f['text']}{event_suffix(f)}{shared_participants_suffix(eng, f['id'])}")
         if _col(f, "recurrence") == "yearly":
             line += " !yearly"
         if f["is_loop"]:
             line += " !loop"
+        line += f" ({eng.age_phrase(f['created_at'])})"  # trailing (…ago), invariant 11
         lines.append(line)
     for e in con.execute(
             "SELECT e.*, pa.canonical_name na, pb.canonical_name nb FROM edge e "
-            "JOIN person pa ON pa.id=e.person_a JOIN person pb ON pb.id=e.person_b "
+            "JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
             "WHERE e.tenant_id=? AND e.status='active' "
-            "AND (e.person_a=? OR e.person_b=?)",
+            "AND (e.entity_a=? OR e.entity_b=?)",
             (eng.tenant_id, pid, pid)):
-        lines.append(f"E P{e['person_a']}({e['na']}) {e['relation']} "
-                     f"P{e['person_b']}({e['nb']}){edge_attr_suffix(e)}")
+        lines.append(f"E P{e['entity_a']}({e['na']}) {e['relation']} "
+                     f"P{e['entity_b']}({e['nb']}){edge_attr_suffix(e)}")
     for c in con.execute(
-            "SELECT channel, value FROM contact WHERE tenant_id=? AND person_id=? "
+            "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=? "
             "ORDER BY created_at DESC LIMIT 5", (eng.tenant_id, pid)):
         lines.append(f"C P{pid} {c['channel']} {c['value']}")
     for g in con.execute(
             "SELECT item, direction, occasion, event_date FROM gift "
-            "WHERE tenant_id=? AND person_id=? ORDER BY created_at DESC LIMIT 8",
+            "WHERE tenant_id=? AND entity_id=? ORDER BY created_at DESC LIMIT 8",
             (eng.tenant_id, pid)):
         lines.append(f"G P{pid} {g['direction']} {g['item']}"
                      + (f" ({g['occasion']})" if g["occasion"] else "")
@@ -165,7 +178,7 @@ def main(argv: list[str]) -> int:
         pending = eng.ingest(arg, auto_confirm=False)
         print("saved.")
         for p in pending:
-            print(f"  CONFIRM? '{p.mention}' == person#{p.person_id} (P={p.p:.2f})")
+            print(f"  CONFIRM? '{p.mention}' == person#{p.entity_id} (P={p.p:.2f})")
     elif cmd == "ask":
         for f in eng.ask(arg):
             print(f"[{f['canonical_name']}/{f['category']}] {f['text']}"
@@ -176,10 +189,54 @@ def main(argv: list[str]) -> int:
             print(f"{s:5.2f}  {f['text']}{event_suffix(f)}{tag}")
     elif cmd == "confirm":            # confirm <dup_id> <target_id>
         dup, target = map(int, arg.split())
-        eng.merge_person(dup, target)
+        eng.merge_entity(dup, target)
         print(f"merged person#{dup} -> person#{target}")
     elif cmd == "slice":
-        print(slice_person(eng, arg))
+        print(slice_entity(eng, arg))
+    elif cmd == "export":             # export [path] — full tenant JSON backup
+        payload = json.dumps(eng.export(), indent=2, sort_keys=True)
+        if arg:
+            with open(arg, "w") as fh:
+                fh.write(payload)
+            print(f"exported to {arg}")
+        else:
+            print(payload)
+    elif cmd == "import-contacts":     # import-contacts <file.csv|file.vcf>
+        if not arg:
+            print("usage: import-contacts <file.csv|file.vcf>")
+            return 1
+        with open(arg) as fh:
+            entries = importer.parse(fh.read(), arg)
+        if not entries:
+            print("no contacts found")
+            return 1
+        r = eng.import_contacts(entries, source=arg)
+        print(f"imported {len(entries)}: {len(r['created'])} new, "
+              f"{len(r['merged'])} merged into existing")
+        for x in r["needs_review"]:
+            print(f"  REVIEW? '{x['name']}' may be person#{x['target_id']} "
+                  f"(P={x['p']}) -> confirm {x['dup_id']} {x['target_id']}")
+    elif cmd == "import-graph":        # import-graph <dump.json> --replace
+        # The flag is the confirmation: this DELETES the tenant's whole graph
+        # before loading the dump, and a typo'd path must not cost a graph.
+        args = arg.split()
+        path = next((a for a in args if a != "--replace"), "")
+        if not path:
+            print("usage: import-graph <dump.json> --replace")
+            return 1
+        if "--replace" not in args:
+            print(f"import-graph REPLACES the whole 'cli' graph with {path}: "
+                  f"every entity, fact, note and edge here is deleted first "
+                  f"(nothing is merged, so nothing can conflict).\n"
+                  f"Export a backup first, then re-run with --replace to confirm.")
+            return 1
+        with open(path) as fh:
+            payload = json.load(fh)
+        r = eng.import_graph(eng.prepare_import(payload))
+        new, old = r["restored"], r["removed"]
+        print(f"restored {new['entities']} entities, {new['facts']} facts, "
+              f"{new['edges']} edges, {new['notes']} notes from {path} "
+              f"(replaced {old['entity']} entities / {old['fact']} facts)")
     else:
         print(__doc__)
         return 1
