@@ -304,7 +304,7 @@ def is_pronoun_mention(mention: str) -> bool:
 _DATE = re.compile(r"@(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?")
 _PARTICIPANTS = re.compile(r"\s*\|\s*with:\s*(.+)$", re.I)
 _PARTICIPANT = re.compile(
-    r"^\s*(?P<name>.+?)(?:\s*\((?P<role>[^()]+)\)|\s+as\s+(?P<as_role>.+))?\s*$",
+    r"^\s*(?P<name>[^()]+?)(?:\s*\((?P<role>[^()]+)\)|\s+as\s+(?P<as_role>.+))?\s*$",
     re.I)
 
 _ISO_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
@@ -693,6 +693,29 @@ def _recover_quoted_nicknames(ext: "Extraction", transcript: str) -> None:
             aliases.append(nick)
 
 
+def _blank(name) -> bool:
+    return not (name or "").strip()
+
+
+def _drop_blank_names(ext: Extraction) -> None:
+    """B12: remove every record whose naming slot is blank. Idempotent."""
+    ext.entities = [e for e in ext.entities if not _blank(e.mention)]
+    ext.facts = [f for f in ext.facts
+                 if not (_blank(f.person) or _blank(f.text))]
+    for f in ext.facts:
+        f.participants = [p for p in f.participants if not _blank(p.person)]
+    ext.edges = [e for e in ext.edges if not (_blank(e.a) or _blank(e.b))]
+    ext.contacts = [c for c in ext.contacts if not _blank(c.person)]
+    ext.gifts = [g for g in ext.gifts
+                 if not (_blank(g.person) or _blank(g.item))]
+    aliases = {}
+    for key, spellings in ext.aliases.items():
+        kept = [a for a in spellings if not _blank(a)]
+        if not _blank(key) and kept:
+            aliases[key] = kept
+    ext.aliases = aliases
+
+
 def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
                          tz=None) -> Extraction:
     """The single extraction-normalization boundary (invariant-11 style: model
@@ -714,6 +737,14 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           and "birthday august 3" keep their dates.
       B7  Nickname backstop — a quoted `calls <name> "<nick>"` recovers the
           nickname into aliases (the prompt stays primary).
+      B12 Blank-name guard — a name that is empty or whitespace names nobody.
+          Every slot that names an entity (entity, fact subject, participant,
+          edge end, contact, gift, alias) could otherwise mint a nameless node
+          that ER can never match again (zero tokens), so each careless
+          "person: ;" or model `"name": ""` left one more behind. The record
+          hanging off a blank name goes with it — it is about no one — and so
+          does a fact or gift with blank content ("int:" with nothing after
+          it): append-only storage would keep the empty row forever.
     """
     ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
 
@@ -722,6 +753,8 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
         f.text = _strip_new_prefix(f.text)
         for p in f.participants:
             p.person = _strip_new_prefix(p.person)
+
+    _drop_blank_names(ext)
 
     _license_future_dates(ext, transcript, note_ts, tz)
     _recover_quoted_nicknames(ext, transcript)

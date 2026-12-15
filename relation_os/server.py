@@ -114,6 +114,37 @@ class ClearIn(BaseModel):
 CLEAR_CONFIRM = "delete everything"
 
 
+class _TxLock:
+    """The DB lock, and the transaction boundary that goes with it.
+
+    Every request shares ONE connection, so a handler that wrote and then raised
+    used to leave its half-done write pending — and the NEXT request's commit,
+    for any tenant, made it permanent (a refused self-merge erased an entity's
+    aliases and edges exactly this way). Leaving the lock on an exception rolls
+    back whatever the block did not commit; a block that committed is untouched.
+    Same `locked()` surface as threading.Lock (tests/test_lock_hygiene.py).
+    """
+
+    def __init__(self, con):
+        self._lock = threading.Lock()
+        self._con = con
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is not None and self._con.in_transaction:
+                self._con.rollback()
+        finally:
+            self._lock.release()
+        return False
+
+
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     cfg = cfg or cfg_mod.load()
     con = db.connect(cfg.db_path, check_same_thread=False)
@@ -129,7 +160,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     llm = cfg_mod.build_llm(cfg)
     classifier = cfg_mod.build_intent_classifier(cfg)
     os.makedirs(cfg.media_dir, exist_ok=True)
-    lock = threading.Lock()          # single SQLite conn, serialized access
+    lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
     app = FastAPI(title="relationOs", version="0.1")
 
     @app.exception_handler(ExtractionError)
@@ -140,6 +171,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         an over-long note, so answer 422 with the extractor's own user-facing
         sentence, never a 500."""
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(OverflowError)
+    def _id_out_of_range(request, exc: OverflowError):
+        """FastAPI admits arbitrarily large ints; SQLite stores 64 bits. An id or
+        offset past that range names nothing this store can hold — a client
+        error, never a 500."""
+        return JSONResponse(status_code=422,
+                            content={"detail": "number out of range"})
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
     # logger so the answer context is always visible in the server terminal.

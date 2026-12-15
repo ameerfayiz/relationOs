@@ -1547,6 +1547,11 @@ class Engine:
             raise ValueError("merge targets must belong to this tenant")
         if dup_id == self.self_id or target_id == self.self_id:
             raise ValueError("cannot merge SELF")
+        # Every statement below moves rows from dup to target and then DELETEs
+        # what is left on dup. With dup == target nothing moves and the deletes
+        # erase the entity's aliases, contacts, edges and finally the row itself.
+        if dup_id == target_id:
+            raise ValueError(f"cannot merge #{dup_id} into itself")
         c = self.con
         tid = self.tenant_id
         c.execute("UPDATE fact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
@@ -2175,6 +2180,15 @@ class Engine:
                     f"export references unknown {table} id {old}")
             return new
 
+        def _status(row: dict, allowed: tuple[str, ...], table: str) -> str:
+            """A status outside the schema's vocabulary is invisible to every
+            read path (they filter status='active') — a hand-edited dump would
+            silently hide rows. Refuse it like an unknown entity kind."""
+            status = row.get("status") or "active"
+            if status not in allowed:
+                raise ValueError(f"export has an unknown {table} status: {status!r}")
+            return status
+
         notes: dict = {}
         for n in payload["notes"]:
             notes[n.get("id")] = con.execute(
@@ -2183,6 +2197,10 @@ class Engine:
                 (self.tenant_id, str(n.get("raw_transcript") or ""),
                  n.get("created_at") or ts)).lastrowid
 
+        # Invariant 10: one SELF per tenant. Said as a ValueError, not left to
+        # the UNIQUE index to raise an IntegrityError (a 500 over HTTP).
+        if sum(1 for p in payload["entities"] if p.get("kind") == "self") > 1:
+            raise ValueError("export has more than one self entity")
         entities: dict = {}
         for p in payload["entities"]:
             kind = p.get("kind") or "person"
@@ -2214,14 +2232,19 @@ class Engine:
 
         facts: dict = {}
         for f, vec in zip(payload["facts"], vecs):
+            # Invariant 11 holds on the restore path too: a dump is input, and an
+            # unparseable date is stored as NULL, never as text the scorer and
+            # the synthesis prompt would later have to interpret.
+            date, time_ = normalize_event(f.get("event_date"), f.get("event_time"))
             fid = con.execute(
                 "INSERT INTO fact(tenant_id, entity_id, text, category, event_date,"
                 " event_time, recurrence, is_loop, status, source_note_id,"
                 " created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, f.get("entity_id"), "entity"),
-                 str(f.get("text") or ""), f.get("category"), f.get("event_date"),
-                 f.get("event_time"), f.get("recurrence"),
-                 1 if f.get("is_loop") else 0, f.get("status") or "active",
+                 str(f.get("text") or ""), f.get("category"), date, time_,
+                 f.get("recurrence"),
+                 1 if f.get("is_loop") else 0,
+                 _status(f, ("active", "resolved", "stale"), "fact"),
                  _ref(notes, f.get("source_note_id"), "note"),
                  f.get("created_at") or ts)).lastrowid
             facts[f.get("id")] = fid
@@ -2260,7 +2283,7 @@ class Engine:
                  _ref(entities, e.get("entity_b"), "entity"),
                  normalize_relation(str(e.get("relation") or "")),
                  json.dumps(attrs, sort_keys=True) if attrs else None,
-                 e.get("status") or "active",
+                 _status(e, ("active", "stale"), "edge"),
                  _ref(notes, e.get("source_note_id"), "note", optional=True),
                  _ref(notes, e.get("retracted_note_id"), "note", optional=True),
                  e.get("created_at") or ts)).rowcount
@@ -2282,7 +2305,7 @@ class Engine:
                 " event_date, source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, g.get("entity_id"), "entity"),
                  str(g.get("item") or ""), g.get("direction") or "given",
-                 g.get("occasion"), g.get("event_date"),
+                 g.get("occasion"), normalize_event(g.get("event_date"))[0],
                  _ref(notes, g.get("source_note_id"), "note"),
                  g.get("created_at") or ts))
 
@@ -2368,7 +2391,13 @@ class Engine:
             for ident in idents:
                 holders |= ident_index.get(ident, set())
             exact = self._exact_candidates(name)
-            if len(exact) == 1:                       # unambiguous existing person
+            # One exact-name holder is a free merge ONLY when the identifiers do
+            # not contradict it: two cards both called "Arjun Rao" with disjoint
+            # numbers are two people until the user says otherwise (invariant 3),
+            # so the collision is created and listed for review, never folded.
+            clash = (exact[0] if len(exact) == 1
+                     and self._idents_disjoint(idents, exact[0]) else None)
+            if len(exact) == 1 and clash is None:     # unambiguous existing person
                 pid = exact[0]
                 merged.append({"entity_id": pid, "name": name})
             else:
@@ -2395,6 +2424,8 @@ class Engine:
                     created.append({"entity_id": pid, "name": name})
                     if len(holders) == 1:             # shared identifier, unlike name
                         target = next(iter(holders))
+                    elif clash is not None:           # same name, other numbers
+                        target = clash
                     elif (r.entity_id is not None
                           and r.decision in ("match", "confirm")
                           and not self._idents_disjoint(idents, r.entity_id)):
