@@ -265,7 +265,8 @@ def is_role_phrase(mention: str) -> bool:
     return bool(m) and role_relation(m.group("role")) is not None
 
 
-_CATS = {"fam", "wrk", "hea", "int", "pre", "evt"}
+# Fact categories: the schema CHECKs this set, restore validates against it.
+CATEGORIES = {"fam", "wrk", "hea", "int", "pre", "evt"}
 
 # The note-taker is not a node in their own graph. An extractor that emits
 # "speaker"/"I" as a person creates a self-person that every later note tries to
@@ -439,7 +440,7 @@ class RuleExtractor:
                                          event_date=date))
             elif head == "loop" and subject:
                 out.facts.append(self._fact(subject, body, "evt", is_loop=True))
-            elif head in _CATS and subject:
+            elif head in CATEGORIES and subject:
                 out.facts.append(self._fact(subject, body, head))
         return out
 
@@ -705,7 +706,8 @@ def _drop_blank_names(ext: Extraction) -> None:
     for f in ext.facts:
         f.participants = [p for p in f.participants if not _blank(p.person)]
     ext.edges = [e for e in ext.edges if not (_blank(e.a) or _blank(e.b))]
-    ext.contacts = [c for c in ext.contacts if not _blank(c.person)]
+    ext.contacts = [c for c in ext.contacts
+                    if not (_blank(c.person) or _blank(c.value))]
     ext.gifts = [g for g in ext.gifts
                  if not (_blank(g.person) or _blank(g.item))]
     aliases = {}
@@ -743,8 +745,9 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           that ER can never match again (zero tokens), so each careless
           "person: ;" or model `"name": ""` left one more behind. The record
           hanging off a blank name goes with it — it is about no one — and so
-          does a fact or gift with blank content ("int:" with nothing after
-          it): append-only storage would keep the empty row forever.
+          does a fact, gift or contact with blank content ("int:" with nothing
+          after it): append-only storage would keep the empty row forever.
+          Ingest relies on this and does not re-check.
     """
     ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
 

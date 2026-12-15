@@ -15,13 +15,6 @@ import re
 _NAME_KEYS = ("name", "full name", "fullname", "display name", "fn",
               "first name", "given name")
 _LAST_KEYS = ("last name", "family name", "surname")
-_CHANNEL_KEYS = {
-    "email": "email", "e-mail": "email", "email address": "email",
-    "primary email": "email", "email 1 - value": "email",
-    "phone": "phone", "telephone": "phone", "tel": "phone", "mobile": "phone",
-    "phone number": "phone", "mobile phone": "phone", "phone 1 - value": "phone",
-    "handle": "handle", "username": "handle", "twitter": "handle",
-}
 
 
 def _clean(s: str | None) -> str:
@@ -39,8 +32,12 @@ _HEADER_WORD = re.compile(r"[a-z]+")
 # Words that mark a column ABOUT a value, not the value itself: Google's
 # "Phone 1 - Label", Outlook's "E-mail Display Name".
 _META_WORDS = {"type", "label", "display", "name", "kind"}
-_EMAIL_WORDS = {"email", "mail"}
-_PHONE_WORDS = {"phone", "mobile", "tel", "telephone", "cell"}
+# channel -> the header words that name it ("e-mail" reads as e + mail).
+_CHANNEL_WORDS = (
+    ("email", {"email", "mail"}),
+    ("phone", {"phone", "mobile", "tel", "telephone", "cell"}),
+    ("handle", {"handle", "username", "twitter"}),
+)
 
 
 def _channel_of(header: str) -> str | None:
@@ -50,17 +47,10 @@ def _channel_of(header: str) -> str | None:
     "Phone 2 - Value", Outlook "E-mail Address" / "Business Phone" / "Home
     Phone"); an exact-spelling list misses the next one. Words, so Google's
     "Phonetic First Name" is not a phone column."""
-    exact = _CHANNEL_KEYS.get(header)
-    if exact:
-        return exact
-    words = set(_HEADER_WORD.findall(header))
+    words = set(_HEADER_WORD.findall(header.lower()))
     if words & _META_WORDS:
         return None
-    if words & _EMAIL_WORDS:
-        return "email"
-    if words & _PHONE_WORDS:
-        return "phone"
-    return None
+    return next((ch for ch, names in _CHANNEL_WORDS if words & names), None)
 
 
 def _values(cell: str) -> list[str]:
@@ -71,9 +61,13 @@ def _values(cell: str) -> list[str]:
 def parse_csv(text: str) -> list[dict]:
     """CSV with a header row. Recognizes common name/email/phone column spellings;
     unknown columns are ignored rather than guessed at."""
-    rows = list(csv.DictReader(io.StringIO(_strip_bom(text))))
+    reader = csv.DictReader(io.StringIO(_strip_bom(text)))
+    # Which column is which channel is a property of the FILE: decided once
+    # from the header row, not re-derived for every cell of every row.
+    channels = {k: ch for k in (reader.fieldnames or []) if k
+                for ch in [_channel_of(_clean(k))] if ch}
     out = []
-    for row in rows:
+    for row in reader:
         low = {(_clean(k).lower()): _clean(v) for k, v in row.items()
                if k and isinstance(v, str)}
         name = next((low[k] for k in _NAME_KEYS if low.get(k)), "")
@@ -82,11 +76,8 @@ def parse_csv(text: str) -> list[dict]:
             name = f"{name} {last}"
         if not name:
             continue
-        contacts = []
-        for key, cell in low.items():
-            channel = _channel_of(key)
-            if channel:
-                contacts += [{"channel": channel, "value": v} for v in _values(cell)]
+        contacts = [{"channel": ch, "value": v} for col, ch in channels.items()
+                    if isinstance(row.get(col), str) for v in _values(row[col])]
         out.append({"name": name, "contacts": contacts})
     return out
 

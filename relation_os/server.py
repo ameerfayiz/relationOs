@@ -42,10 +42,11 @@ import secrets
 import sys
 import threading
 import zoneinfo
+from typing import Annotated
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import config as cfg_mod
 from . import db
@@ -80,18 +81,25 @@ def resolve_tz(raw: str) -> str | None:
     return _tz_index().get(raw.strip().lower())
 
 
+# Every integer the API accepts (ids, offsets, page sizes) ends up bound into a
+# SQLite INTEGER, which is 64-bit. A bare `int` admits more, and the overflow
+# then surfaced as a 500 from inside a handler. Typing the boundary makes FastAPI
+# answer 422 before any handler runs.
+SqlInt = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
+
+
 class NoteIn(BaseModel):
     text: str
 
 
 class ConfirmIn(BaseModel):
-    dup_id: int
-    target_id: int
+    dup_id: SqlInt
+    target_id: SqlInt
 
 
 class ReferenceSelectionIn(BaseModel):
     # None = "none of these": the mention names someone new, created on select.
-    candidate_id: int | None = None
+    candidate_id: SqlInt | None = None
 
 
 class TzIn(BaseModel):
@@ -171,14 +179,6 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         an over-long note, so answer 422 with the extractor's own user-facing
         sentence, never a 500."""
         return JSONResponse(status_code=422, content={"detail": str(exc)})
-
-    @app.exception_handler(OverflowError)
-    def _id_out_of_range(request, exc: OverflowError):
-        """FastAPI admits arbitrarily large ints; SQLite stores 64 bits. An id or
-        offset past that range names nothing this store can hold — a client
-        error, never a 500."""
-        return JSONResponse(status_code=422,
-                            content={"detail": "number out of range"})
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
     # logger so the answer context is always visible in the server terminal.
@@ -291,7 +291,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.post("/references/{reference_id}/select")
     def select_reference(
-            reference_id: int, body: ReferenceSelectionIn,
+            reference_id: SqlInt, body: ReferenceSelectionIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -389,7 +389,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.post("/forget/{fact_id}")
     def forget(
-            fact_id: int,
+            fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -406,7 +406,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.post("/forget-edge/{edge_id}")
     def forget_edge(
-            edge_id: int,
+            edge_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -482,7 +482,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.get("/media/file/{media_id}")
     def media_file(
-            media_id: int,
+            media_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -511,7 +511,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.post("/split/{fact_id}")
     def split(
-            fact_id: int,
+            fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -544,7 +544,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.get("/ask")
     def ask(
-            q: str, person: str | None = None, top: int = 5,
+            q: str, person: str | None = None, top: SqlInt = 5,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -620,8 +620,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.get("/entities")
     def entities(
-            limit: int = ENTITIES_PAGE,
-            offset: int = 0,
+            limit: SqlInt = ENTITIES_PAGE,
+            offset: SqlInt = 0,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -660,7 +660,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/facts")
     def facts(
             person: str | None = None,
-            entity_id: int | None = None,
+            entity_id: SqlInt | None = None,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -718,7 +718,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @app.get("/graph")
     def graph(
             person: str | None = None,
-            entity_id: int | None = None,
+            entity_id: SqlInt | None = None,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -950,7 +950,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.post("/loops/{fact_id}/resolve")
     def resolve(
-            fact_id: int,
+            fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):

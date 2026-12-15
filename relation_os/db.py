@@ -16,6 +16,11 @@ import time
 from dataclasses import dataclass
 
 EMBED_DIM = 256
+# Row status vocabularies (schema comments: fact active|resolved|stale, edge
+# active|stale). Every read path filters status='active', so a status outside
+# these is a row no reader will ever see.
+FACT_STATUSES = ("active", "resolved", "stale")
+EDGE_STATUSES = ("active", "stale")
 
 # Reserved for the first tenant seeded in a fresh DB so existing tests and
 # slice formats that historically assumed SELF_ID==0 keep working for the

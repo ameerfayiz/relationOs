@@ -11,8 +11,9 @@ import zoneinfo
 from dataclasses import dataclass, field
 
 from . import embed, er
-from .db import now, tenant_self_id, tenant_tz
-from .extract import (CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF, Extraction,
+from .db import EDGE_STATUSES, FACT_STATUSES, now, tenant_self_id, tenant_tz
+from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF,
+                      Extraction,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
                       normalize_relation, role_relation, role_walk)
@@ -540,7 +541,7 @@ class Engine:
                     (self.tenant_id, pa, pb, rel))
 
         for c in ext.contacts:
-            if is_self_mention(c.person) or not c.value.strip():
+            if is_self_mention(c.person):
                 continue
             pid = (bindings.get(self._reference_key(c.person))
                    or pid_of.get(c.person)
@@ -552,7 +553,7 @@ class Engine:
                  c.value.strip(), note_id, ts))
 
         for g in ext.gifts:
-            if is_self_mention(g.person) or not g.item.strip():
+            if is_self_mention(g.person):
                 continue
             pid = (bindings.get(self._reference_key(g.person))
                    or pid_of.get(g.person)
@@ -2180,14 +2181,30 @@ class Engine:
                     f"export references unknown {table} id {old}")
             return new
 
-        def _status(row: dict, allowed: tuple[str, ...], table: str) -> str:
-            """A status outside the schema's vocabulary is invisible to every
-            read path (they filter status='active') — a hand-edited dump would
-            silently hide rows. Refuse it like an unknown entity kind."""
-            status = row.get("status") or "active"
-            if status not in allowed:
-                raise ValueError(f"export has an unknown {table} status: {status!r}")
-            return status
+        # A dump is input: each field the readers depend on is coerced or
+        # refused here, never stored as-is for a reader to trip over later. A
+        # refusal is a ValueError, which rolls the whole restore back.
+        def _choice(row: dict, field: str, allowed, table: str, default=None):
+            """A value outside its vocabulary is refused like an unknown kind —
+            an unknown status, for one, is a row every read path filters out."""
+            value = row.get(field) or default
+            if value not in allowed:
+                raise ValueError(f"export has an unknown {table} {field}: {value!r}")
+            return value
+
+        def _stamp(row: dict) -> float:
+            """created_at must be a time the readers can render: a string or an
+            out-of-range number used to break every later slice and briefing."""
+            raw = row.get("created_at")
+            if raw is None:
+                return ts
+            try:
+                stamp = float(raw)
+                _dt.datetime.fromtimestamp(stamp, _dt.timezone.utc)
+            except (TypeError, ValueError, OverflowError, OSError):
+                raise ValueError(
+                    f"export has an unreadable created_at: {raw!r}") from None
+            return stamp
 
         notes: dict = {}
         for n in payload["notes"]:
@@ -2195,7 +2212,7 @@ class Engine:
                 "INSERT INTO note(tenant_id, raw_transcript, created_at)"
                 " VALUES(?,?,?)",
                 (self.tenant_id, str(n.get("raw_transcript") or ""),
-                 n.get("created_at") or ts)).lastrowid
+                 _stamp(n))).lastrowid
 
         # Invariant 10: one SELF per tenant. Said as a ValueError, not left to
         # the UNIQUE index to raise an IntegrityError (a 500 over HTTP).
@@ -2211,7 +2228,7 @@ class Engine:
                 " created_at) VALUES(?,?,?,?,?)",
                 (self.tenant_id, str(p.get("canonical_name") or "?"), kind,
                  float(p.get("importance") or 1.0),
-                 p.get("created_at") or ts)).lastrowid
+                 _stamp(p))).lastrowid
         # A dump with no SELF (hand-rolled, or from an older schema) gets a fresh
         # one rather than a tenant that can never answer "how do I know X".
         self._ensure_self()
@@ -2241,12 +2258,13 @@ class Engine:
                 " event_time, recurrence, is_loop, status, source_note_id,"
                 " created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, f.get("entity_id"), "entity"),
-                 str(f.get("text") or ""), f.get("category"), date, time_,
+                 str(f.get("text") or ""),
+                 _choice(f, "category", CATEGORIES, "fact"), date, time_,
                  f.get("recurrence"),
                  1 if f.get("is_loop") else 0,
-                 _status(f, ("active", "resolved", "stale"), "fact"),
+                 _choice(f, "status", FACT_STATUSES, "fact", "active"),
                  _ref(notes, f.get("source_note_id"), "note"),
-                 f.get("created_at") or ts)).lastrowid
+                 _stamp(f))).lastrowid
             facts[f.get("id")] = fid
             con.execute(
                 "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",
@@ -2267,7 +2285,7 @@ class Engine:
                 (self.tenant_id, _ref(facts, fp.get("fact_id"), "fact"),
                  _ref(entities, fp.get("entity_id"), "entity"), fp.get("role"),
                  _ref(notes, fp.get("source_note_id"), "note"),
-                 fp.get("created_at") or ts))
+                 _stamp(fp)))
 
         edges = 0
         for e in payload.get("edges", []):
@@ -2283,10 +2301,10 @@ class Engine:
                  _ref(entities, e.get("entity_b"), "entity"),
                  normalize_relation(str(e.get("relation") or "")),
                  json.dumps(attrs, sort_keys=True) if attrs else None,
-                 _status(e, ("active", "stale"), "edge"),
+                 _choice(e, "status", EDGE_STATUSES, "edge", "active"),
                  _ref(notes, e.get("source_note_id"), "note", optional=True),
                  _ref(notes, e.get("retracted_note_id"), "note", optional=True),
-                 e.get("created_at") or ts)).rowcount
+                 _stamp(e))).rowcount
 
         contacts = 0
         for c in payload.get("contacts", []):
@@ -2297,7 +2315,7 @@ class Engine:
                 (self.tenant_id, _ref(entities, c.get("entity_id"), "entity"),
                  channel if channel in CHANNELS else "other",
                  str(c.get("value") or ""), _ref(notes, c.get("source_note_id"), "note"),
-                 c.get("created_at") or ts)).rowcount
+                 _stamp(c))).rowcount
 
         for g in payload.get("gifts", []):
             con.execute(
@@ -2307,7 +2325,7 @@ class Engine:
                  str(g.get("item") or ""), g.get("direction") or "given",
                  g.get("occasion"), normalize_event(g.get("event_date"))[0],
                  _ref(notes, g.get("source_note_id"), "note"),
-                 g.get("created_at") or ts))
+                 _stamp(g)))
 
         for m in payload.get("media", []):
             # Metadata only, exactly as exported: blobs live on disk and are not in
@@ -2317,30 +2335,26 @@ class Engine:
                 " tg_file_id, caption, created_at) VALUES(?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, m.get("entity_id"), "entity"),
                  m.get("kind") or "photo", str(m.get("local_path") or ""),
-                 m.get("tg_file_id"), m.get("caption"), m.get("created_at") or ts))
+                 m.get("tg_file_id"), m.get("caption"), _stamp(m)))
 
         return {"entities": len(entities), "notes": len(notes), "facts": len(facts),
                 "edges": edges, "contacts": contacts,
                 "gifts": len(payload.get("gifts", [])),
                 "media": len(payload.get("media", []))}
 
-    def _idents_disjoint(self, idents: list[tuple[str, str]],
-                         entity_id: int) -> bool:
-        """True when this entry and `entity_id` BOTH carry identifiers on some
-        shared channel and none match. Disjoint phones/emails mean different
-        people, so a name-only resemblance is not worth a review line."""
+    @staticmethod
+    def _idents_disjoint(idents: list[tuple[str, str]],
+                         theirs: dict[str, set[str]]) -> bool:
+        """True when this entry and an entity (`theirs`: channel -> normalized
+        identifiers) BOTH carry identifiers on some shared channel and none
+        match. Disjoint phones/emails mean different people, so a name-only
+        resemblance is not worth a review line. Pure: import_contacts holds every
+        identifier in memory already, so this costs no query per row."""
         mine: dict[str, set[str]] = {}
         for ch, key in idents:
             mine.setdefault(ch, set()).add(key)
         if not mine:
             return False
-        theirs: dict[str, set[str]] = {}
-        for row in self.con.execute(
-                "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=?",
-                (self.tenant_id, entity_id)):
-            key = _norm_ident(row["channel"], row["value"])
-            if key:
-                theirs.setdefault(row["channel"], set()).add(key)
         shared = [ch for ch in mine if theirs.get(ch)]
         return bool(shared) and all(mine[ch].isdisjoint(theirs[ch])
                                     for ch in shared)
@@ -2369,14 +2383,23 @@ class Engine:
         created, merged, review = [], [], []
         # (channel, normalized value) -> holders, over rows already stored AND
         # rows added earlier in this same file (dups travel together).
+        # ...and its inverse, entity -> channel -> identifiers, for the
+        # disjointness veto. Both come from this ONE scan and are kept current as
+        # rows are written, so no row of the file re-queries the contact table.
         ident_index: dict[tuple[str, str], set[int]] = {}
+        idents_of: dict[int, dict[str, set[str]]] = {}
+
+        def _index(entity_id: int, channel: str, value: str) -> None:
+            key = _norm_ident(channel, value)
+            if key:
+                ident_index.setdefault((channel, key), set()).add(entity_id)
+                idents_of.setdefault(entity_id, {}).setdefault(
+                    channel, set()).add(key)
+
         for row in self.con.execute(
                 "SELECT entity_id, channel, value FROM contact WHERE tenant_id=?",
                 (self.tenant_id,)):
-            key = _norm_ident(row["channel"], row["value"])
-            if key:
-                ident_index.setdefault((row["channel"], key), set()).add(
-                    row["entity_id"])
+            _index(row["entity_id"], row["channel"], row["value"])
         for entry in entries:
             name = (entry.get("name") or "").strip()
             if not name:
@@ -2395,8 +2418,8 @@ class Engine:
             # not contradict it: two cards both called "Arjun Rao" with disjoint
             # numbers are two people until the user says otherwise (invariant 3),
             # so the collision is created and listed for review, never folded.
-            clash = (exact[0] if len(exact) == 1
-                     and self._idents_disjoint(idents, exact[0]) else None)
+            clash = (exact[0] if len(exact) == 1 and self._idents_disjoint(
+                idents, idents_of.get(exact[0], {})) else None)
             if len(exact) == 1 and clash is None:     # unambiguous existing person
                 pid = exact[0]
                 merged.append({"entity_id": pid, "name": name})
@@ -2428,7 +2451,8 @@ class Engine:
                         target = clash
                     elif (r.entity_id is not None
                           and r.decision in ("match", "confirm")
-                          and not self._idents_disjoint(idents, r.entity_id)):
+                          and not self._idents_disjoint(
+                              idents, idents_of.get(r.entity_id, {}))):
                         target = r.entity_id
                     else:
                         target = None
@@ -2451,9 +2475,7 @@ class Engine:
                     (self.tenant_id, pid,
                      channel if channel in CHANNELS else "other",
                      value, note_id, ts))
-                key = _norm_ident(channel, value)
-                if key:
-                    ident_index.setdefault((channel, key), set()).add(pid)
+                _index(pid, channel, value)
         self.con.commit()
         return {"note_id": note_id, "created": created, "merged": merged,
                 "needs_review": review}

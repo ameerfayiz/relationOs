@@ -16,6 +16,7 @@ regressions for defects these personas uncovered:
 """
 import copy
 import datetime as dt
+import zoneinfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -331,6 +332,38 @@ def test_exact_name_without_conflicting_identifier_still_merges():
     assert _names(e) == ["Divya"] and len(r["merged"]) == 2
 
 
+def test_import_never_queries_contacts_per_row():
+    """The disjointness veto reads the in-memory identifier index built by the
+    import's one up-front scan — a per-row query was O(contacts) each (the
+    planner uses the tenant index), i.e. quadratic over the file."""
+    e = make_engine()
+    e.import_contacts([{"name": "Arjun Rao", "contacts": [
+        {"channel": "phone", "value": "+91 9000000000"}]}])
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    r = e.import_contacts([{"name": "Arjun Rao", "contacts": [
+        {"channel": "phone", "value": f"+91 90000{i:05d}"}]} for i in range(1, 21)])
+    e.con.set_trace_callback(None)
+    assert len(r["created"]) == 20          # every row really reached the veto
+    scans = [q for q in seen if "FROM contact" in q]
+    assert len(scans) == 1, scans
+
+
+def test_handle_columns_are_recognized_by_word():
+    [row] = importer.parse("Name,Twitter Handle,Username\nA,@a,a_1\n", "c.csv")
+    assert sorted(c["value"] for c in row["contacts"]) == ["@a", "a_1"]
+    assert {c["channel"] for c in row["contacts"]} == {"handle"}
+
+
+def test_blank_contact_value_from_an_llm_is_dropped_at_the_boundary():
+    e = make_engine(extractor=_Fixed(lambda: Extraction(
+        entities=[EntityOut("Arjun")],
+        contacts=[ContactOut("Arjun", "phone", "   ")],
+        facts=[FactOut("Arjun", "pens", "int")])))
+    e.defer_or_ingest("x")
+    assert e.con.execute("SELECT COUNT(*) FROM contact").fetchone()[0] == 0
+
+
 def test_blank_and_whitespace_contact_names_are_skipped():
     e = make_engine()
     r = e.import_contacts([{"name": "   ", "contacts": [
@@ -397,6 +430,32 @@ def test_restore_rejects_unknown_status(table, status):
     e2 = make_engine()
     with pytest.raises(ValueError, match="status"):
         e2.import_graph(e2.prepare_import(d))
+
+
+@pytest.mark.parametrize("table,field,bad", [
+    ("facts", "created_at", "yesterday"),     # used to crash every later slice
+    ("facts", "created_at", 1e20),            # ...and this every later briefing
+    ("notes", "created_at", "2026-01-01"),
+    ("edges", "created_at", float("nan")),
+    ("facts", "category", "zzz"),             # used to be a raw IntegrityError
+    ("facts", "category", None),
+])
+def test_restore_refuses_fields_the_readers_cannot_use(table, field, bad):
+    d = copy.deepcopy(_populated().export())
+    d[table][0][field] = bad
+    e2 = make_engine()
+    with pytest.raises(ValueError, match=field):
+        e2.import_graph(e2.prepare_import(d))
+
+
+def test_restore_keeps_exact_timestamps_and_defaults_missing_ones():
+    e = _populated()
+    d = copy.deepcopy(e.export())
+    kept = d["facts"][0]["created_at"]
+    del d["facts"][1]["created_at"]
+    e2, _ = _restore_into(d)
+    stamps = [r[0] for r in e2.con.execute("SELECT created_at FROM fact ORDER BY id")]
+    assert stamps[0] == kept and stamps[1] is not None
 
 
 def test_restore_rejects_a_dump_with_two_selves():
@@ -548,11 +607,22 @@ def test_a_request_that_fails_mid_write_is_rolled_back(tmp_path, monkeypatch):
     ("post", f"/forget-edge/{2**63}", None),
     ("get", "/entities", {"offset": 2**63}),
     ("get", "/media/file/" + str(2**64), None),
+    ("get", "/ask", {"q": "x", "top": 2**63}),
+    ("get", "/facts", {"entity_id": 2**63}),
 ])
 def test_ids_beyond_64_bits_are_client_errors_not_500(tmp_path, method, path, params):
     c = _client(tmp_path)
     r = getattr(c, method)(path, params=params, headers={"X-User-Id": "u"})
-    assert 400 <= r.status_code < 500, (r.status_code, r.text)
+    assert r.status_code == 422, (r.status_code, r.text)
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/confirm", {"dup_id": 2**63, "target_id": 1}),
+    ("/references/1/select", {"candidate_id": 2**64}),
+])
+def test_body_ids_beyond_64_bits_are_rejected_at_the_boundary(tmp_path, path, body):
+    r = _client(tmp_path).post(path, json=body, headers={"X-User-Id": "u"})
+    assert r.status_code == 422
 
 
 def test_merge_with_self_node_is_refused():
@@ -663,8 +733,7 @@ def test_yesterday_follows_the_tenants_clock_not_the_servers(tmp_path):
                   (e.tenant_id,))
     e = Engine(e.con, e.extractor, e.tenant_id)   # tz is read per Engine
     ts = dt.datetime(2027, 1, 1, 0, 30,
-                     tzinfo=__import__("zoneinfo").ZoneInfo("Pacific/Kiritimati")
-                     ).timestamp()
+                     tzinfo=zoneinfo.ZoneInfo("Pacific/Kiritimati")).timestamp()
     assert e.today_date(ts) == dt.date(2027, 1, 1)
     assert dt.datetime.fromtimestamp(ts, dt.timezone.utc).date() == dt.date(2026, 12, 31)
 
