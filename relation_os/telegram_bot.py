@@ -94,6 +94,7 @@ _HELP_TEXT = (
     "• 'Rashid is my flatmate' -> I remember it\n"
     "• 'who is rashid' -> I answer from what I remember\n"
     "• 'actually he works at Zoho, not Infosys' -> I correct it\n"
+    "• edit a message you sent -> I replace what I saved from it\n"
     "• 'show me a picture of Arjun' -> I send the photo\n"
     "• Voice or audio -> I transcribe and remember it\n"
     "• Photo with a person's name in the caption -> attached to that person\n"
@@ -244,9 +245,24 @@ def _open(req: urllib.request.Request, timeout: float, retry: bool) -> dict:
 
 def _message_key(chat_id: int, msg: dict) -> str | None:
     """One Telegram message = one request: message_id is unique within its
-    chat, so "<chat_id>:<message_id>" names this message for good."""
+    chat, so "<chat_id>:<message_id>" names this message for good. An EDIT keeps
+    the message id but is a new request (new text): it is named by its edit
+    time too, so the server never answers it with the original's receipt."""
     mid = msg.get("message_id")
-    return None if mid is None else f"{chat_id}:{mid}"
+    if mid is None:
+        return None
+    edited = msg.get("edit_date")
+    return f"{chat_id}:{mid}" + ("" if edited is None else f":e{edited}")
+
+
+def _revised_key(chat_id: int, msg: dict) -> str | None:
+    """The key of the message an edit revises — always the ORIGINAL message's:
+    the server follows the chain of earlier edits from there. None for a
+    message that is not an edit."""
+    mid = msg.get("message_id")
+    if mid is None or msg.get("edit_date") is None:
+        return None
+    return f"{chat_id}:{mid}"
 
 
 def _key_header(key: str | None) -> dict:
@@ -670,6 +686,10 @@ class Bot:
             lines = ["saved:"]
         else:
             lines = ["🤷 nothing worth saving from that."]
+        if r.get("revises_note_id"):
+            # an edited message: what its earlier version saved is retired
+            lines.insert(0, "✏️ updated — I replaced what your earlier "
+                            "version of that message saved.")
         lines += [f"• [{f['canonical_name']}] {f['text']}{event_suffix(f)}"
                   for f in facts]
         lines += [f"🎁 {self._gift_line(g)}" for g in gifts]
@@ -816,14 +836,16 @@ class Bot:
             time.sleep(self.cfg.briefing.poll_seconds)
 
     def handle(self, chat_id: int, text: str, user_id: int,
-               key: str | None = None) -> str | None:
+               key: str | None = None, revises: str | None = None) -> str | None:
         """`key` is this message's idempotency key (see _message_key): sent
-        with the calls that may save a note, so a retry never saves it twice."""
+        with the calls that may save a note, so a retry never saves it twice.
+        `revises` is set for an edited message: the key of its original."""
         th = self.tenant_headers(user_id)
+        edit = {} if revises is None else {"revises": revises}
         try:
             if text.startswith("/note "):     # explicit override: force ingest
                 return self._render_note(
-                    _http("POST", f"{self.api}/notes", {"text": text[6:]},
+                    _http("POST", f"{self.api}/notes", {"text": text[6:], **edit},
                           headers={**th, **_key_header(key)}))
             if text.startswith("/answer "):
                 return self.answer(text[8:], user_id)
@@ -961,7 +983,7 @@ class Bot:
                 return _HELP_TEXT
             # default: the server classifies the intent and routes it. The bot
             # never guesses what plain text meant — it only renders the result.
-            r = _http("POST", f"{self.api}/message", {"text": text},
+            r = _http("POST", f"{self.api}/message", {"text": text, **edit},
                       headers={**th, **_key_header(key)})
             kind = r["intent"]
             if kind == "photo":
@@ -1112,6 +1134,20 @@ class Bot:
                     self.offset = u["update_id"] + 1   # advance on dispatch
                     pool.submit(self._process_update, u)
 
+    def route_edit(self, chat_id: int, msg: dict, uid: int, key: str,
+                   revises: str) -> str | None:
+        """An edited message is a correction of what the original said, not a
+        second message: plain text (and /note) goes to the server with
+        `revises`, which replaces the note the original saved. Anything else —
+        a command, a photo or file caption — is NOT re-run: an edit of
+        "/forget 12" to "/forget 13" must not forget both, and a caption edit
+        must not import or attach a file twice."""
+        text = msg.get("text")
+        if text and (not text.startswith("/") or text.startswith("/note ")):
+            return self.handle(chat_id, text, uid, key=key, revises=revises)
+        return ("✏️ I only apply edits to notes — send that again as a new "
+                "message and I'll run it.")
+
     def route(self, chat_id: int, msg: dict) -> str | None:
         uid = (msg.get("from") or {}).get("id")
         if uid is None:
@@ -1121,7 +1157,10 @@ class Bot:
         # transcription or import reaches the user as a bare "HTTP Error 422".
         # (handle() has its own try/except, so the text path never lands here.)
         key = _message_key(chat_id, msg)
+        revises = _revised_key(chat_id, msg)
         try:
+            if revises is not None:
+                return self.route_edit(chat_id, msg, uid, key, revises)
             voice = msg.get("voice") or msg.get("audio")
             if voice:
                 ext = ".ogg" if "voice" in msg else ".m4a"

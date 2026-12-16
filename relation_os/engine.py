@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import math
 import re
@@ -11,7 +12,8 @@ import zoneinfo
 from dataclasses import dataclass, field
 
 from . import embed, er
-from .db import (EDGE_STATUSES, FACT_STATUSES, delete_tenant, now, tenant_self_id,
+from .db import (EDGE_STATUSES, FACT_STATUSES, delete_tenant, now,
+                 tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF,
                       Extraction,
@@ -199,6 +201,38 @@ def check_client_key(key: str) -> str:
     return key
 
 
+class IdempotencyConflict(Exception):
+    """An idempotency key was reused for a different request. Replaying the
+    first request's answer would silently drop the second (an edited message
+    keeps its message id); the client must send a new key."""
+
+
+@dataclass(frozen=True)
+class ClientRequest:
+    """One client request, as idempotency sees it: its Idempotency-Key and a
+    fingerprint of what it asked (route + payload). The key decides "seen
+    before?"; the fingerprint decides "the SAME request?" — a reuse for another
+    request is an IdempotencyConflict, never a replay."""
+    key: str
+    fingerprint: str
+
+    @classmethod
+    def of(cls, key: str | None, *parts: str | bytes | None) -> ClientRequest | None:
+        """None without a key (an unkeyed request is never deduplicated);
+        otherwise the validated key (ValueError) and a length-prefixed sha256
+        of the parts, so ("ab", "c") and ("a", "bc") never collide."""
+        if key is None:
+            return None
+        h = hashlib.sha256()
+        for part in parts:
+            raw = (b"" if part is None
+                   else part.encode() if isinstance(part, str) else bytes(part))
+            h.update(b"-" if part is None else b"+")
+            h.update(len(raw).to_bytes(8, "big"))
+            h.update(raw)
+        return cls(check_client_key(key), h.hexdigest())
+
+
 class Engine:
     def __init__(self, con: sqlite3.Connection, extractor, tenant_id: int,
                  embedder=None, media=None):
@@ -214,6 +248,18 @@ class Engine:
         self.self_id = tenant_self_id(con, tenant_id)
         # Per-tenant IANA timezone; None = server-local (pinned tests unchanged).
         self.tz_name = tenant_tz(con, tenant_id)
+        # The graph this engine was built against (see is_current).
+        self.generation = self._read_generation()
+
+    def _read_generation(self) -> int | None:
+        return tenant_generation(self.con, self.tenant_id)
+
+    def is_current(self) -> bool:
+        """False once a wholesale rewrite (clear, restore, account deletion)
+        ran after this engine was built: its SELF id and every id it planned
+        with name a graph that no longer exists. A caller that released the
+        DB lock between reading and writing checks this before writing."""
+        return self._read_generation() == self.generation
 
     def _tzinfo(self):
         """Resolve the tenant's tzinfo, or None (server-local) — including when an
@@ -377,18 +423,35 @@ class Engine:
         return PreparedNote(transcript, ts, ext, vecs, note_vec)
 
     def _new_note(self, transcript: str, ts: float,
-                  client_key: str | None = None) -> int:
+                  request: ClientRequest | None = None,
+                  revises_note_id: int | None = None) -> int:
         """The one note INSERT of the write path. A keyed note is unique per
         tenant (note_client_key), so the database itself refuses a second note
-        for one client request."""
+        for one client request; its fingerprint is what a later reuse of the
+        key is checked against."""
         return self.con.execute(
-            "INSERT INTO note(tenant_id, raw_transcript, created_at, client_key) "
-            "VALUES(?,?,?,?)",
-            (self.tenant_id, transcript, ts, client_key)).lastrowid
+            "INSERT INTO note(tenant_id, raw_transcript, created_at, client_key, "
+            "client_fingerprint, revises_note_id) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, transcript, ts,
+             None if request is None else request.key,
+             None if request is None else request.fingerprint,
+             revises_note_id)).lastrowid
 
-    def replay_note(self, client_key: str | None) -> dict | None:
+    def note_for_key(self, client_key: str | None) -> sqlite3.Row | None:
+        """The note a request with this idempotency key wrote, or None. One
+        index search on note_client_key."""
+        if client_key is None:
+            return None
+        return self.con.execute(
+            "SELECT id, raw_transcript, client_fingerprint, client_receipt, "
+            "revises_note_id FROM note WHERE tenant_id=? AND client_key=?",
+            (self.tenant_id, client_key)).fetchone()
+
+    def replay_note(self, request: ClientRequest | None) -> dict | None:
         """The result of the note an earlier request with this idempotency key
-        wrote, or None (no key, or a request not seen before).
+        wrote, or None (no key, or a request not seen before). A key reused for
+        a different request raises IdempotencyConflict — replaying the first
+        answer would drop the second request without a word.
 
         A note's receipt is a provenance read (note_writeset), so a retry is
         answered from the note's CURRENT state rather than a stored response: a
@@ -397,15 +460,24 @@ class Engine:
         it saved. What a replay cannot recover: the declared aliases (the alias
         table keeps no note provenance) and the ask's render-only context
         (suspected_new/conflict, never persisted — the question itself and its
-        candidates are). One index search on note_client_key."""
-        if client_key is None:
+        candidates are). A request whose outcome is NOT provenance (a
+        correction) stored it as the note's receipt: that replays verbatim."""
+        if request is None:
             return None
-        row = self.con.execute(
-            "SELECT id, raw_transcript FROM note WHERE tenant_id=? AND client_key=?",
-            (self.tenant_id, client_key)).fetchone()
+        row = self.note_for_key(request.key)
         if row is None:
             return None
+        if row["client_fingerprint"] not in (None, request.fingerprint):
+            # NULL = a note keyed before fingerprints were recorded (v3): its
+            # payload is unknown, so the key alone has to stand for it.
+            raise IdempotencyConflict(
+                "already used for a different request — send a new key")
         nid = row["id"]
+        base = {"note_id": nid, "replayed": True,
+                "transcript": row["raw_transcript"],
+                "revises_note_id": row["revises_note_id"]}
+        if row["client_receipt"] is not None:
+            return {**base, "receipt": json.loads(row["client_receipt"])}
         ref = self.con.execute(
             "SELECT id, reference, kind, candidate_ids FROM pending_reference "
             "WHERE note_id=? AND tenant_id=? AND status='pending' "
@@ -419,9 +491,53 @@ class Engine:
                 # the same rule the ask was built with: a role phrase or a
                 # pronoun can only mean someone the graph already holds
                 allow_new=not (pronoun or self._is_role_reference(ref["reference"])))
-        return {"note_id": nid, "pending_confirms": [], "pending_reference": pending,
-                "applied_aliases": [], "replayed": True,
-                "transcript": row["raw_transcript"]}
+        return {**base, "pending_confirms": [], "pending_reference": pending,
+                "applied_aliases": []}
+
+    def record_receipt(self, note_id: int | None, receipt: dict) -> None:
+        """Keep the answer of a keyed request whose outcome is not provenance
+        (a correction: which facts it retracted, which it asks about), so a
+        retry replays it instead of correcting twice. Unkeyed notes keep none."""
+        if note_id is None:
+            return
+        self.con.execute(
+            "UPDATE note SET client_receipt=? WHERE id=? AND tenant_id=? "
+            "AND client_key IS NOT NULL",
+            (json.dumps(receipt, sort_keys=True), note_id, self.tenant_id))
+        self.con.commit()
+
+    def _retire_revised(self, revised_id: int, note_id: int) -> None:
+        """An edited message replaces what its earlier version said: every row
+        the revised note — and any earlier edit of it — still holds active is
+        retired. Append-only (invariant 1): facts flip stale, edges flip stale
+        with `retracted_note_id` = the edit, an unanswered question is closed;
+        nothing is deleted, and note.revises_note_id answers "why". Gifts and
+        contacts carry no status and stay (a log entry, not a belief).
+
+        Runs BEFORE the edit is analyzed: the old wording must not contradict
+        its own replacement (a job named in both versions would otherwise ask
+        "job change, or a different Arjun?") nor be a pronoun's antecedent.
+        No commit: the edit's park/ingest commits it, so a failure rolls the
+        retirement back with the rest."""
+        tid = self.tenant_id
+        chain = ("WITH RECURSIVE chain(id) AS (SELECT ? UNION "
+                 "SELECT n.id FROM note n JOIN chain c ON n.revises_note_id=c.id "
+                 "WHERE n.tenant_id=?) ")
+        self.con.execute(
+            chain + "UPDATE fact SET status='stale' WHERE tenant_id=? "
+            "AND status='active' AND source_note_id<>? "
+            "AND source_note_id IN (SELECT id FROM chain)",
+            (revised_id, tid, tid, note_id))
+        self.con.execute(
+            chain + "UPDATE edge SET status='stale', retracted_note_id=? "
+            "WHERE tenant_id=? AND status='active' AND source_note_id<>? "
+            "AND source_note_id IN (SELECT id FROM chain)",
+            (revised_id, tid, note_id, tid, note_id))
+        self.con.execute(
+            chain + "UPDATE pending_reference SET status='completed' "
+            "WHERE tenant_id=? AND status<>'completed' AND note_id<>? "
+            "AND note_id IN (SELECT id FROM chain)",
+            (revised_id, tid, tid, note_id))
 
     def ingest(self, transcript: str, auto_confirm: bool = True,
                note_id: int | None = None, extraction: Extraction | None = None,
@@ -1242,28 +1358,38 @@ class Engine:
 
     def defer_or_ingest(self, transcript: str,
                         prepared: PreparedNote | None = None,
-                        client_key: str | None = None) -> dict:
+                        request: ClientRequest | None = None,
+                        revises: str | None = None) -> dict:
         """Hold a note only when an existing-reference choice is required.
 
         `prepared` (from prepare_note, computed outside the lock) supplies the
         extraction + fact vectors so this method does zero network I/O.
 
-        `client_key` (the request's Idempotency-Key) makes the write happen at
-        most once: when a note already carries it — an earlier attempt that
-        finished while this one was extracting — this returns that note's
-        replay and writes nothing."""
-        replay = self.replay_note(client_key)
+        `request` (the request's Idempotency-Key + fingerprint) makes the write
+        happen at most once: when a note already carries the key — an earlier
+        attempt that finished while this one was extracting — this returns that
+        note's replay and writes nothing.
+
+        `revises` is the idempotency key of the request this one EDITS (a
+        corrected message): the note it wrote is retired (`_retire_revised`)
+        and this one recorded as its revision. A key naming no note (the
+        original was a question, or never arrived) revises nothing."""
+        replay = self.replay_note(request)
         if replay is not None:
             return replay
         prepared = prepared if prepared is not None else self.prepare_note(transcript)
         ts = prepared.ts
+        revised = self.note_for_key(revises)
+        revised_id = None if revised is None else revised["id"]
+        note_id = self._new_note(transcript, ts, request, revised_id)
+        if revised_id is not None:
+            self._retire_revised(revised_id, note_id)
         a = self._analyze_references(transcript, {}, ts, ext=prepared.extraction,
                                      note_vec=prepared.note_vec)
-        note_id = self._new_note(transcript, ts, client_key)
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
                     "pending_reference": self._park(note_id, a, ts),
-                    "applied_aliases": []}
+                    "applied_aliases": [], "revises_note_id": revised_id}
         # Analysis bound every mention it could resolve — a possessive phrase
         # such as "Disha's father", and every name that matched one entity
         # outright — so ingest attaches to Abdul rather than creating a literal
@@ -1273,7 +1399,8 @@ class Engine:
                               prepared=prepared, bindings=a.bindings,
                               applied_aliases=applied_aliases)
         return {"note_id": note_id, "pending_confirms": pending,
-                "pending_reference": None, "applied_aliases": applied_aliases}
+                "pending_reference": None, "applied_aliases": applied_aliases,
+                "revises_note_id": revised_id}
 
     def reference_transcript(self, reference_id: int) -> str:
         """Validate a still-pending reference and return its note transcript, so
@@ -2114,7 +2241,7 @@ class Engine:
                 "SELECT entity_id, name FROM alias "
                 "WHERE tenant_id=? ORDER BY entity_id, name"),
             "notes": self._dump(
-                "SELECT id, raw_transcript, created_at FROM note "
+                "SELECT id, raw_transcript, created_at, revises_note_id FROM note "
                 "WHERE tenant_id=? ORDER BY id"),
             "facts": self._dump(                     # every status, including stale
                 "SELECT * FROM fact WHERE tenant_id=? ORDER BY id"),
@@ -2216,12 +2343,16 @@ class Engine:
         con.execute("PRAGMA defer_foreign_keys=ON")
         try:
             removed = self._wipe_tenant()
+            # Every engine built before this point is now stale (is_current).
+            con.execute("UPDATE tenant SET generation=generation+1 WHERE id=?",
+                        (self.tenant_id,))
             result = then()
             con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
             con.commit()
         except Exception:
             con.rollback()
             raise
+        self.generation = self._read_generation()    # None once deleted
         # Files go only after the rows are committed (see media.py).
         removed["files"] = self._sweep_media()
         return removed, result
@@ -2338,6 +2469,16 @@ class Engine:
                 " VALUES(?,?,?)",
                 (self.tenant_id, str(n.get("raw_transcript") or ""),
                  _stamp(n))).lastrowid
+        # An edit's link to the note it revised is provenance (why its rows
+        # went stale): remapped like every other id, once all notes exist.
+        for n in payload["notes"]:
+            revised = _ref(notes, n.get("revises_note_id"), "note")
+            if revised is None:
+                continue
+            if revised == notes[n.get("id")]:
+                raise ValueError("export has a note that revises itself")
+            con.execute("UPDATE note SET revises_note_id=? WHERE id=?",
+                        (revised, notes[n.get("id")]))
 
         # Invariant 10: one SELF per tenant. Said as a ValueError, not left to
         # the UNIQUE index to raise an IntegrityError (a 500 over HTTP).

@@ -534,6 +534,36 @@ def _v3_note_client_key(con: sqlite3.Connection) -> None:
                 "WHERE client_key IS NOT NULL")
 
 
+def _v4_request_records(con: sqlite3.Connection) -> None:
+    """What a keyed request asked, what it answered, and what it replaced.
+
+    client_fingerprint: a hash of the request a key was first used for — a key
+    reused for a DIFFERENT request is refused instead of replaying the first
+    one (an edited message used to be answered with its original's receipt and
+    silently dropped). NULL on v3 notes: their payload was never recorded.
+    client_receipt: the stored answer of a request whose outcome is not
+    provenance (a correction's retractions and asks are decided at that
+    moment); a note's receipt is still rebuilt from its rows.
+    revises_note_id: this note is an edit of that one — the provenance of every
+    row the edit retired ("why did it stop believing this?").
+    tenant.generation: bumped by every wholesale rewrite (clear, restore,
+    account deletion), so a request that planned against the graph and then
+    released the lock can tell its plan is void (a SELF id cannot: SQLite may
+    hand the re-seeded SELF the same rowid).
+    The source-note indexes serve the per-note reads every save makes (the
+    receipt, a revision's retirement): they used to scan the tenant's facts."""
+    con.execute("ALTER TABLE tenant ADD COLUMN generation INTEGER NOT NULL "
+                "DEFAULT 0")
+    con.execute("ALTER TABLE note ADD COLUMN client_fingerprint TEXT")
+    con.execute("ALTER TABLE note ADD COLUMN client_receipt TEXT")
+    con.execute("ALTER TABLE note ADD COLUMN revises_note_id INTEGER "
+                "REFERENCES note(id)")
+    con.execute("CREATE INDEX note_revises ON note(revises_note_id) "
+                "WHERE revises_note_id IS NOT NULL")
+    con.execute("CREATE INDEX fact_source_note ON fact(tenant_id, source_note_id)")
+    con.execute("CREATE INDEX edge_source_note ON edge(tenant_id, source_note_id)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -541,6 +571,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(2, "provider-neutral tenant identity", _v2_tenant_identity,
               rebuilds=("tenant",)),
     Migration(3, "idempotency key on notes", _v3_note_client_key),
+    Migration(4, "request fingerprints, receipts and note revisions",
+              _v4_request_records),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -886,6 +918,14 @@ def push_roster(con: sqlite3.Connection, provider: str) -> list[str]:
     return [r["subject"] for r in con.execute(
         "SELECT subject FROM tenant_identity WHERE provider=? ORDER BY tenant_id",
         (provider,))]
+
+
+def tenant_generation(con: sqlite3.Connection, tenant_id: int) -> int | None:
+    """How many wholesale rewrites (clear, restore) the tenant's graph has had;
+    None once the tenant is deleted. One primary-key read."""
+    row = con.execute("SELECT generation FROM tenant WHERE id=?",
+                      (tenant_id,)).fetchone()
+    return None if row is None else row[0]
 
 
 def tenant_self_id(con: sqlite3.Connection, tenant_id: int) -> int:

@@ -134,9 +134,10 @@ def test_v1_tenants_keep_their_ids_and_gain_the_identity_they_were_addressed_by(
     assert db.ensure_tenant(con, db.Identity("telegram", "111")) == tids["111"]
     assert {u: _graph(con, t) for u, t in tids.items()} == before
     assert db.tenant_tz(con, tids["111"]) == "Asia/Kolkata"
-    # The rebuilt tenant table is the fresh shape, and still a real parent.
+    # The rebuilt tenant table is the fresh shape (no identity column — v4
+    # adds only the rewrite generation), and still a real parent.
     assert [r["name"] for r in con.execute("PRAGMA table_info(tenant)")] == [
-        "id", "created_at", "tz"]
+        "id", "created_at", "tz", "generation"]
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("INSERT INTO note(tenant_id, raw_transcript, created_at) "

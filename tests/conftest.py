@@ -57,12 +57,17 @@ def v1_database(path: str, users=(DEFAULT_TG_USER,)):
 
 class V1Engine(Engine):
     """Writes a graph the way the v1 release did, for seeding `v1_database`
-    files: the current engine writes columns later migrations added (note
-    `client_key`, v3), which a v1 file does not have. Each later migration that
-    adds a column the write path fills extends this double, so the upgrade
-    tests keep starting from data an old release could really have written."""
+    files: the current engine reads and writes columns later migrations added
+    (note `client_key`, v3; note `client_fingerprint`/`revises_note_id` and
+    `tenant.generation`, v4), which a v1 file does not have. Each later
+    migration that adds a column the engine touches extends this double, so the
+    upgrade tests keep starting from data an old release could really have
+    written."""
 
-    def _new_note(self, transcript, ts, client_key=None):
+    def _read_generation(self):              # tenant.generation is v4
+        return 0
+
+    def _new_note(self, transcript, ts, request=None, revises_note_id=None):
         return self.con.execute(
             "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
             (self.tenant_id, transcript, ts)).lastrowid

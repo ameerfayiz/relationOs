@@ -103,9 +103,15 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
   - `Idempotency-Key` on note-writing routes (migration 3, `note.client_key`):
     a retry writes nothing and replays the note's receipt. The bot keys every
     message and retries keyed writes on transient failures.
-  - Still open: corrections and questions through `/message` ignore the key.
-    A correction's outcome (pending retractions) is not derivable from
-    provenance, so honouring it there needs a stored response.
+  - Edits, retried corrections, races (migration 4): a key is fingerprinted
+    (reuse for a different request is a 422, not a replay); an edited message
+    revises the note its original wrote (old facts and relationships go stale,
+    `note.revises_note_id` records why); a correction stores its answer, so a
+    retry replays it instead of correcting twice; a write that raced a
+    clear/restore/account deletion answers 409 and saves nothing.
+  - Still open: a revision keeps the original's gifts and contacts (they carry
+    no status); a retried question is answered again (and recorded as a second
+    conversation turn); editing a correction does not undo what it retracted.
 
 ### 0.2 Still to do before a public launch (~3–4 days, ops more than code)
 

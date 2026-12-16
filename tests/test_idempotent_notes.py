@@ -22,7 +22,7 @@ from relation_os import config as cfg_mod
 from relation_os import db, server
 from relation_os import telegram_bot as tb
 from relation_os.config import Config, ServerConfig
-from relation_os.engine import MAX_CLIENT_KEY, check_client_key
+from relation_os.engine import MAX_CLIENT_KEY, ClientRequest, check_client_key
 from relation_os.extract import RuleExtractor
 from relation_os.intent import RuleIntentClassifier
 from relation_os.server import create_app
@@ -106,17 +106,17 @@ def test_a_retry_that_raced_the_original_still_writes_once():
     after the first committed — the key is checked again there."""
     e = make_engine()
     p1, p2 = e.prepare_note(NOTE["text"]), e.prepare_note(NOTE["text"])
-    first = e.defer_or_ingest(NOTE["text"], prepared=p1, client_key="r:1")
-    second = e.defer_or_ingest(NOTE["text"], prepared=p2, client_key="r:1")
+    first = e.defer_or_ingest(NOTE["text"], prepared=p1, request=ClientRequest.of("r:1", NOTE["text"]))
+    second = e.defer_or_ingest(NOTE["text"], prepared=p2, request=ClientRequest.of("r:1", NOTE["text"]))
     assert second["replayed"] and second["note_id"] == first["note_id"]
     assert e.con.execute("SELECT COUNT(*) FROM fact").fetchone()[0] == 1
 
 
 def test_the_database_refuses_a_second_note_for_one_key():
     e = make_engine()
-    e._new_note("a", 0, "k")
+    e._new_note("a", 0, ClientRequest.of("k", "a"))
     with pytest.raises(sqlite3.IntegrityError):
-        e._new_note("b", 0, "k")
+        e._new_note("b", 0, ClientRequest.of("k", "a"))
 
 
 # -------------------------------------------- /message and /notes/audio
@@ -187,14 +187,16 @@ def test_upgraded_notes_have_no_key_and_new_ones_can(tmp_path):
     assert [tuple(r) for r in con.execute(
         "SELECT raw_transcript, client_key FROM note")] == [(NOTE["text"], None)]
     e = make_engine(con=con)
-    e.defer_or_ingest("person: Divya; int: chess", client_key="k:1")
-    assert e.replay_note("k:1")["replayed"]
+    req = ClientRequest.of("k:1", "person: Divya; int: chess")
+    e.defer_or_ingest("person: Divya; int: chess", request=req)
+    assert e.replay_note(req)["replayed"]
 
 
 def test_an_export_carries_no_request_keys():
     e = make_engine()
-    e.defer_or_ingest(NOTE["text"], client_key="k:1")
-    assert all("client_key" not in n for n in e.export()["notes"])
+    e.defer_or_ingest(NOTE["text"], request=ClientRequest.of("k:1", NOTE["text"]))
+    assert all(not ({"client_key", "client_fingerprint", "client_receipt"} & set(n))
+               for n in e.export()["notes"])
 
 
 # ------------------------------------------------------------------ bot

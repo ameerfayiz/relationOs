@@ -751,3 +751,478 @@ def test_yearly_birthday_on_feb_29_survives_a_non_leap_year():
     e = make_engine()
     e.ingest("person: Leap; fam: birthday @2000-02-29 !yearly")
     assert e.briefing("Leap")                        # never crashes, still ranks
+
+
+# ============ persona 10: the editor on a flaky connection ===================
+# Fixes typos by EDITING the message, taps send on a train, and the bot
+# retries every dropped request. Regressions pinned here:
+#   * an edited message kept its message id, so its key replayed the ORIGINAL
+#     note's receipt and the edit was silently dropped
+#   * a key reused for a different request replayed the first one (now 422)
+#   * a retried correction corrected twice (/message and /correct ignored keys)
+#   * an edited command or caption re-ran the command / re-sent the file
+
+def _bot_on(c, monkeypatch):
+    """The real bot against the real server, in-process: the bot's one HTTP
+    seam forwards to the TestClient, errors raised the way urllib raises them."""
+    import io
+    import urllib.error
+
+    from relation_os import telegram_bot as tb
+
+    def http(method, url, payload=None, headers=None):
+        path = url.split(":8321", 1)[1]
+        r = c.request(method, path, json=payload, headers=headers or {})
+        if r.status_code >= 400:
+            raise urllib.error.HTTPError(url, r.status_code, "x", {},
+                                         io.BytesIO(r.content))
+        return r.json()
+    monkeypatch.setattr(tb, "_http", http)
+    bot = tb.Bot(Config(server=ServerConfig()))
+    route = bot.route
+    bot.route = lambda chat, msg: _text(route(chat, msg))  # noqa: E731
+    return bot
+
+
+def _text(reply):
+    """A bot answer as the user reads it (a Reply carries buttons too)."""
+    return getattr(reply, "text", reply)
+
+
+def _msg(mid, text, edit_date=None, uid=7):
+    m = {"message_id": mid, "from": {"id": uid}, "text": text}
+    if edit_date is not None:
+        m["edit_date"] = edit_date
+    return m
+
+
+def _facts(c, uid=7):
+    """(text, status) of every fact the user has, stale included."""
+    dump = c.get("/v1/export", headers={"X-User-Id": f"telegram:{uid}"}).json()
+    return [(f["text"], f["status"]) for f in dump["facts"]]
+
+
+def test_an_edited_message_replaces_what_its_original_saved(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss"))
+    reply = bot.route(70, _msg(1, "person: Arjun; int: chess", edit_date=1001))
+    assert "updated" in reply and "chess" in reply
+    assert _facts(c) == [("chss", "stale"), ("chess", "active")]
+
+
+def test_every_edit_replaces_the_previous_version_not_just_the_first(
+        tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss"))
+    bot.route(70, _msg(1, "person: Arjun; int: chess", edit_date=1001))
+    bot.route(70, _msg(1, "person: Arjun; int: chess and go", edit_date=1002))
+    assert [t for t, s in _facts(c) if s == "active"] == ["chess and go"]
+    dump = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()
+    first = dump["notes"][0]["id"]
+    assert [n["revises_note_id"] for n in dump["notes"]] == [None, first, first]
+
+
+def test_a_redelivered_edit_is_applied_once(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss"))
+    edit = _msg(1, "person: Arjun; int: chess", edit_date=1001)
+    bot.route(70, edit)
+    again = bot.route(70, edit)                  # Telegram redelivers an update
+    assert "chess" in again
+    assert _facts(c) == [("chss", "stale"), ("chess", "active")]
+
+
+def test_an_edit_does_not_argue_with_the_version_it_replaces(tmp_path, monkeypatch):
+    """The old wording is retired BEFORE the edit is analyzed: a job named in
+    the typo'd version must not turn the fix into "job change, or a different
+    Arjun?", and the old edge is retracted with the edit as its provenance."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; org: Zoho; edge: Arjun works_at Zoho"))
+    reply = bot.route(70, _msg(
+        1, "person: Arjun; org: Infosys; edge: Arjun works_at Infosys",
+        edit_date=1001))
+    assert "which" not in reply.lower() and "updated" in reply
+    dump = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()
+    edit_note = dump["notes"][-1]["id"]
+    edges = {(e["relation"], e["status"], e["retracted_note_id"])
+             for e in dump["edges"]}
+    assert ("works_at", "stale", edit_note) in edges
+    assert ("works_at", "active", None) in edges
+
+
+def test_an_edit_that_repeats_a_relationship_keeps_it(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss; edge: Arjun knows Meera"))
+    bot.route(70, _msg(1, "person: Arjun; int: chess; edge: Arjun knows Meera",
+                       edit_date=1001))
+    dump = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()
+    assert [(e["relation"], e["status"]) for e in dump["edges"]] == [
+        ("knows", "active")]
+
+
+def test_editing_a_parked_note_closes_its_question(tmp_path, monkeypatch):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: tea"}, headers=h)
+    namesake = c.post("/v1/notes", json={"text": "person: another Arjun; wrk: pilot"},
+                      headers=h).json()["pending_references"][0]
+    c.post(f"/v1/references/{namesake['id']}/select", json={"candidate_id": None},
+           headers=h)                            # "someone else": two Arjuns now
+    bot = _bot_on(c, monkeypatch)
+    ask = c.post("/v1/notes", json={"text": "person: Arjun; int: golf"},
+                 headers={**h, "Idempotency-Key": "70:5"}).json()
+    ref = ask["pending_references"][0]
+    bot.route(70, _msg(5, "person: Divya; int: golf", edit_date=1001))
+    stale = c.post(f"/v1/references/{ref['id']}/select",
+                   json={"candidate_id": ref["candidates"][0]["id"]}, headers=h)
+    assert stale.status_code == 422                     # the old chip is closed
+    assert ("golf", "active") in _facts(c)
+    assert len([t for t, _ in _facts(c) if t == "golf"]) == 1
+
+
+def test_an_edited_question_is_answered_again_and_retires_nothing(
+        tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chess"))
+    bot.route(70, _msg(2, "who is arjn?"))
+    bot.route(70, _msg(2, "who is arjun?", edit_date=1001))
+    assert _facts(c) == [("chess", "active")]
+
+
+def test_an_edit_can_only_revise_the_editors_own_note(tmp_path):
+    """`revises` is a key, and keys are per user: naming someone else's key
+    revises nothing of theirs."""
+    c = _client(tmp_path)
+    A, B = {"X-User-Id": "telegram:1"}, {"X-User-Id": "telegram:2"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+           headers={**A, "Idempotency-Key": "1:1"})
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: go",
+                                  "revises": "1:1"},
+               headers={**B, "Idempotency-Key": "2:1"}).json()
+    assert r["revises_note_id"] is None
+    assert _facts(c, uid=1) == [("chess", "active")]
+
+
+@pytest.mark.parametrize("revises", ["", " 1:1", "x" * 300, "a\nb"])
+def test_a_malformed_revises_key_is_refused(tmp_path, revises):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:1"}
+    r = c.post("/v1/notes", json={"text": "person: A; int: b", "revises": revises},
+               headers=h)
+    assert r.status_code == 422 and "revises" in r.json()["detail"]
+    assert _facts(c, uid=1) == []
+
+
+@pytest.mark.parametrize("edited", [
+    _msg(3, "/forget 2", edit_date=1001),
+    _msg(3, "/clear", edit_date=1001),
+    {"message_id": 3, "from": {"id": 7}, "edit_date": 1001,
+     "photo": [{"file_id": "p"}], "caption": "Arjun"},
+    {"message_id": 3, "from": {"id": 7}, "edit_date": 1001,
+     "document": {"file_id": "d", "file_name": "c.csv"}, "caption": "x"},
+])
+def test_an_edited_command_or_caption_is_never_run_again(monkeypatch, edited):
+    from relation_os import telegram_bot as tb
+    calls = []
+    monkeypatch.setattr(tb, "_http", lambda *a, **k: calls.append(a) or {})
+    reply = tb.Bot(Config()).route(70, edited)
+    assert calls == [] and "send that again" in reply
+
+
+def test_the_same_key_for_a_different_request_is_refused(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7", "Idempotency-Key": "7:1"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: tennis"}, headers=h)
+    assert r.status_code == 422 and "Idempotency-Key" in r.json()["detail"]
+    assert _facts(c) == [("chess", "active")]
+
+
+@pytest.mark.parametrize("route", ["/v1/message", "/v1/correct"])
+def test_a_key_is_bound_to_its_route(tmp_path, route):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7", "Idempotency-Key": "7:1"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    r = c.post(route, json={"text": "person: Arjun; int: chess"}, headers=h)
+    assert r.status_code == 422
+    assert _facts(c) == [("chess", "active")]
+
+
+def test_a_retried_correction_corrects_once(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers=h)
+    fix = {"text": "person: Arjun; wrk: works at Voicestack"}
+    first = c.post("/v1/correct", json=fix,
+                   headers={**h, "Idempotency-Key": "7:9"}).json()
+    again = c.post("/v1/correct", json=fix,
+                   headers={**h, "Idempotency-Key": "7:9"}).json()
+    assert [f["text"] for f in first["retracted_facts"]] == ["works at Infosys"]
+    assert again["replayed"] and not first["replayed"]
+    assert {k: v for k, v in again.items() if k != "replayed"} == {
+        k: v for k, v in first.items() if k != "replayed"}
+    assert _facts(c) == [("works at Infosys", "stale"),
+                         ("works at Voicestack", "active")]
+
+
+def test_a_retried_correction_message_is_not_reclassified(tmp_path, monkeypatch):
+    from relation_os import config as cfg_mod
+    from relation_os.intent import RuleIntentClassifier
+    calls = []
+
+    class Counting(RuleIntentClassifier):
+        def classify(self, text):
+            calls.append(text)
+            return super().classify(text)
+    monkeypatch.setattr(cfg_mod, "build_intent_classifier", lambda cfg: Counting())
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; wrk: works at Infosys"))
+    fix = _msg(2, "person: Arjun; wrk: works at Voicestack, not Infosys")
+    first, again = bot.route(70, fix), bot.route(70, fix)
+    assert first == again and len(calls) == 2           # note + one correction
+    assert _facts(c) == [("works at Infosys", "stale"),
+                         ("works at Voicestack, not Infosys", "active")]
+
+
+def test_a_correction_retry_answers_what_was_decided_then(tmp_path):
+    """The stored outcome, not a re-derivation: what the correction retracted
+    stays its answer even after later notes change the graph."""
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers=h)
+    fix = {"text": "person: Arjun; wrk: works at Voicestack"}
+    first = c.post("/v1/correct", json=fix,
+                   headers={**h, "Idempotency-Key": "7:9"}).json()
+    c.post("/v1/forget/%d" % first["facts"][0]["id"], headers=h)
+    again = c.post("/v1/correct", json=fix,
+                   headers={**h, "Idempotency-Key": "7:9"}).json()
+    assert again["retracted_facts"] == first["retracted_facts"]
+    assert again["facts"] == first["facts"]
+
+
+def test_a_correction_that_raced_its_retry_writes_once(tmp_path, monkeypatch):
+    """Both attempts plan outside the lock; the other attempt commits the same
+    keyed correction while this one is still planning — phase C checks the key
+    again and answers the other attempt's outcome instead of correcting twice."""
+    from relation_os import config as cfg_mod
+    from relation_os.engine import ClientRequest
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7", "Idempotency-Key": "7:9"}
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers={"X-User-Id": "telegram:7"})
+    fix = {"text": "person: Arjun; wrk: works at Voicestack"}
+    real = cfg_mod.build_corrector
+    raced = []
+
+    def build(cfg, eng, synth):
+        corrector = real(cfg, eng, synth)
+        plan_b = corrector.phase_b
+
+        def phase_b(text, ctx):
+            plan = plan_b(text, ctx)
+            if not raced:                        # the other attempt lands now
+                other = real(cfg, eng, synth)
+                req = ClientRequest.of("7:9", "correct", text)
+                done = other.phase_c(text, other.phase_b(text, other.phase_a(text)),
+                                     req)
+                eng.record_receipt(done.note_id, {"note_id": done.note_id})
+                raced.append(done.note_id)
+            return plan
+        corrector.phase_b = phase_b
+        return corrector
+    monkeypatch.setattr(cfg_mod, "build_corrector", build)
+    late = c.post("/v1/correct", json=fix, headers=h).json()
+    assert late == {"note_id": raced[0], "replayed": True}
+    assert _facts(c) == [("works at Infosys", "stale"),
+                         ("works at Voicestack", "active")]
+
+
+def test_an_unkeyed_correction_is_never_deduplicated(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    fix = {"text": "person: Arjun; wrk: works at Voicestack"}
+    a = c.post("/v1/correct", json=fix, headers=h).json()
+    b = c.post("/v1/correct", json=fix, headers=h).json()
+    assert a["note_id"] != b["note_id"] and not b["replayed"]
+
+
+def test_an_old_v3_key_still_replays_after_the_upgrade(tmp_path):
+    """A note keyed before fingerprints existed has none: the key alone stands
+    for its request, so a retry straddling the upgrade still writes once."""
+    from relation_os import db
+    from tests.conftest import v1_database
+    path = str(tmp_path / "v3.db")
+    con, tids = v1_database(path, users=("7",))
+    con.execute("PRAGMA foreign_keys=OFF")     # as migrate() does for a rebuild
+    for m in db.MIGRATIONS[1:3]:               # v1 -> v3, the release before
+        db._apply_step(con, m)
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute(                               # what v3 wrote: a key, no fingerprint
+        "INSERT INTO note(tenant_id, raw_transcript, created_at, client_key) "
+        "VALUES(?,?,?,?)", (tids["7"], "person: Arjun; int: chess", 1.0, "7:1"))
+    con.commit()
+    con.close()
+    db.upgrade_file(path)
+    c = TestClient(create_app(Config(db_path=path, server=ServerConfig())))
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+               headers={"X-User-Id": "telegram:7", "Idempotency-Key": "7:1"}).json()
+    assert r["replayed"]
+
+
+def test_revision_reads_are_index_searches():
+    from relation_os import db
+    con = db.connect(":memory:")
+    plans = {
+        "note_revises": "SELECT id FROM note WHERE revises_note_id=?",
+        "fact_source_note": "SELECT id FROM fact WHERE tenant_id=? AND source_note_id=?",
+        "edge_source_note": "SELECT rowid FROM edge WHERE tenant_id=? AND source_note_id=?",
+    }
+    for index, sql in plans.items():
+        plan = " ".join(r[3] for r in con.execute(
+            "EXPLAIN QUERY PLAN " + sql, (1,) * sql.count("?")))
+        assert index in plan, (index, plan)
+
+
+def test_fingerprints_never_confuse_two_requests():
+    from relation_os.engine import ClientRequest
+    of = ClientRequest.of
+    assert of(None, "x") is None
+    assert of("k", "ab", "c").fingerprint != of("k", "a", "bc").fingerprint
+    assert of("k", "notes", None).fingerprint != of("k", "notes", "").fingerprint
+    assert of("k", "notes", "x").fingerprint == of("k", "notes", "x").fingerprint
+    assert of("😀:1", b"\x00audio").key == "😀:1"      # any printable key
+
+
+def test_a_revision_survives_export_and_restore(tmp_path, monkeypatch):
+    import json
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss"))
+    bot.route(70, _msg(1, "person: Arjun; int: chess", edit_date=1001))
+    h = {"X-User-Id": "telegram:7"}
+    dump = c.get("/v1/export", headers=h).json()
+    r = c.post("/v1/import/graph", headers=h, files={
+        "file": ("d.json", json.dumps(dump).encode(), "application/json")})
+    assert r.status_code == 200
+    back = c.get("/v1/export", headers=h).json()
+    ids = [n["id"] for n in back["notes"]]
+    assert [n["revises_note_id"] for n in back["notes"]] == [None, ids[0]]
+
+
+@pytest.mark.parametrize("revises", ["self", 999])
+def test_a_dump_with_a_broken_revision_link_is_refused(tmp_path, revises):
+    import json
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    dump = c.get("/v1/export", headers=h).json()
+    note = dump["notes"][0]
+    note["revises_note_id"] = note["id"] if revises == "self" else revises
+    r = c.post("/v1/import/graph", headers=h, files={
+        "file": ("d.json", json.dumps(dump).encode(), "application/json")})
+    assert r.status_code == 422
+    assert _facts(c) == [("chess", "active")]
+
+
+# --- persona 10, continued: erasing while requests are still in flight ------
+
+@pytest.mark.parametrize("scope", ["graph", "account"])
+def test_a_note_in_flight_when_the_graph_is_erased_saves_nothing(
+        tmp_path, monkeypatch, scope):
+    """The note is extracted outside the lock; /clear or /deleteaccount lands
+    meanwhile. Its write used to hit a foreign key (a deleted tenant, a SELF
+    row that no longer exists) and answer 500."""
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    real = Engine.prepare_note
+
+    def prepare(self, text, ts=None):
+        prepared = real(self, text, ts)
+        if "golf" in text:
+            assert c.post("/v1/clear", headers=h, json={
+                "confirm": "delete everything", "scope": scope}).status_code == 200
+        return prepared
+    monkeypatch.setattr(Engine, "prepare_note", prepare)
+    r = c.post("/v1/notes", headers=h, json={
+        "text": "person: Divya; int: golf; org: Zoho; edge: user works_at Zoho"})
+    assert r.status_code == 409 and "nothing was saved" in r.json()["detail"]
+    assert _facts(c) == []
+
+
+def test_a_correction_in_flight_when_the_graph_is_restored_saves_nothing(
+        tmp_path, monkeypatch):
+    """A restore remaps every id: a correction planned against the old ids
+    must not retract whatever now carries them."""
+    import json
+
+    from relation_os import config as cfg_mod
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers=h)
+    dump = json.dumps(c.get("/v1/export", headers=h).json()).encode()
+    real = cfg_mod.build_corrector
+
+    def build(cfg, eng, synth):
+        corrector = real(cfg, eng, synth)
+        plan_b = corrector.phase_b
+
+        def phase_b(text, ctx):
+            plan = plan_b(text, ctx)
+            c.post("/v1/import/graph", headers=h,
+                   files={"file": ("d.json", dump, "application/json")})
+            return plan
+        corrector.phase_b = phase_b
+        return corrector
+    monkeypatch.setattr(cfg_mod, "build_corrector", build)
+    r = c.post("/v1/correct", headers=h,
+               json={"text": "person: Arjun; wrk: works at Voicestack"})
+    assert r.status_code == 409
+    assert _facts(c) == [("works at Infosys", "active")]
+
+
+def test_the_bot_tells_the_user_their_in_flight_note_was_not_saved(monkeypatch):
+    from relation_os import server
+    from relation_os import telegram_bot as tb
+    detail = server.ERASED_IN_FLIGHT
+    text = tb.friendly_error(409, detail)
+    assert "nothing was saved" in text and "💥" not in text
+
+
+def test_an_edit_after_clear_is_just_a_new_note(tmp_path, monkeypatch):
+    """/clear erased the note the edit points at (keys live on notes): the
+    edit revises nothing and saves once."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss"))
+    c.post("/v1/clear", headers={"X-User-Id": "telegram:7"},
+           json={"confirm": "delete everything"})
+    reply = bot.route(70, _msg(1, "person: Arjun; int: chess", edit_date=1001))
+    assert "updated" not in reply
+    assert _facts(c) == [("chess", "active")]
+
+
+def test_a_retry_that_outlives_clear_saves_once_into_the_fresh_graph(tmp_path):
+    """Keys are erased with the notes that carry them — so a retry arriving
+    after /clear is a first request again. It saves once, never twice."""
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7", "Idempotency-Key": "7:1"}
+    note = {"text": "person: Arjun; int: chess"}
+    c.post("/v1/notes", json=note, headers=h)
+    c.post("/v1/clear", headers=h, json={"confirm": "delete everything"})
+    first, again = (c.post("/v1/notes", json=note, headers=h).json()
+                    for _ in range(2))
+    assert not first["replayed"] and again["replayed"]
+    assert _facts(c) == [("chess", "active")]
+
+
+def test_an_old_photo_link_is_gone_after_the_account_is_deleted(tmp_path):
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"),
+                                     media_dir=str(tmp_path / "m"),
+                                     server=ServerConfig())))
+    h = {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    up = c.post("/v1/media", headers=h, data={"person": "Arjun"},
+                files={"file": ("a.jpg", b"JPEG")}).json()
+    c.post("/v1/clear", headers=h,
+           json={"confirm": "delete everything", "scope": "account"})
+    assert c.get(f"/v1/media/file/{up['media_id']}", headers=h).status_code == 404
+    assert not any((tmp_path / "m").rglob("*.jpg"))

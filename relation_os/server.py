@@ -10,12 +10,16 @@ Versioned: every endpoint lives under /v1 (API_PREFIX) except /health, the
 unversioned ops probe. A breaking change to a route's shape is a /v2, never an
 edit to /v1; FastAPI serves the contract at /openapi.json.
 
-Idempotent notes: POST /notes, /notes/audio and /message accept
+Idempotent writes: POST /notes, /notes/audio, /message and /correct accept
   Idempotency-Key: <opaque request id, unique per user>
-A request whose key already wrote a note writes nothing and answers that
-note's current receipt with "replayed": true — so a client may retry a
-timed-out or dropped write safely. Keys are kept on the note (forever, per
-tenant); reuse one only to retry the same request.
+A request whose key already wrote something writes nothing and answers the
+first answer with "replayed": true (a note's current receipt; a correction's
+stored outcome) — so a client may retry a timed-out or dropped write safely.
+Keys are kept on the note (forever, per tenant) with a fingerprint of the
+request: the same key for a DIFFERENT request is a 422, never a replay.
+Edits: /notes and /message take {"revises": "<key of the edited request>"};
+the note that request wrote is retired (facts and edges flip stale, an open
+question closes) and the new one records which note it revised.
 
 Multi-tenant: every request must identify the user via
   X-User-Id: <provider>:<subject>        e.g. telegram:12345, cli:local, web:<uuid>
@@ -48,6 +52,7 @@ Endpoints (all under /v1):
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import hmac
 import json
@@ -68,7 +73,8 @@ from . import importer
 from . import intent as intent_mod
 from .answer import Synthesizer
 from .cli import slice_entity
-from .engine import Engine, check_client_key
+from .engine import (ClientRequest, Engine, IdempotencyConflict,
+                     check_client_key)
 from .extract import ExtractionError
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
@@ -110,6 +116,14 @@ class NoteIn(BaseModel):
     text: str
 
 
+class MessageIn(NoteIn):
+    # The Idempotency-Key of an earlier request this one EDITS (a corrected
+    # chat message): the note that request wrote is replaced, not kept beside
+    # this one. Honored by /notes and /message; a key naming no note (the
+    # original was a question) revises nothing.
+    revises: str | None = None
+
+
 class ConfirmIn(BaseModel):
     dup_id: SqlInt
     target_id: SqlInt
@@ -141,6 +155,11 @@ class ClearIn(BaseModel):
 # is enough to destroy a graph. Not security (the caller is already authenticated)
 # — it makes the destructive call impossible to make by accident.
 CLEAR_CONFIRM = "delete everything"
+
+# The 409 for a request that raced an erase or restore of the same graph.
+ERASED_IN_FLIGHT = ("your data was erased or restored while this request was "
+                    "being handled — nothing was saved; send it again if you "
+                    "still want it")
 
 
 class _TxLock:
@@ -200,6 +219,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         an over-long note, so answer 422 with the extractor's own user-facing
         sentence, never a 500."""
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(IdempotencyConflict)
+    def _key_reused(request, exc: IdempotencyConflict):
+        """One boundary for every keyed route: a key reused for a different
+        request is the client's error (422), never a replay of the first."""
+        return JSONResponse(status_code=422,
+                            content={"detail": f"{IDEMPOTENCY_HEADER}: {exc}"})
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
     # logger so the answer context is always visible in the server terminal.
@@ -261,6 +287,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         tid = db.ensure_tenant(con, identity)
         return Engine(con, extractor, tid, embedder=embedder, media=media)
 
+    @contextlib.contextmanager
+    def _relock(eng: Engine):
+        """Re-enter the lock with an engine built in an EARLIER lock block. The
+        lock was released meanwhile (network work, invariant 16) and another
+        request may have rewritten this tenant wholesale — /clear, a restore,
+        account deletion — so what the engine read (its SELF id, the ids it
+        planned with, the tenant itself) may name nothing now. Writing then
+        used to fail on a foreign key as a 500; it is a 409, nothing written."""
+        with lock:
+            if not eng.is_current():
+                raise HTTPException(409, ERASED_IN_FLIGHT)
+            yield
+
     def _eng(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -313,44 +352,64 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         }])
         return {"note_id": nid, **writeset,
                 "pending_confirms": confirms, "pending_references": references,
+                # an edited message: the earlier note this one replaced
+                "revises_note_id": result.get("revises_note_id"),
                 "replayed": result.get("replayed", False)}
 
-    def _note_replay(x_user_id, x_internal_token, idempotency_key):
-        """(engine, key, earlier result or None): the idempotency check every
-        note-writing route makes FIRST — before extraction, transcription or
-        intent classification, so a retry costs no provider call. The key is
-        checked again under the write lock (defer_or_ingest) for a retry that
-        raced the original."""
+    def _replay(x_user_id, x_internal_token, idempotency_key, *request):
+        """(engine, request, earlier result or None): the idempotency check every
+        keyed route makes FIRST — before extraction, transcription or intent
+        classification, so a retry costs no provider call. `request` is what is
+        fingerprinted (route + payload): the same key for a different request is
+        an IdempotencyConflict (422). Checked again under the write lock for a
+        retry that raced the original."""
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            key = None
-            if idempotency_key is not None:
-                try:
-                    key = check_client_key(idempotency_key)
-                except ValueError as exc:
-                    raise HTTPException(400, f"{IDEMPOTENCY_HEADER}: {exc}") from None
-            return eng, key, eng.replay_note(key)
+            try:
+                req = ClientRequest.of(idempotency_key, *request)
+            except ValueError as exc:
+                raise HTTPException(400, f"{IDEMPOTENCY_HEADER}: {exc}") from None
+            return eng, req, eng.replay_note(req)
 
-    def _rendered(eng: Engine, result: dict) -> dict:
-        with lock:
-            return _note_response(eng, result)
+    def _revises(raw: str | None) -> str | None:
+        try:
+            return None if raw is None else check_client_key(raw)
+        except ValueError as exc:
+            raise HTTPException(422, f"revises: {exc}") from None
+
+    def _replayed(eng: Engine, replay: dict) -> tuple[str, dict]:
+        """(intent, body) of an earlier request's answer. A correction stored
+        its receipt; a note's is rebuilt from its rows. Caller holds the lock."""
+        if "receipt" in replay:
+            return intent_mod.CORRECTION, {**replay["receipt"], "replayed": True}
+        return intent_mod.NOTE, _note_response(eng, replay)
+
+    def _save_note(eng: Engine, text: str, req: ClientRequest | None,
+                   revises: str | None) -> tuple[str, dict]:
+        # Extraction + embedding are network calls: OUTSIDE the lock, then
+        # ingest the prepared note under it (invariant 16).
+        prepared = eng.prepare_note(text)
+        with _relock(eng):
+            result = eng.defer_or_ingest(text, prepared=prepared, request=req,
+                                         revises=revises)
+            if result.get("replayed"):         # a retry that raced this one
+                return _replayed(eng, result)
+            return intent_mod.NOTE, _note_response(eng, result)
 
     @api.post("/notes")
     def add_note(
-            body: NoteIn,
+            body: MessageIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
-        eng, key, replay = _note_replay(x_user_id, x_internal_token, idempotency_key)
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "notes", body.text, body.revises)
+        revises = _revises(body.revises)  # after auth; nothing replays a 422
         if replay is not None:
-            return _rendered(eng, replay)
-        # Extraction + embedding are (post-Phase-2) network calls: do them OUTSIDE
-        # the lock, then ingest the prepared note under it (CLAUDE.md invariant).
-        prepared = eng.prepare_note(body.text)
-        with lock:
-            return _note_response(eng, eng.defer_or_ingest(
-                body.text, prepared=prepared, client_key=key))
+            with _relock(eng):
+                return _replayed(eng, replay)[1]
+        return _save_note(eng, body.text, req, revises)[1]
 
     @api.post("/references/{reference_id}/select")
     def select_reference(
@@ -369,7 +428,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # (b) no lock: re-extract (network).
         prepared = eng.prepare_note(transcript)
         # (c) lock: re-check status='pending' (inside select_reference), ingest.
-        with lock:
+        with _relock(eng):
             try:
                 return _note_response(eng, eng.select_reference(
                     reference_id, body.candidate_id, prepared=prepared))
@@ -378,7 +437,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @api.post("/message")
     def message(
-            body: NoteIn,
+            body: MessageIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
@@ -389,14 +448,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         result; they never re-guess what the user meant. The classifier is an
         LLM call, so it runs OUTSIDE the db lock — same rule as synthesis.
 
-        The Idempotency-Key binds a NOTE: a retry of a message that was saved
-        as a note replays it without re-classifying. Questions write no note,
-        and a correction's outcome (pending retractions) is not derivable from
-        provenance, so those intents ignore the key.
+        The Idempotency-Key binds whatever the message WROTE: a retry of a
+        message saved as a note or applied as a correction replays that answer
+        without re-classifying. Questions write nothing, so they are answered
+        again. `revises` (an edited message) replaces the note its original
+        wrote when the edit is a note; a correction corrects on its own terms.
         """
-        eng, key, replay = _note_replay(x_user_id, x_internal_token, idempotency_key)
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "message", body.text, body.revises)
+        revises = _revises(body.revises)  # after auth; nothing replays a 422
         if replay is not None:
-            return {"intent": intent_mod.NOTE, **_rendered(eng, replay)}
+            with _relock(eng):
+                kind, answer = _replayed(eng, replay)
+            return {"intent": kind, **answer}
         intent = classifier.classify(body.text)     # LLM call, outside the lock
         if intent.kind == intent_mod.PHOTO:
             return {"intent": intent.kind, "person": intent.person}
@@ -406,34 +470,30 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return {"intent": intent.kind,
                     **_synthesize(intent.text, x_user_id, x_internal_token)}
         if intent.kind == intent_mod.CORRECTION:
-            return {"intent": intent.kind,
-                    **correct(NoteIn(text=intent.text),
-                              x_user_id, x_internal_token)}
-        return {"intent": intent_mod.NOTE,
-                **add_note(NoteIn(text=intent.text),
-                           x_user_id, x_internal_token, key)}
+            kind, answer = _apply_correction(eng, intent.text, req)
+        else:
+            kind, answer = _save_note(eng, intent.text, req, revises)
+        return {"intent": kind, **answer}
 
-    @api.post("/correct")
-    def correct(
-            body: NoteIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
-    ):
-        """Retract what the correction contradicts, assert what it says.
-        Nothing is deleted — superseded facts flip to 'stale' and keep their
-        provenance. Uncertain targets come back as pending_retractions for the
-        user to confirm; never silently retract."""
+    def _apply_correction(eng: Engine, text: str,
+                          req: ClientRequest | None) -> tuple[str, dict]:
+        """Retract what the correction contradicts, assert what it says. The
+        answer is stored as the correction note's receipt: which facts it
+        retracted and which it asks about are decided now, against the graph
+        as it is now — not provenance a retry could rebuild."""
         # Phase A (lock): slice context + the pre-note active-fact snapshot.
-        with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+        with _relock(eng):
             synth = Synthesizer(eng, llm) if llm else None
             corrector = cfg_mod.build_corrector(cfg, eng, synth)
-            ctx = corrector.phase_a(body.text)
+            ctx = corrector.phase_a(text)
         # Phase B (no lock): the target-selection LLM call AND extraction.
-        plan = corrector.phase_b(body.text, ctx)
+        plan = corrector.phase_b(text, ctx)
         # Phase C (lock): assert the new truth + supersede still-valid targets.
-        with lock:
-            r = corrector.phase_c(body.text, plan)
+        with _relock(eng):
+            replay = eng.replay_note(req)          # a retry that raced this one
+            if replay is not None:
+                return _replayed(eng, replay)
+            r = corrector.phase_c(text, plan, req)
             facts = con.execute(
                 "SELECT f.id, f.text, f.event_date, f.event_time, "
                 "p.canonical_name FROM fact f "
@@ -444,20 +504,41 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "SELECT id, text FROM fact WHERE tenant_id=? AND id IN (%s)"
                 % (",".join("?" * len(r.retracted_facts)) or "NULL"),
                 (eng.tenant_id, *r.retracted_facts))] if r.retracted_facts else []
-        return {
-            "note_id": r.note_id,
-            "facts": [dict(f) for f in facts],
-            "retracted_facts": retracted,
-            "retracted_edges": [{"a": a, "relation": rel, "b": b}
-                                for a, rel, b in r.retracted_edges],
-            "pending_retractions": [
-                {"fact_id": p.fact_id, "text": p.text, "score": p.score,
-                 "new_fact_id": p.new_fact_id} for p in r.pending],
-            # wrong-person correction: facts MOVED (split_fact summary), none
-            # died. hint = understood but not safely applicable (ambiguity).
-            "reattributed": r.reattributed,
-            "hint": r.hint,
-        }
+            answer = {
+                "note_id": r.note_id,
+                "facts": [dict(f) for f in facts],
+                "retracted_facts": retracted,
+                "retracted_edges": [{"a": a, "relation": rel, "b": b}
+                                    for a, rel, b in r.retracted_edges],
+                "pending_retractions": [
+                    {"fact_id": p.fact_id, "text": p.text, "score": p.score,
+                     "new_fact_id": p.new_fact_id} for p in r.pending],
+                # wrong-person correction: facts MOVED (split_fact summary),
+                # none died. hint = understood but not safely applicable.
+                "reattributed": r.reattributed,
+                "hint": r.hint,
+            }
+            eng.record_receipt(r.note_id, answer)
+        return intent_mod.CORRECTION, {**answer, "replayed": False}
+
+    @api.post("/correct")
+    def correct(
+            body: NoteIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """Retract what the correction contradicts, assert what it says.
+        Nothing is deleted — superseded facts flip to 'stale' and keep their
+        provenance. Uncertain targets come back as pending_retractions for the
+        user to confirm; never silently retract. Keyed like /notes: a retry
+        answers the stored outcome and corrects nothing twice."""
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "correct", body.text)
+        if replay is not None:
+            with _relock(eng):
+                return _replayed(eng, replay)[1]
+        return _apply_correction(eng, body.text, req)[1]
 
     @api.post("/forget/{fact_id}")
     def forget(
@@ -509,16 +590,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         # Checked before transcription: a retried voice note costs no STT call,
-        # and a second transcription of the same audio could differ anyway.
-        eng, key, replay = _note_replay(x_user_id, x_internal_token, idempotency_key)
-        if replay is not None:
-            return {"transcript": replay["transcript"], **_rendered(eng, replay)}
+        # and a second transcription of the same audio could differ anyway. The
+        # audio itself is the fingerprinted payload.
         data = await file.read()
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "notes/audio", data)
+        if replay is not None:
+            with _relock(eng):
+                return {"transcript": replay["transcript"],
+                        **_replayed(eng, replay)[1]}
         text = stt.transcribe(data, file.filename or "audio.ogg")
         if not text:
             raise HTTPException(422, "empty transcription")
-        return {"transcript": text,
-                **add_note(NoteIn(text=text), x_user_id, x_internal_token, key)}
+        return {"transcript": text, **_save_note(eng, text, req, None)[1]}
 
     @api.post("/media")
     async def add_media(
@@ -631,7 +715,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # Embed the query OUTSIDE the lock (a network call under a semantic
         # embedder — Phase 2 query path), then retrieve under it.
         query_vec = eng.embedder.embed(q)
-        with lock:
+        with _relock(eng):
             rows = eng.ask(q, person=person, top=top, query_vec=query_vec)
         return {"results": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
@@ -654,7 +738,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             prep = Synthesizer(eng, llm).prepare(q)
         _log_llm_input("question synthesis", prep.history + prep.context, q)
         text = llm.complete(prep.prompt, temperature=0.3)  # outside the db lock
-        with lock:                       # record_turn is a DB write
+        with _relock(eng):                       # record_turn is a DB write
             eng.record_turn(q, text, prep.scope.to_json())
         # scope makes a wrong answer diagnosable at a glance: which ids and
         # which date window the context was actually built from.
@@ -759,7 +843,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # under a semantic embedder), then resolve + read under it.
         name_vec = (eng.embedder.embed(person)
                     if person is not None and entity_id is None else None)
-        with lock:
+        with _relock(eng):
             where, args = "", ()
             if entity_id is None and person is not None:
                 decision, pid, cands = eng.resolve_lookup(person,
@@ -912,7 +996,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
         prepared = eng.prepare_contacts(entries)
-        with lock:
+        with _relock(eng):
             return eng.import_contacts(entries, source=file.filename or "upload",
                                        prepared=prepared)
 
@@ -942,7 +1026,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             prepared = eng.prepare_import(payload)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        with lock:
+        with _relock(eng):
             try:
                 return eng.import_graph(prepared)
             except ValueError as exc:

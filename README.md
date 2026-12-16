@@ -170,12 +170,20 @@ Installing `relation-os` (no extra) gives a client everything it needs.
 - **Export format.** `/v1/export` dumps carry `format_version`; a release
   refuses to restore a dump newer than it understands, and still restores
   dumps from before the field existed.
-- **Safe retries.** `POST /v1/notes`, `/v1/notes/audio` and `/v1/message`
-  accept `Idempotency-Key: <request id>` (unique per user; the bot sends
-  `<chat_id>:<message_id>`). A request whose key already saved a note writes
-  nothing and answers that note's receipt with `"replayed": true`, without
-  calling the LLM or speech provider again — so a client can retry a timed-out
-  write. The bot does, for transient failures only.
+- **Safe retries.** `POST /v1/notes`, `/v1/notes/audio`, `/v1/message` and
+  `/v1/correct` accept `Idempotency-Key: <request id>` (unique per user; the
+  bot sends `<chat_id>:<message_id>`). A request whose key already wrote
+  something writes nothing and answers the first answer with
+  `"replayed": true`, without calling the LLM or speech provider again — so a
+  client can retry a timed-out write. The bot does, for transient failures
+  only. Reusing a key for a *different* request is a `422`.
+- **Edits.** `/v1/notes` and `/v1/message` take `"revises": "<key of the
+  edited request>"`: what the earlier version saved is retired (facts and
+  relationships go stale, never deleted) and replaced by the edit. In Telegram,
+  editing a message you sent does this; editing a command is not re-run.
+- **Erased while in flight.** A write that was still being processed when the
+  same user's graph was cleared, restored or deleted answers `409` and saves
+  nothing.
 - **Erasure.** `POST /v1/clear` with `{"confirm": "delete everything"}`
   erases the caller's graph and its photo files. Add `"scope": "account"` to
   delete the account as well (identities, timezone, everything); the bot's
