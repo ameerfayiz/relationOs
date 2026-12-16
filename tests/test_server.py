@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from relation_os.config import Config, ServerConfig
@@ -744,3 +745,69 @@ def test_bot_facts_asks_which_arjun_then_lists_the_tapped_one(tmp_path, monkeypa
     out = bot.handle_callback(
         {"id": "1", "data": f"f:{ids[1]}", "from": {"id": uid}})
     assert "knee surgery" in out and "fountain pens" not in out
+
+
+# --- hosted deployment: the API must fail closed -------------------------------
+# A hosted server binds 127.0.0.1 behind its reverse proxy, so "loopback" never
+# meant "only the bot can reach me". With no token, anyone could send
+# X-User-Id: <your telegram id> and read or erase your graph.
+
+GOOD_TOKEN = "x" * 32
+
+
+@pytest.mark.parametrize("server, starts", [
+    ({}, False),                                            # the old default
+    ({"host": "0.0.0.0"}, False),
+    ({"internal_token": "secret"}, False),                  # guessable
+    ({"allow_unauthenticated": True, "host": "0.0.0.0"}, False),
+    ({"allow_unauthenticated": True, "host": "api.example.com"}, False),
+    ({"allow_unauthenticated": True}, True),                # explicit dev opt-in
+    ({"allow_unauthenticated": True, "host": "::1"}, True),
+    ({"internal_token": GOOD_TOKEN, "host": "0.0.0.0"}, True),
+])
+def test_server_refuses_to_launch_with_an_open_api(tmp_path, monkeypatch,
+                                                   server, starts):
+    import sys
+
+    import uvicorn
+    import yaml
+
+    from relation_os import server as server_mod
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"db": {"path": str(tmp_path / "t.db")},
+                                    "server": server}))
+    launched = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: launched.append(kw))
+    monkeypatch.setattr(sys, "argv", ["server", str(path)])
+    if starts:
+        server_mod.main()
+        assert launched
+    else:
+        with pytest.raises(SystemExit, match="refusing to start"):
+            server_mod.main()
+        assert not launched
+
+
+def test_a_wrong_token_of_the_right_length_is_rejected(tmp_path):
+    c, _ = client(tmp_path, internal_token=GOOD_TOKEN)
+    near = GOOD_TOKEN[:-1] + "y"
+    r = c.post("/notes", json={"text": "person: X; int: y"},
+               headers=tenant_headers(internal_token=near))
+    assert r.status_code == 401
+
+
+def test_push_roster_lists_every_chat_tenant_for_the_bot_only(tmp_path):
+    """Open signups leave the bot no allow-list to push to; the tenant table is
+    the roster. It lists other users, so it takes the bot's token — never a
+    tenant identity — and the CLI's non-chat tenant is not a recipient."""
+    c, _ = client(tmp_path, internal_token=GOOD_TOKEN)
+    for uid in (111, 222):
+        c.post("/notes", json={"text": "person: X; int: y"},
+               headers=tenant_headers(uid, internal_token=GOOD_TOKEN))
+    c.post("/notes", json={"text": "person: X; int: y"},
+           headers=tenant_headers("cli", internal_token=GOOD_TOKEN))
+    assert c.get("/tenants/push-roster").status_code == 401
+    assert c.get("/tenants/push-roster",
+                 headers={"X-User-Id": "111"}).status_code == 401
+    r = c.get("/tenants/push-roster", headers={"X-Internal-Token": GOOD_TOKEN})
+    assert r.status_code == 200 and r.json() == {"user_ids": [111, 222]}

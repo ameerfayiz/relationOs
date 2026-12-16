@@ -34,6 +34,42 @@ circles, imports) is a consumer of these three.
 
 ---
 
+## Phase 0 — Hosted production baseline
+
+**Decision (2026-12-16): production is a hosted server**, not local-only.
+Invariant 5 now reads "single-file, self-hostable": one SQLite file per
+deployment, owned by the server process, on the user's machine or a hosted VM.
+
+### 0.1 Done (commit after `e6cd053`)
+
+- **The API fails closed.** The server used to trust any caller holding a
+  Telegram id whenever `internal_token` was empty, guarded only by a comment.
+  A hosted server binds 127.0.0.1 behind its reverse proxy, so a bind-address
+  check can't detect exposure. Now `server.main()` refuses to launch unless
+  `ServerConfig.startup_error()` passes:
+  - a token of at least 24 characters, or
+  - the dev-only `allow_unauthenticated: true` on a loopback bind.
+- **Constant-time token check** (`hmac.compare_digest`) in one
+  `_require_internal` helper shared by every route.
+- **Pushes reach open signups.** With an empty `allowed_user_ids`, the
+  briefing loop used to push to nobody. The bot now reads the roster from
+  `GET /tenants/push-roster`, which takes the bot's token and no tenant
+  identity.
+
+### 0.2 Still to do before a public launch (~3–4 days, ops more than code)
+
+| Item | Why | How |
+|---|---|---|
+| **TLS + reverse proxy** | The Mini App needs HTTPS; the API must never be public by accident | Caddy (automatic certificates) on the VM; app server and bot on 127.0.0.1. Path allow-list: only the Mini App and its API routes are public. `/health`, `/export`, `/import/*`, `/clear` and `/tenants/*` stay internal. |
+| **Backups** | One file holds every user's graph | A `cli backup <out>` using `sqlite3.Connection.backup` (stdlib, online, consistent while the server runs — a reader, so invariant 5's sole-writer rule holds). Nightly cron, encrypted, copied off the VM, restore tested monthly. |
+| **Encryption at rest** | It's people's private lives | Encrypted VM disk (provider default) plus encrypted backups. SQLCipher would add a dependency (invariant 8) for little gain over disk encryption. |
+| **Rate limiting, upload caps** | Today only the bot can call the API; the Mini App makes routes publicly callable | At the proxy: per-IP request rate, and a body cap of 20 MB, matching Telegram's own bot download limit. |
+| **`/health` content** | It returns the tenant count, which is business data | Keep it internal (proxy allow-list) or reduce it to `{"ok": true}`. |
+| **Privacy disclosure** | Note text goes to the configured LLM, embedding and speech providers | A privacy page naming them; prefer providers with no-training/zero-retention terms. "Local-first" is no longer an honest marketing claim on the hosted plan. The honest claim is: *your data is one isolated, exportable, erasable graph*, backed by `/export` and `/clear`. |
+| **Capacity** | One process, one SQLite writer, one lock | Network calls are already outside the lock (invariant 16), so the lock covers only millisecond SQL. One VM serves thousands of mostly-idle users. Watch p95 lock wait; the scale-out path is one DB file per tenant shard, not a second writer. |
+
+---
+
 ## Phase 1 — Interactions: the foundation (~3–4 days)
 
 ### 1.1 An interaction is a fact
@@ -291,17 +327,31 @@ This is the playbook's "ask about the surgery" moment, made proactive.
   thrown away.
 
 **Auth** (`server.py`): `_require_tenant` accepts exactly two credentials.
-- **Internal:** `X-Internal-Token` + `X-User-Id`, the bot as today.
+- **Internal:** `X-Internal-Token` + `X-User-Id`, the bot, as today. Since
+  Phase 0 the token is mandatory and compared in constant time.
 - **Mini App:** `Authorization: tma <initData>`, verified with stdlib
   `hmac`/`hashlib`:
   - `secret = HMAC_SHA256("WebAppData", bot_token)`;
   - `hash = HMAC_SHA256(secret, sorted data_check_string)`;
   - `auth_date` no older than 24 h;
   - then `user.id` → `ensure_tenant`.
-- A Mini App needs a public HTTPS URL. The server must refuse to listen
-  beyond localhost while `server.internal_token` is empty. Today "empty =
-  trust localhost" would let anyone on the internet impersonate any tenant
-  with a bare `X-User-Id`.
+
+  Only someone holding the bot token can mint a valid `initData`, and the bot
+  token never leaves the server.
+- **Never both, never mixed.** An `initData` caller gets tenant routes only.
+  Bot-only routes (`/tenants/push-roster`) and admin routes stay behind the
+  internal token. `X-User-Id` is ignored on the Mini App path, so a tenant
+  cannot claim another id.
+- **Browser hygiene:**
+  - names and facts are user-typed, so render them with `textContent`, never
+    `innerHTML`;
+  - add a Content-Security-Policy header;
+  - CORS limited to the Mini App's own origin;
+  - never log `initData` (it is a 24-hour bearer credential).
+- **Development without Telegram:** with `allow_unauthenticated` (loopback
+  only), the page may pass `?user=<id>` instead of `initData`. With
+  Telegram: a tunnel (Tailscale Funnel ends TLS on your machine;
+  Cloudflare/ngrok end it at their edge) plus a token.
 
 **API additions** (reads first; every action reuses an existing endpoint):
 - `GET /entities?q=` searches by name prefix on `alias_tenant_lname` (a
@@ -456,6 +506,8 @@ exist.
 
 | Order | Item | Effort | Depends on | Marketable claim it unlocks |
 |---|---|---|---|---|
+| 0 | 0.1 fail-closed API + open-signup pushes | done | — | (hosted at all) |
+| 0 | 0.2 proxy/TLS, backups, caps, privacy page | 3–4 days | — | "Private, backed up, yours to export or erase" |
 | 1 | 1.1–1.3 interactions + last touch + one-tap log | 3–4 days | — | "Knows when you last talked" |
 | 2 | 2.1 ledger rebuild + delivery ack | 1–2 days | — | (reliability) |
 | 3 | 2.2 due-item pipeline + server-side timing | 2 days | 2.1 | "Briefs you every morning, at *your* 8am" |

@@ -31,7 +31,13 @@ embed:
 server:
   host: 127.0.0.1
   port: 8321
-  internal_token: ""      # shared with the bot (X-Internal-Token); empty = localhost trust
+  # REQUIRED: shared with the bot (it reads this file and sends it as
+  # X-Internal-Token). The server refuses to start without one. Generate:
+  #   python -c "import secrets; print(secrets.token_urlsafe(32))"
+  internal_token: ""
+  # Dev only: start with no token. Honored only when host is a loopback
+  # address, and only safe when no reverse proxy forwards to this port.
+  allow_unauthenticated: false
 
 telegram:
   bot_token: ""           # from @BotFather
@@ -40,7 +46,8 @@ telegram:
   poll_timeout: 30
 
 briefing:
-  enabled: false          # proactive push of upcoming dated facts/loops (needs allowed_user_ids)
+  enabled: false          # proactive push of upcoming dated facts/loops — to
+                          # allowed_user_ids, or to every user when that list is empty
   within_days: 3          # look-ahead window
   hour: 8                 # intended local push hour (tenant timezone)
   poll_seconds: 3600      # how often the bot polls /due-briefings

@@ -31,10 +31,13 @@ Usage in chat:
   /timezone <IANA>        -> set your timezone (fixes "today"/"yesterday" for you)
 
 Auth: if telegram.allowed_user_ids is non-empty, only those Telegram user ids
-are served. An empty list allows everyone. Every request carries the sender's
-Telegram user id (X-User-Id) so the server isolates that user's graph;
-chat_id is only used for replies. When server.internal_token is set it is also
-sent as X-Internal-Token.
+are served. An empty list allows everyone (a hosted bot with open signups).
+Every request carries the sender's Telegram user id (X-User-Id) so the server
+isolates that user's graph; chat_id is only used for replies. The server's
+internal_token is sent as X-Internal-Token on every call.
+
+Proactive briefings go to the allow-list, or, when signups are open, to every
+tenant the server knows (GET /tenants/push-roster).
 """
 from __future__ import annotations
 
@@ -318,13 +321,14 @@ class Bot:
         # Same idea for /clear: the tap, not the command, is the decision.
         self._pending_clear: dict[int, float] = {}
 
+    def internal_headers(self) -> dict:
+        """The bot's own credential: proof the caller is this bot."""
+        token = self.cfg.server.internal_token
+        return {"X-Internal-Token": token} if token else {}
+
     def tenant_headers(self, user_id: int | str) -> dict:
         """Identity assertion forwarded to the server on every engine call."""
-        h = {"X-User-Id": str(user_id)}
-        token = self.cfg.server.internal_token
-        if token:
-            h["X-Internal-Token"] = token
-        return h
+        return {"X-User-Id": str(user_id), **self.internal_headers()}
 
     def send(self, chat_id: int, reply) -> None:
         """reply: a plain string, or a Reply carrying inline keyboard buttons."""
@@ -705,16 +709,36 @@ class Bot:
             self.send(user_id, self._render_due(entity))
         return len(r.get("due", []))
 
+    def push_roster(self) -> list[int]:
+        """Who proactive briefings go to: the allow-list when there is one,
+        otherwise every tenant the server knows — a hosted bot with open
+        signups has no list in its config, but the tenant table is exactly the
+        set of people who have used it. Re-read every cycle so new users join."""
+        allowed = self.cfg.telegram.allowed_user_ids
+        if allowed:
+            return list(allowed)
+        return _http("GET", f"{self.api}/tenants/push-roster",
+                     headers=self.internal_headers())["user_ids"]
+
+    def push_all_due(self) -> int:
+        """One push cycle over the roster. A failure for one user (blocked the
+        bot, transient error) never stops the others."""
+        pushed = 0
+        for uid in self.push_roster():
+            try:
+                pushed += self.push_due_briefings(uid)
+            except Exception as e:                                 # noqa: BLE001
+                print(f"briefing push failed for {uid}: {e}")
+        return pushed
+
     def _briefing_loop(self) -> None:
-        """Poll /due-briefings for every allowed user on a fixed cadence and push
-        what's due. Requires an allow-list (proactive push needs a recipient set);
-        with allow-all there is no user roster to push to."""
+        """Run a push cycle on a fixed cadence; an unreachable server (roster
+        fetch fails) skips the cycle, never kills the loop."""
         while True:
-            for uid in self.cfg.telegram.allowed_user_ids:
-                try:
-                    self.push_due_briefings(uid)
-                except Exception as e:                             # noqa: BLE001
-                    print(f"briefing push failed for {uid}: {e}")
+            try:
+                self.push_all_due()
+            except Exception as e:                                 # noqa: BLE001
+                print(f"briefing cycle failed: {e}")
             time.sleep(self.cfg.briefing.poll_seconds)
 
     def handle(self, chat_id: int, text: str, user_id: int) -> str | None:
@@ -977,9 +1001,10 @@ class Bot:
         allowed = set(self.cfg.telegram.allowed_user_ids)
         print("bot up; allowed users: "
               + ("ALL" if not allowed else str(sorted(allowed))))
-        if self.cfg.briefing.enabled and self.cfg.telegram.allowed_user_ids:
+        if self.cfg.briefing.enabled:
             threading.Thread(target=self._briefing_loop, daemon=True).start()
-            print(f"proactive briefings on (every {self.cfg.briefing.poll_seconds}s)")
+            print(f"proactive briefings on (every {self.cfg.briefing.poll_seconds}s, "
+                  + ("allow-list" if allowed else "every user") + ")")
         # The poll loop only dispatches; workers do the (slow) request handling.
         with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
             while True:

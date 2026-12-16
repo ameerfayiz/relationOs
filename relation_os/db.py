@@ -502,6 +502,15 @@ def set_tenant_tz(con: sqlite3.Connection, tenant_id: int, tz: str | None) -> No
     con.commit()
 
 
+def push_roster(con: sqlite3.Connection) -> list[int]:
+    """Telegram user ids of every tenant — the recipients of proactive pushes
+    when the bot serves everyone. Non-numeric tenants (the CLI's 'cli') are
+    not chats and are skipped. For a private chat, chat_id == user_id."""
+    return [int(r["telegram_user_id"]) for r in con.execute(
+        "SELECT telegram_user_id FROM tenant ORDER BY id")
+        if str(r["telegram_user_id"]).isdigit()]
+
+
 def tenant_self_id(con: sqlite3.Connection, tenant_id: int) -> int:
     row = con.execute(
         "SELECT id FROM entity WHERE tenant_id=? AND kind='self'",

@@ -4,6 +4,7 @@ Search order: explicit path arg > ./config.yaml > ./config.example.yaml
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass, field
 
@@ -37,14 +38,57 @@ class EmbedConfig:
     t_ask: float | None = None
 
 
+# A shared secret short enough to guess is no secret: 24 chars of
+# `secrets.token_urlsafe` is ~144 bits.
+MIN_TOKEN_LEN = 24
+
+
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8321
-    # Shared secret the bot sends as X-Internal-Token. Empty = trust any
-    # caller that supplies X-User-Id (localhost/dev). Set a token
-    # whenever the server is reachable beyond the bot process.
+    # Shared secret the bot sends as X-Internal-Token. REQUIRED to launch the
+    # server (`startup_error`): without it any caller holding a Telegram id
+    # reads and erases that user's graph.
     internal_token: str = ""
+    # Dev-only escape hatch: launch without a token. Honored only on a
+    # loopback bind — and even there it is the operator's explicit promise that
+    # no reverse proxy forwards to this port.
+    allow_unauthenticated: bool = False
+
+    def startup_error(self) -> str | None:
+        """Why this server must not start, or None.
+
+        A loopback bind does NOT mean only local callers: a hosted server binds
+        127.0.0.1 behind its reverse proxy and serves the internet from there.
+        So the token is required everywhere, and only an explicit dev opt-in on
+        a loopback bind may skip it — never inferred from the bind address.
+        """
+        if self.internal_token:
+            if len(self.internal_token) < MIN_TOKEN_LEN:
+                return (f"server.internal_token is shorter than {MIN_TOKEN_LEN} "
+                        "characters — generate one with: python -c \"import "
+                        "secrets; print(secrets.token_urlsafe(32))\"")
+            return None
+        if self.allow_unauthenticated and _is_loopback(self.host):
+            return None
+        if self.allow_unauthenticated:
+            return (f"server.allow_unauthenticated is honored only on a loopback "
+                    f"bind, not host {self.host!r} — set server.internal_token")
+        return ("server.internal_token is empty, so anyone who can reach the API "
+                "could read or erase any user's graph. Set it (the bot reads the "
+                "same config and sends it): python -c \"import secrets; "
+                "print(secrets.token_urlsafe(32))\". For a localhost-only dev "
+                "run, set server.allow_unauthenticated: true instead.")
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False              # a hostname: cannot prove it is loopback
 
 
 @dataclass

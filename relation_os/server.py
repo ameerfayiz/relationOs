@@ -35,6 +35,7 @@ Endpoints:
 from __future__ import annotations
 
 import functools
+import hmac
 import json
 import logging
 import os
@@ -205,6 +206,17 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             len(question), question_bytes, max(1, question_bytes // 4),
             context, question)
 
+    def _require_internal(x_internal_token: str | None) -> None:
+        """The caller is the bot (the holder of server.internal_token). Compared
+        in constant time: `!=` leaks the matching prefix length through timing,
+        which a hosted server hands to anyone who can measure its replies. An
+        empty configured token is the dev opt-in `main()` allows only on a
+        loopback bind (ServerConfig.startup_error)."""
+        token = cfg.server.internal_token
+        if token and not hmac.compare_digest(
+                (x_internal_token or "").encode(), token.encode()):
+            raise HTTPException(401, "invalid or missing internal token")
+
     def _require_tenant(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -214,9 +226,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         Must be called under `lock` (or by a route that then acquires the lock
         before using the returned Engine) — Engine holds the shared connection.
         """
-        if cfg.server.internal_token:
-            if x_internal_token != cfg.server.internal_token:
-                raise HTTPException(401, "invalid or missing internal token")
+        _require_internal(x_internal_token)
         if not x_user_id or not str(x_user_id).strip():
             raise HTTPException(401, f"missing {TENANT_HEADER} header")
         tid = db.ensure_tenant(con, str(x_user_id).strip())
@@ -923,6 +933,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                    "entity": entity["entity"], "briefing": fresh})
         return {"due": result}
 
+    @app.get("/tenants/push-roster")
+    def push_roster(
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Internal: the Telegram ids the bot pushes briefings to when signups
+        are open (empty telegram.allowed_user_ids) — every tenant, i.e. everyone
+        who has used the bot. The bot's credential only: it carries no tenant
+        and lists other users, so a tenant credential must never reach it."""
+        _require_internal(x_internal_token)
+        with lock:
+            return {"user_ids": db.push_roster(con)}
+
     @app.post("/tenant/tz")
     def set_tz(
             body: TzIn,
@@ -973,6 +995,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 def main():
     import uvicorn
     cfg = cfg_mod.load(sys.argv[1] if len(sys.argv) > 1 else None)
+    problem = cfg.server.startup_error()
+    if problem:                  # fail closed: never serve an open API by default
+        raise SystemExit(f"refusing to start: {problem}")
     uvicorn.run(create_app(cfg), host=cfg.server.host, port=cfg.server.port)
 
 

@@ -120,3 +120,47 @@ def test_bot_briefings_command_uses_the_pure_read(monkeypatch):
     out = tb.Bot(Config()).handle(1, "/briefings", user_id=1)
     assert calls[0][0] == "GET" and calls[0][1].endswith("/due-briefings")
     assert "Arjun" in out and "knee surgery" in out and "today" in out
+
+
+def test_open_signup_bot_pushes_to_every_tenant(monkeypatch):
+    """A hosted bot serves everyone (empty allow-list). It used to push to
+    nobody — the loop iterated the allow-list. The roster now comes from the
+    server, fetched with the bot's own credential, and one user's failure
+    (blocked the bot) never stops the others."""
+    calls = []
+
+    def fake_http(method, url, payload=None, headers=None):
+        calls.append((method, url, headers))
+        if url.endswith("/tenants/push-roster"):
+            return {"user_ids": [111, 222, 333]}
+        if headers["X-User-Id"] == "222":
+            raise RuntimeError("Forbidden: bot was blocked by the user")
+        return {"due": [{"entity_id": 1, "entity": "Arjun", "briefing": [
+            {"fact_id": 5, "text": "knee surgery", "is_loop": False,
+             "days_until": 1, "event_date": "2026-07-17", "event_time": None}]}]}
+
+    sent = []
+    monkeypatch.setattr(tb, "_http", fake_http)
+    monkeypatch.setattr(tb.Bot, "send", lambda self, chat, text: sent.append(chat))
+    cfg = Config()
+    cfg.server.internal_token = "t" * 32
+    assert tb.Bot(cfg).push_all_due() == 2
+    assert sent == [111, 333]
+    roster_call = calls[0]
+    assert roster_call[1].endswith("/tenants/push-roster")
+    assert roster_call[2] == {"X-Internal-Token": "t" * 32}   # no tenant identity
+
+
+def test_allow_list_bot_never_asks_for_the_roster(monkeypatch):
+    calls = []
+
+    def fake_http(method, url, payload=None, headers=None):
+        calls.append(url)
+        return {"due": []}
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    cfg = Config()
+    cfg.telegram.allowed_user_ids = [42]
+    tb.Bot(cfg).push_all_due()
+    assert not any(u.endswith("/tenants/push-roster") for u in calls)
+    assert len(calls) == 1

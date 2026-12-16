@@ -28,7 +28,8 @@ The engine owns identity, provenance, and graph truth. The model never does.
 ```bash
 pip install jellyfish pyyaml fastapi uvicorn pytest httpx
 cp config.example.yaml config.yaml   # all settings + API keys (no env vars)
-python -m relation_os.server         # HTTP API on :8321
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # paste as server.internal_token
+python -m relation_os.server         # HTTP API on :8321 (refuses to start without the token)
 python -m relation_os.telegram_bot   # needs telegram.bot_token; empty allowed_user_ids = allow all
 # bot: each Telegram sender gets an isolated graph (X-User-Id);
 #      send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
