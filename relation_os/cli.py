@@ -1,23 +1,36 @@
-"""CLI: the whole product loop from a terminal.
+"""relation-os: one command for the whole package.
 
-  python -m relation_os.cli note  "person: Arjun; int: fountain pens"
-  python -m relation_os.cli ask   "what does arjun like"
-  python -m relation_os.cli brief Arjun
-  python -m relation_os.cli slice Arjun     # token-lean LLM context (§11 format)
-  python -m relation_os.cli export [out.json]            # full tenant JSON backup
-  python -m relation_os.cli import-contacts contacts.csv # CSV/vCard: ADDS people
-  python -m relation_os.cli import-graph dump.json --replace  # REPLACES the graph
+  relation-os init-config [PATH|-] [--docker] [--force]  # write a config.yaml
+  relation-os serve       [--config PATH]   # HTTP API (needs relation-os[server])
+  relation-os bot         [--config PATH]   # Telegram bot (talks to the API)
+  relation-os calibrate   [--config PATH]   # propose correction thresholds
+
+  relation-os note  "person: Arjun; int: fountain pens"   # grammar-mode ingest
+  relation-os ask   "what does arjun like"
+  relation-os brief Arjun
+  relation-os confirm <dup_id> <target_id>  # merge a gray-zone duplicate
+  relation-os slice Arjun                   # token-lean LLM context (§11 format)
+  relation-os export [out.json]             # the 'cli' graph as JSON
+  relation-os import-contacts contacts.csv  # CSV/vCard: ADDS people
+  relation-os import-graph dump.json --replace   # REPLACES the 'cli' graph
+
+Every command takes --config PATH (default ./config.yaml, else built-in
+defaults). The graph commands work on their own 'cli' tenant in the configured
+database; Telegram users' graphs are reached through the API, never here — the
+server is the sole writer of a database it serves (invariant 5).
+`python -m relation_os ...` is the same command.
 """
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import sys
 
+from . import config as cfg_mod
 from . import db, importer
 from .engine import Engine
 from .extract import RuleExtractor, date_label
-
-DB_PATH = "relation_os.db"
 
 
 def render_path(con, path: list[tuple[str, bool, int]],
@@ -165,14 +178,67 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) < 2:
-        print(__doc__)
+def _init_config(args: list[str]) -> int:
+    """Write a config.yaml from the packaged template with a fresh token.
+    Refuses to overwrite: an existing file holds keys and the token."""
+    docker, force = "--docker" in args, "--force" in args
+    paths = [a for a in args if not a.startswith("--")]
+    path = paths[0] if paths else cfg_mod.DEFAULT_PATH
+    text = cfg_mod.render_config(docker=docker)
+    if path == "-":
+        sys.stdout.write(text)
+        return 0
+    if os.path.exists(path) and not force:
+        print(f"{path} exists — not overwriting (pass --force to replace it)")
         return 1
-    con = db.connect(DB_PATH)
+    with open(path, "w") as fh:
+        fh.write(text)
+    os.chmod(path, 0o600)                 # it holds API keys and the token
+    print(f"wrote {path} with a fresh server.internal_token; "
+          f"add your API keys and telegram.bot_token")
+    return 0
+
+
+# Commands that run a whole program (module, the pip extra its third-party
+# imports come from or None); each program owns its own config handling.
+_PROGRAMS = {"serve": ("server", "server"), "bot": ("telegram_bot", None),
+             "calibrate": ("calibrate", None)}
+_GRAPH_COMMANDS = {"note", "ask", "brief", "confirm", "slice", "export",
+                   "import-contacts", "import-graph"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv if argv is None else argv
+    path, args = cfg_mod.split_config_arg(argv[1:])
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if args else 1
+    cmd, rest = args[0], args[1:]
+    if cmd == "init-config":
+        return _init_config(rest)
+    if cmd in _PROGRAMS:
+        module, extra = _PROGRAMS[cmd]
+        try:
+            program = importlib.import_module(f".{module}", __package__)
+        except ModuleNotFoundError as e:
+            # Only a missing third-party module is an install problem; a
+            # missing module of our own is a real bug and must surface.
+            if extra is None or (e.name or "").partition(".")[0] == __package__:
+                raise
+            raise SystemExit(f"relation-os {cmd} needs the [{extra}] extra "
+                             f"(missing module {e.name!r}): "
+                             f"pip install 'relation-os[{extra}]'") from None
+        return program.main(["--config", path] if path else [])
+    if cmd not in _GRAPH_COMMANDS:            # before opening (creating) a DB
+        print(f"unknown command: {cmd}\n{__doc__}")
+        return 1
+    # Grammar-mode graph commands: the configured database and embedder
+    # (open_store reconciles the vector space), the deterministic extractor.
+    cfg = cfg_mod.load_for_cli(path)
+    con, embedder, _ = cfg_mod.open_store(cfg)
     tid = db.ensure_tenant(con, "cli")
-    eng = Engine(con, RuleExtractor(), tid)
-    cmd, arg = argv[1], " ".join(argv[2:])
+    eng = Engine(con, RuleExtractor(), tid, embedder=embedder)
+    arg = " ".join(rest)
 
     if cmd == "note":
         pending = eng.ingest(arg, auto_confirm=False)
@@ -244,4 +310,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

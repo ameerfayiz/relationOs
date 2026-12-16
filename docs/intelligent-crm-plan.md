@@ -56,6 +56,24 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
   `GET /tenants/push-roster`, which takes the bot's token and no tenant
   identity.
 
+**Packaging and deployment (done).**
+
+- relationOs installs as one package, `relation-os`:
+  - core deps run the engine, CLI and bot;
+  - `[server]` adds the API;
+  - one `relation-os` command (`serve`, `bot`, `init-config`, graph commands) with `--config PATH`.
+- The config loader refuses unknown keys and missing paths. `init-config`
+  writes a config with a fresh token.
+- One Docker image runs every program. `compose.yaml` runs server + bot:
+  - one data volume;
+  - a read-only config mount;
+  - server unpublished.
+
+  A future UI is another HTTP client of the same API and the same image's
+  `serve`, not a second engine.
+- Until `relation-os backup` exists (below), the documented backup is
+  stop-and-copy of the `/data` volume.
+
 ### 0.2 Still to do before a public launch (~3–4 days, ops more than code)
 
 | Item | Why | How |

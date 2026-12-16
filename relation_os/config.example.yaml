@@ -1,5 +1,6 @@
-# relationOs configuration. Copy to config.yaml and fill in.
-# All settings live here — no environment variables.
+# relationOs configuration — the template every key and default is documented in.
+# Generate your copy with a fresh token:   relation-os init-config [--docker]
+# All settings live here — no environment variables. Unknown keys are refused.
 
 db:
   path: relation_os.db

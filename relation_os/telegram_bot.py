@@ -1068,12 +1068,15 @@ class Bot:
             return f"💥 Something went wrong — {e}"
 
 
-def main():
-    cfg = cfg_mod.load(sys.argv[1] if len(sys.argv) > 1 else None)
+def main(argv: list[str] | None = None) -> int:
+    """`relation-os bot [--config PATH]`. Stdlib only: a core install runs it."""
+    args = sys.argv[1:] if argv is None else argv
+    cfg = cfg_mod.load_for_cli(cfg_mod.config_path(args))
     if not cfg.telegram.bot_token:
         sys.exit("telegram.bot_token missing in config.yaml")
     Bot(cfg).run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

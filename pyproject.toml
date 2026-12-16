@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relation-os"
+dynamic = ["version"]
+description = "Voice-first personal CRM engine: a relationship graph with entity resolution, grounded answers and proactive briefings"
+readme = "README.md"
+requires-python = ">=3.11"
+# The core is the engine alone: stdlib + jellyfish (CLAUDE.md invariant 8) and
+# PyYAML for the config file. The bot is stdlib-only, so it runs on the core.
+dependencies = [
+    "jellyfish>=1.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+# The HTTP API. python-multipart is required by the upload routes
+# (/import/contacts, /import/graph, /photo): FastAPI refuses File/Form without it.
+server = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "python-multipart>=0.0.9",
+]
+dev = [
+    "relation-os[server]",
+    "pytest>=8",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+relation-os = "relation_os.cli:main"
+
+[tool.setuptools]
+packages = ["relation_os"]
+
+[tool.setuptools.package-data]
+relation_os = ["config.example.yaml"]
+
+[tool.setuptools.dynamic]
+version = { attr = "relation_os.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

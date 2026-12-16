@@ -1,0 +1,57 @@
+# relationOs: the API server and the Telegram bot, from one image.
+#
+#   docker compose build                    # add --build-arg UID=$(id -u), see README
+#   docker compose run --rm --no-deps -T server init-config --docker - > config.yaml
+#   (edit config.yaml: API keys, telegram.bot_token)
+#   docker compose up -d
+#
+# The server is the ONLY writer of the SQLite file (invariant 5): run exactly
+# one `server` container per data volume — never `--scale server=2`, and never
+# a second `relation-os serve` against the same file outside compose.
+
+x-config: &config
+  type: bind
+  source: ./config.yaml
+  target: /config/config.yaml
+  read_only: true
+  bind:
+    # A missing ./config.yaml must fail the start, not be created as an empty
+    # directory the server then cannot read.
+    create_host_path: false
+
+x-app: &app
+  build: .
+  image: relation-os:local
+  restart: unless-stopped
+  init: true                      # signals reach Python; zombies are reaped
+
+services:
+  server:
+    <<: *app
+    command: ["serve", "--config", "/config/config.yaml"]
+    volumes:
+      - *config
+      - data:/data
+    # Not published: the bot reaches it on the compose network. For a UI or a
+    # TLS reverse proxy on this host, publish it to loopback only:
+    # ports: ["127.0.0.1:8321:8321"]
+    healthcheck:
+      # 8321 is server.port in the config `init-config --docker` writes.
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8321/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  bot:
+    <<: *app
+    command: ["bot", "--config", "/config/config.yaml"]
+    volumes:
+      - *config                   # no data volume: the bot never opens the DB
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  data:

@@ -156,15 +156,11 @@ class _TxLock:
 
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     cfg = cfg or cfg_mod.load()
-    con = db.connect(cfg.db_path, check_same_thread=False)
-    con.execute("PRAGMA busy_timeout=5000")
-    extractor = cfg_mod.build_extractor(cfg)
-    embedder = cfg_mod.build_embedder(cfg)
     # Space identity: re-embed every fact if the configured embedder differs from
     # what produced the stored vectors. Runs once at startup, before serving — a
     # mismatched store must never be queried (Phase 2). No-op when tags match.
-    from . import embed as embed_mod
-    n_reembedded = embed_mod.reconcile_embedder(con, embedder)
+    con, embedder, n_reembedded = cfg_mod.open_store(cfg, check_same_thread=False)
+    extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
     classifier = cfg_mod.build_intent_classifier(cfg)
@@ -992,14 +988,17 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     return app
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
+    """`relation-os serve [--config PATH]`. Needs the [server] extra."""
     import uvicorn
-    cfg = cfg_mod.load(sys.argv[1] if len(sys.argv) > 1 else None)
+    args = sys.argv[1:] if argv is None else argv
+    cfg = cfg_mod.load_for_cli(cfg_mod.config_path(args))
     problem = cfg.server.startup_error()
     if problem:                  # fail closed: never serve an open API by default
         raise SystemExit(f"refusing to start: {problem}")
     uvicorn.run(create_app(cfg), host=cfg.server.host, port=cfg.server.port)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

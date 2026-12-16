@@ -1,8 +1,9 @@
 # relationOs — Core Engine MVP
 
-Working, tested implementation of the design doc's pipeline. Pure Python,
-one dependency (`jellyfish`), single SQLite file. This is the engine you
-port to Kotlin for the Android/Wear app — every module maps 1:1.
+Working, tested implementation of the design doc's pipeline. Pure Python
+(core dependencies: `jellyfish`, `PyYAML`), single SQLite file. This is the
+engine you port to Kotlin for the Android/Wear app — every module maps 1:1.
+It installs as one package, `relation-os`, and deploys as one Docker image.
 
 ## Why not a RAG agent?
 
@@ -23,30 +24,112 @@ graph — and those failures are exactly what relationOs is built to prevent.
 relationOs still uses retrieval and an LLM — for extraction and phrasing.
 The engine owns identity, provenance, and graph truth. The model never does.
 
+## Install
+
+```bash
+pip install "relation-os[server] @ git+https://github.com/ameerfayiz/relationOs.git"
+# or, from a checkout:   pip install ".[server]"      (contributors: ".[dev]")
+```
+
+| Install | Gives you | For |
+|---|---|---|
+| `relation-os` | the engine, CLI, Telegram bot (jellyfish + PyYAML) | a client machine, a library user |
+| `relation-os[server]` | + the HTTP API (FastAPI, uvicorn, python-multipart) | the host that owns the database |
+| `relation-os[dev]` | + pytest, httpx | running the test suite |
+
+Python ≥ 3.11. For reproducible installs pin the tested versions:
+`pip install "relation-os[server]" -c constraints.txt`.
+
+## Configure
+
+All settings live in one YAML file — no environment variables. Unknown keys
+are refused (a misspelled `allowed_user_ids` would otherwise open the bot to
+everyone), and a `--config` path that does not exist is an error, never a
+silent fall-back to defaults.
+
+```bash
+relation-os init-config          # writes ./config.yaml (mode 600) with a fresh server.internal_token
+$EDITOR config.yaml              # pick llm.provider + its key, set telegram.bot_token
+```
+
+Every command takes `--config PATH`; without it, `./config.yaml`, else the
+built-in defaults. The template documenting every key ships inside the package
+(`relation_os/config.example.yaml`).
+
 ## Run
 
 ```bash
-pip install jellyfish pyyaml fastapi uvicorn pytest httpx
-cp config.example.yaml config.yaml   # all settings + API keys (no env vars)
-python -c "import secrets; print(secrets.token_urlsafe(32))"   # paste as server.internal_token
-python -m relation_os.server         # HTTP API on :8321 (refuses to start without the token)
-python -m relation_os.telegram_bot   # needs telegram.bot_token; empty allowed_user_ids = allow all
+relation-os serve                # HTTP API on :8321 — refuses to start without the token
+relation-os bot                  # Telegram bot; empty allowed_user_ids = open signups
 # bot: each Telegram sender gets an isolated graph (X-User-Id);
 #      send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
 #      send a photo captioned with the person's name to attach it;
 #      "/photo Arjun" or "show me picture of Arjun" to get it back;
-#      end any message with "?" and the LLM answers by reasoning over the graph:
+#      ask in plain words — the server classifies note vs question, and answers
+#      by reasoning over the graph:
 #      "What gift should I get Arjun?" -> grounded in pens + surgery + daughter
-python -m pytest tests/            # must stay green
+python -m pytest tests/          # must stay green (needs the [dev] extra)
 
-python -m relation_os.cli note  "person: Arjun; alias: AJ; int: fountain pens"
-python -m relation_os.cli note  "person: Arjoon; loop: ask about surgery @2026-08-15"
+relation-os note  "person: Arjun; alias: AJ; int: fountain pens"
+relation-os note  "person: Arjoon; loop: ask about surgery @2026-08-15"
 #   -> CONFIRM? 'Arjoon' == person#1 (P=0.65)      gray zone, never silent-merges
-python -m relation_os.cli confirm 2 1
-python -m relation_os.cli brief Arjun              # loop-weighted top-3 briefing
-python -m relation_os.cli ask   "pens"             # BM25 + vector, RRF-fused
-python -m relation_os.cli slice AJ                 # ~15-token/line LLM context
+relation-os confirm 2 1
+relation-os brief Arjun              # loop-weighted top-3 briefing
+relation-os ask   "pens"             # BM25 + vector, RRF-fused
+relation-os slice AJ                 # ~15-token/line LLM context
+relation-os calibrate                # correction thresholds for the active embedder
 ```
+
+`relation-os` and `python -m relation_os` are the same command. CLI graph
+commands work on the local `cli` tenant of the configured database; Telegram
+users' graphs are reached through the API, which is the only process that
+writes the file while it runs.
+
+## Deploy with Docker
+
+One image runs every program: `serve` (default) and `bot`, plus any CLI
+command. `compose.yaml` runs the server and the bot from it; the server keeps
+the database and photos in the `data` volume and is not published — the bot
+reaches it on the compose network.
+
+```bash
+docker compose build
+(umask 077; docker compose run --rm --no-deps -T server init-config --docker - > config.yaml)
+sudo chown 10001 config.yaml     # the container's service user; the file stays mode 600
+sudo $EDITOR config.yaml         # llm keys, telegram.bot_token
+docker compose up -d
+docker compose logs -f bot
+```
+
+On a development machine, build the image with your own uid instead and skip
+the `chown`: `docker compose build --build-arg UID=$(id -u)` (pass it on every
+rebuild; uid 0 is refused — the service never runs as root).
+
+- **Exactly one `server` per data volume.** It is the sole writer of the
+  SQLite file: never `--scale server=2`, never a second `serve` on the same file.
+- **Keep the volume on local disk.** SQLite locking is unreliable on network
+  filesystems (NFS, SMB, most cloud file shares).
+- **Exposing the API** (a web UI, a reverse proxy on the host): uncomment
+  `ports: ["127.0.0.1:8321:8321"]` and terminate TLS in the proxy — the
+  internal token must never cross a network in plain HTTP.
+- **Backups:** a consistent copy is taken with the server stopped:
+  `docker compose stop && docker compose cp server:/data ./backup-$(date +%F) && docker compose start`.
+  Each user can also `/export` their own graph from the bot.
+
+## Architecture: one engine, many clients
+
+```
+relation_os                         one package, three layers
+├── core     engine er extract embed db correct answer   a library — no HTTP, no process
+├── api      server            `relation-os serve`: owns the database, the only writer
+└── clients  telegram_bot      `relation-os bot`: speaks HTTP, never opens the database
+```
+
+A web or mobile UI is one more client of the same API: it authenticates its
+own users, then calls the API with `X-Internal-Token` + `X-User-Id` exactly as
+the bot does. It never imports the engine or opens the database file, so a UI,
+the bot and future clients all see one graph through one set of invariants.
+Installing `relation-os` (no extra) gives a client everything it needs.
 
 ## Modules → design doc
 
