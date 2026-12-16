@@ -4,13 +4,15 @@ Design invariants:
 - Append-only: facts are never rewritten, only status-flipped.
 - Every fact carries provenance (source note id).
 - Embeddings stored as 256-dim float32 blobs; swap EMBED_DIM freely.
-- Multi-tenant: every graph row belongs to a tenant keyed by Telegram
-  sender id (or "cli" for local tooling). Each tenant has its own reserved
-  SELF node (kind='self').
+- Multi-tenant: every graph row belongs to a tenant. A tenant is reached
+  through an `Identity` — an identity provider's name plus that provider's
+  user id ("telegram:12345", "cli:local") — so no client's id scheme is baked
+  into the graph. Each tenant has its own reserved SELF node (kind='self').
 """
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -462,6 +464,11 @@ class Migration:
     version: int
     name: str
     apply: Callable[[sqlite3.Connection], None]     # runs inside a transaction
+    # Tables the step rebuilds (create new, copy, drop old, rename) — the
+    # standard way to change what ALTER TABLE cannot, e.g. drop a UNIQUE column.
+    # Foreign keys are switched off around such a step, as SQLite documents for
+    # a rebuild, and checked afterwards against the rebuilt tables.
+    rebuilds: tuple[str, ...] = ()
 
 
 def _statements(script: str) -> list[str]:
@@ -491,10 +498,38 @@ def _v1_baseline(con: sqlite3.Connection) -> None:
     _adopt_preversion_columns(con)
 
 
+def _v2_tenant_identity(con: sqlite3.Connection) -> None:
+    """A tenant is reached through identities, not a Telegram column. Every
+    existing tenant keeps its id (so every graph row keeps its owner) and gets
+    the identity it was always addressed by: the CLI's literal 'cli' becomes
+    cli:local, every other tenant came through the Telegram bot."""
+    con.execute("""CREATE TABLE tenant_identity(
+      provider TEXT NOT NULL,             -- identity provider: telegram, cli, web, ...
+      subject TEXT NOT NULL,              -- that provider's user id
+      tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+      created_at REAL NOT NULL,
+      PRIMARY KEY(provider, subject)
+    ) WITHOUT ROWID""")
+    con.execute("CREATE INDEX tenant_identity_tenant ON tenant_identity(tenant_id)")
+    con.execute(
+        "INSERT INTO tenant_identity(provider, subject, tenant_id, created_at) "
+        "SELECT CASE telegram_user_id WHEN 'cli' THEN 'cli' ELSE 'telegram' END, "
+        "       CASE telegram_user_id WHEN 'cli' THEN 'local' ELSE telegram_user_id END, "
+        "       id, created_at FROM tenant")
+    con.execute("CREATE TABLE tenant_v2(id INTEGER PRIMARY KEY, "
+                "created_at REAL NOT NULL, tz TEXT)")
+    con.execute("INSERT INTO tenant_v2(id, created_at, tz) "
+                "SELECT id, created_at, tz FROM tenant")
+    con.execute("DROP TABLE tenant")
+    con.execute("ALTER TABLE tenant_v2 RENAME TO tenant")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline schema (adopts pre-versioning databases)", _v1_baseline),
+    Migration(2, "provider-neutral tenant identity", _v2_tenant_identity,
+              rebuilds=("tenant",)),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -529,22 +564,42 @@ def migrate(con: sqlite3.Connection) -> list[Migration]:
     to create or upgrade one file apply each step once."""
     applied = []
     for m in MIGRATIONS:
-        con.execute("BEGIN IMMEDIATE")
+        # foreign_keys cannot change inside a transaction: switch it first.
+        fk_on = bool(m.rebuilds) and con.execute("PRAGMA foreign_keys").fetchone()[0]
+        if fk_on:
+            con.execute("PRAGMA foreign_keys=OFF")
         try:
-            v = schema_version(con)
-            if v > SCHEMA_VERSION:
-                raise _newer_error(v)
-            if m.version <= v:
-                con.rollback()
-                continue
-            m.apply(con)
-            con.execute(f"PRAGMA user_version={int(m.version)}")
-            con.commit()
-        except BaseException:
-            con.rollback()
-            raise
-        applied.append(m)
+            if _apply_step(con, m):
+                applied.append(m)
+        finally:
+            if fk_on:
+                con.execute("PRAGMA foreign_keys=ON")
     return applied
+
+
+def _apply_step(con: sqlite3.Connection, m: Migration) -> bool:
+    """One step, atomically with its version bump; False if already applied."""
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        v = schema_version(con)
+        if v > SCHEMA_VERSION:
+            raise _newer_error(v)
+        if m.version <= v:
+            con.rollback()
+            return False
+        m.apply(con)
+        if m.rebuilds:
+            orphans = [r for r in con.execute("PRAGMA foreign_key_check")
+                       if r[2] in m.rebuilds]
+            if orphans:
+                raise SchemaError(f"migration v{m.version} left {len(orphans)} "
+                                  f"rows pointing at missing {m.rebuilds} rows")
+        con.execute(f"PRAGMA user_version={int(m.version)}")
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return True
 
 
 def _open(path: str, check_same_thread: bool = True) -> sqlite3.Connection:
@@ -703,21 +758,67 @@ def backup(src_path: str, dest_path: str) -> Backup:
     return Backup(dest_path, version, os.path.getsize(dest_path))
 
 
-def ensure_tenant(con: sqlite3.Connection, telegram_user_id: str | int) -> int:
-    """Return tenant id for this Telegram sender, creating + seeding SELF if new.
+# ---- tenant identity -----------------------------------------------------------
+_PROVIDER = re.compile(r"[a-z][a-z0-9_.-]{0,31}")
+MAX_SUBJECT = 256
 
-    telegram_user_id is stored as text so CLI can use the literal 'cli'.
-    The first SELF row in a fresh DB is forced to id=0 (DEFAULT_SELF_ID) so
-    existing tests and docs stay coherent; later tenants get an auto id.
+
+@dataclass(frozen=True)
+class Identity:
+    """Who a tenant is to the outside world: an identity provider and that
+    provider's user id — OIDC's issuer + subject. Written `provider:subject`
+    ("telegram:12345"), the form the API's X-User-Id header carries. The tenant
+    id itself is internal and never crosses the API."""
+    provider: str
+    subject: str
+
+    def __post_init__(self):
+        if not isinstance(self.provider, str) or not _PROVIDER.fullmatch(self.provider):
+            raise ValueError(f"identity provider {self.provider!r} must be lowercase "
+                             f"letters, digits, '_', '.' or '-' (max 32)")
+        if (not isinstance(self.subject, str) or not self.subject.strip()
+                or self.subject != self.subject.strip()
+                or not self.subject.isprintable()
+                or len(self.subject) > MAX_SUBJECT):
+            raise ValueError(f"identity subject must be 1-{MAX_SUBJECT} printable "
+                             f"characters without surrounding spaces")
+
+    @classmethod
+    def parse(cls, text: str) -> "Identity":
+        # Only the whole value is trimmed (HTTP's own optional whitespace): one
+        # identity has one spelling, so "telegram: 1" is refused, not aliased.
+        provider, sep, subject = (text or "").strip().partition(":")
+        if not sep:
+            raise ValueError("expected <provider>:<subject>, e.g. telegram:12345")
+        return cls(provider, subject)
+
+    def __str__(self) -> str:
+        return f"{self.provider}:{self.subject}"
+
+
+# The local CLI's own tenant ("cli" before identities existed).
+CLI_IDENTITY = Identity("cli", "local")
+
+
+def ensure_tenant(con: sqlite3.Connection, identity: Identity) -> int:
+    """The tenant this identity reaches, created (with its SELF) on first sight.
+
+    One primary-key lookup per call. The first SELF row in a fresh DB is
+    forced to id=0 (DEFAULT_SELF_ID) so existing tests and docs stay coherent;
+    later tenants get an auto id.
     """
-    uid = str(telegram_user_id)
+    if not isinstance(identity, Identity):
+        raise TypeError(f"ensure_tenant needs an Identity, not {identity!r}")
     row = con.execute(
-        "SELECT id FROM tenant WHERE telegram_user_id=?", (uid,)).fetchone()
+        "SELECT tenant_id FROM tenant_identity WHERE provider=? AND subject=?",
+        (identity.provider, identity.subject)).fetchone()
     if row:
-        return row["id"]
-    tid = con.execute(
-        "INSERT INTO tenant(telegram_user_id, created_at) VALUES(?,?)",
-        (uid, now())).lastrowid
+        return row["tenant_id"]
+    created = now()
+    tid = con.execute("INSERT INTO tenant(created_at) VALUES(?)", (created,)).lastrowid
+    con.execute(
+        "INSERT INTO tenant_identity(provider, subject, tenant_id, created_at) "
+        "VALUES(?,?,?,?)", (identity.provider, identity.subject, tid, created))
     # One reserved SELF node per tenant (invariant 10).
     taken = con.execute("SELECT 1 FROM entity WHERE id=?",
                         (DEFAULT_SELF_ID,)).fetchone()
@@ -756,13 +857,14 @@ def set_tenant_tz(con: sqlite3.Connection, tenant_id: int, tz: str | None) -> No
     con.commit()
 
 
-def push_roster(con: sqlite3.Connection) -> list[int]:
-    """Telegram user ids of every tenant — the recipients of proactive pushes
-    when the bot serves everyone. Non-numeric tenants (the CLI's 'cli') are
-    not chats and are skipped. For a private chat, chat_id == user_id."""
-    return [int(r["telegram_user_id"]) for r in con.execute(
-        "SELECT telegram_user_id FROM tenant ORDER BY id")
-        if str(r["telegram_user_id"]).isdigit()]
+def push_roster(con: sqlite3.Connection, provider: str) -> list[str]:
+    """Every subject one provider knows a tenant by — who a client serving
+    everyone (the Telegram bot with open signups) pushes to. What a subject
+    means (a chat id) is the client's business, not the store's."""
+    Identity(provider, "-")                           # validates the name
+    return [r["subject"] for r in con.execute(
+        "SELECT subject FROM tenant_identity WHERE provider=? ORDER BY tenant_id",
+        (provider,))]
 
 
 def tenant_self_id(con: sqlite3.Connection, tenant_id: int) -> int:

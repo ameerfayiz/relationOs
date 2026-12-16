@@ -65,7 +65,7 @@ def test_note_with_unparseable_extraction_returns_422_not_500(tmp_path, monkeypa
     cfg = Config(db_path=str(tmp_path / "t.db"),
                  llm=LLMConfig(provider="groq", groq_api_key="x"))
     c = TestClient(create_app(cfg))
-    r = c.post("/notes",
+    r = c.post("/v1/notes",
                json={"text": "Me, om prakash, davis, littisha, Shruthi, "
                              "prabanj, riswan, akhil, abhijith, ben at dinner"},
                headers=tenant_headers())

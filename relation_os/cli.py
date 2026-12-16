@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     except (db.SchemaError, OSError, ValueError) as exc:
         raise SystemExit(f"{cmd}: {exc}") from None
     con, embedder = store.con, store.embedder
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     eng = Engine(con, RuleExtractor(), tid, embedder=embedder)
     arg = " ".join(rest)
 

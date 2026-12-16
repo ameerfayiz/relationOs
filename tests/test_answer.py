@@ -180,8 +180,8 @@ def test_server_answer_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
     c = TestClient(create_app(cfg))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    r = c.get("/answer", params={"q": "gift for Arjun?"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.get("/v1/answer", params={"q": "gift for Arjun?"}, headers=h)
     assert r.status_code == 200
     assert r.json()["people"] == ["Arjun"]
     assert "fountain-pen" in r.json()["answer"]
@@ -202,10 +202,10 @@ def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
                  llm=LLMConfig(provider="groq", groq_api_key="x"))
     c = TestClient(create_app(cfg))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
 
     with caplog.at_level(logging.INFO, logger="relation_os"):
-        r = c.get("/answer", params={"q": "gift for Arjun?"}, headers=h)
+        r = c.get("/v1/answer", params={"q": "gift for Arjun?"}, headers=h)
 
     assert r.status_code == 200
     assert "LLM input for question synthesis" in caplog.text
@@ -220,7 +220,7 @@ def test_server_answer_501_without_llm(tmp_path):
     from relation_os.config import Config
     from relation_os.server import create_app
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    assert c.get("/answer", params={"q": "x?"},
+    assert c.get("/v1/answer", params={"q": "x?"},
                  headers=tenant_headers()).status_code == 501
 
 

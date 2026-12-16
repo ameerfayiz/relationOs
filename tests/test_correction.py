@@ -233,9 +233,9 @@ def test_message_endpoint_routes_correction(tmp_path):
     # With an LLM provider this is plain speech: "actually he works at Voicestack".
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
            headers=h)
-    r = c.post("/message", json={
+    r = c.post("/v1/message", json={
         "text": "person: Arjun; wrk: works at Voicestack, not Infosys"},
                headers=h).json()
     assert r["intent"] == CORRECTION
@@ -246,14 +246,14 @@ def test_message_endpoint_routes_correction(tmp_path):
 def test_forget_endpoint(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
            headers=h)
-    listed = c.get("/facts", headers=h).json()["facts"]
+    listed = c.get("/v1/facts", headers=h).json()["facts"]
     assert len(listed) == 1
     assert listed[0]["text"] == "works at Infosys"
     assert listed[0]["entity"] == "Arjun"
     fid = listed[0]["fact_id"]
-    assert c.post(f"/forget/{fid}", headers=h).json()["forgotten"] == fid
-    assert c.get("/brief/Arjun", headers=h).status_code == 404      # nothing active left
-    assert c.get("/facts", headers=h).json()["facts"] == []         # stale hidden
-    assert c.post("/forget/9999", headers=h).status_code == 404
+    assert c.post(f"/v1/forget/{fid}", headers=h).json()["forgotten"] == fid
+    assert c.get("/v1/brief/Arjun", headers=h).status_code == 404      # nothing active left
+    assert c.get("/v1/facts", headers=h).json()["facts"] == []         # stale hidden
+    assert c.post("/v1/forget/9999", headers=h).status_code == 404

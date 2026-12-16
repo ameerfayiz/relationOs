@@ -21,6 +21,7 @@ from relation_os import cli, db
 from relation_os import config as cfg_mod
 from relation_os.engine import Engine
 from relation_os.extract import RuleExtractor
+from tests.conftest import v1_database
 
 # The released v1 schema. Changing SCHEMA changes what migration 1 creates —
 # and every existing database was created by the OLD text. A schema change is
@@ -47,17 +48,25 @@ def _shape(con) -> dict:
     return out
 
 
-def _seed(path: str) -> None:
-    con = db.connect(path)
-    eng = Engine(con, RuleExtractor(), db.ensure_tenant(con, "cli"))
+def _seed(path: str, *, release: int | None = None) -> None:
+    """A current file with a graph in it, or (release=1) the same graph in a
+    file as schema v1 wrote it."""
+    if release == 1:
+        con, tids = v1_database(path)
+        tid = tids["cli"]
+    else:
+        con = db.connect(path)
+        tid = db.ensure_tenant(con, db.CLI_IDENTITY)
+    eng = Engine(con, RuleExtractor(), tid)
     eng.ingest("person: Arjun; alias: AJ; int: fountain pens")
     eng.ingest("person: Ma Clg Keerthana; wrk: works at Zoho")
     con.close()
 
 
 def _unversioned(path: str) -> str:
-    """A file as every release before versioning wrote it: user_version 0."""
-    _seed(path)
+    """A file as every release before versioning wrote it: the v1 shape (which
+    migration 1 adopts) at user_version 0."""
+    _seed(path, release=1)
     con = sqlite3.connect(path)
     con.execute("PRAGMA user_version=0")
     con.commit()
@@ -88,18 +97,19 @@ def _facts(path: str) -> list[str]:
 
 @pytest.fixture
 def two_more_steps(monkeypatch):
-    """Simulate a later release: v2 and v3 appended to the registry."""
+    """Simulate a later release: two more steps appended to the registry."""
     seen = []
+    n = db.SCHEMA_VERSION
 
-    def step(n):
+    def step(v):
         def apply(con):
-            seen.append((n, db.schema_version(con)))
-            con.execute(f"CREATE TABLE t{n}(x)")
+            seen.append((v, db.schema_version(con)))
+            con.execute(f"CREATE TABLE t{v}(x)")
         return apply
-    steps = db.MIGRATIONS + (db.Migration(2, "add t2", step(2)),
-                             db.Migration(3, "add t3", step(3)))
+    steps = db.MIGRATIONS + (db.Migration(n + 1, f"add t{n + 1}", step(n + 1)),
+                             db.Migration(n + 2, f"add t{n + 2}", step(n + 2)))
     monkeypatch.setattr(db, "MIGRATIONS", steps)
-    monkeypatch.setattr(db, "SCHEMA_VERSION", 3)
+    monkeypatch.setattr(db, "SCHEMA_VERSION", n + 2)
     return seen
 
 
@@ -196,7 +206,7 @@ def test_upgrade_backs_up_then_migrates_and_keeps_every_row(tmp_path):
     assert _facts(path) == facts
     con = db.connect(path)
     assert _shape(con) == _shape(db.connect(":memory:"))
-    eng = Engine(con, RuleExtractor(), db.ensure_tenant(con, "cli"))
+    eng = Engine(con, RuleExtractor(), db.ensure_tenant(con, db.CLI_IDENTITY))
     assert any("pens" in f["text"] for f in eng.ask("pens"))
 
     again = db.upgrade_file(path)                  # current: untouched, no backup
@@ -208,7 +218,7 @@ def test_adopting_a_file_from_before_the_entity_rename(tmp_path):
     """Migration 1 carries the frozen person -> entity rename: a file still
     holding the old names reaches exactly the fresh shape, rows intact."""
     path = str(tmp_path / "old.db")
-    _seed(path)
+    _seed(path, release=1)
     con = sqlite3.connect(path)
     con.execute("ALTER TABLE entity RENAME TO person")
     for table, old, new in db._ENTITY_COLUMN_RENAMES:
@@ -230,38 +240,34 @@ def test_a_failing_step_leaves_the_file_at_its_previous_version(tmp_path, monkey
     def broken(con):
         con.execute("CREATE TABLE half_done(x)")
         raise RuntimeError("step failed midway")
+    n = db.SCHEMA_VERSION
     monkeypatch.setattr(db, "MIGRATIONS",
-                        db.MIGRATIONS + (db.Migration(2, "broken", broken),))
-    monkeypatch.setattr(db, "SCHEMA_VERSION", 2)
+                        db.MIGRATIONS + (db.Migration(n + 1, "broken", broken),))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", n + 1)
     with pytest.raises(RuntimeError, match="midway"):
         db.upgrade_file(path)
-    assert _version(path) == 1
+    assert _version(path) == n
     con = sqlite3.connect(path)
     assert con.execute("SELECT 1 FROM sqlite_master WHERE name='half_done'").fetchone() is None
     assert len(os.listdir(tmp_path / "backups")) == 1  # the way back is there
 
 
 def test_steps_apply_in_order_each_from_its_predecessor(tmp_path, two_more_steps):
+    n = db.SCHEMA_VERSION - 2                 # the release before the fixture's
     path = str(tmp_path / "g.db")
     con = db.connect(path)                    # a new file replays every step
-    assert two_more_steps == [(2, 1), (3, 2)]
-    assert db.schema_version(con) == 3
+    assert two_more_steps == [(n + 1, n), (n + 2, n + 1)]
+    assert db.schema_version(con) == n + 2
     con.close()
 
     old = str(tmp_path / "old.db")
     two_more_steps.clear()
-    con = sqlite3.connect(old)
-    con.close()
-    con = db._open(old)
-    for stmt in db._statements(db.SCHEMA):    # a v1 file from the earlier release
-        con.execute(stmt)
-    con.execute("PRAGMA user_version=1")
-    con.commit()
-    con.close()
+    v1_database(old)[0].close()               # a v1 file from an earlier release
     up = db.upgrade_file(old)
-    assert (up.from_version, up.to_version) == (1, 3)
-    assert two_more_steps == [(2, 1), (3, 2)]
-    assert up.applied == ("v2 add t2", "v3 add t3")
+    assert (up.from_version, up.to_version) == (1, n + 2)
+    assert two_more_steps == [(n + 1, n), (n + 2, n + 1)]
+    assert [a.split()[0] for a in up.applied] == [
+        f"v{v}" for v in range(2, n + 3)]     # every step, each once, in order
 
 
 def test_the_statement_splitter_keeps_a_trigger_body_whole():
@@ -281,7 +287,7 @@ def test_backup_holds_committed_data_still_in_the_wal(tmp_path):
     path = str(tmp_path / "g.db")
     con = db.connect(path)
     con.execute("PRAGMA wal_autocheckpoint=0")       # keep writes in the WAL
-    eng = Engine(con, RuleExtractor(), db.ensure_tenant(con, "cli"))
+    eng = Engine(con, RuleExtractor(), db.ensure_tenant(con, db.CLI_IDENTITY))
     eng.ingest("person: Arjun; int: fountain pens")
     assert os.path.getsize(path + "-wal") > 0
     import shutil

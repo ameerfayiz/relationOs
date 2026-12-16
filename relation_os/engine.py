@@ -19,6 +19,11 @@ from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_RE
                       normalize_relation, role_relation, role_walk)
 
 RRF_K = 60
+# The shape of `Engine.export()` — the portable backup/restore format, which
+# outlives any one release. Bump it when the dump changes shape; a restore
+# refuses a dump newer than the code reading it. Dumps written before the
+# field existed have the v1 shape and carry no number.
+EXPORT_FORMAT_VERSION = 1
 # Briefing weights (§7)
 W_LOOP, W_REC, W_DATE, W_IMP = 3.0, 1.0, 2.0, 0.5
 LAMBDA = math.log(2) / 45.0          # 45-day recency half-life
@@ -2029,6 +2034,7 @@ class Engine:
         (source_note_id + the notes themselves) must survive a round trip
         (invariant 2). Media is metadata only; blobs stay on disk."""
         return {
+            "format_version": EXPORT_FORMAT_VERSION,
             "tenant_id": self.tenant_id,
             "exported_at": now(),
             "entities": self._dump(
@@ -2128,6 +2134,13 @@ class Engine:
                 for k in ("entities", "notes", "facts")):
             raise ValueError(
                 "not a relation_os export: expected entities, notes and facts lists")
+        version = payload.get("format_version", 1)
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise ValueError(f"not a relation_os export: format_version {version!r}")
+        if version > EXPORT_FORMAT_VERSION:
+            raise ValueError(
+                f"this export is format v{version}, newer than this relation-os "
+                f"reads (v{EXPORT_FORMAT_VERSION}) — upgrade relation-os to restore it")
         vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
             [str(f.get("text") or "") for f in payload["facts"]])]
         return PreparedImport(payload, vecs)

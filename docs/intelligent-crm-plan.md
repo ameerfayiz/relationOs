@@ -53,8 +53,8 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
   `_require_internal` helper shared by every route.
 - **Pushes reach open signups.** With an empty `allowed_user_ids`, the
   briefing loop used to push to nobody. The bot now reads the roster from
-  `GET /tenants/push-roster`, which takes the bot's token and no tenant
-  identity.
+  `GET /tenants/push-roster` (now `/v1/tenants/push-roster?provider=telegram`),
+  which takes the bot's token and no tenant identity.
 
 **Packaging and deployment (done).**
 
@@ -77,12 +77,26 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
   - Opening never migrates, and a newer file is refused.
   - The server upgrades at startup after a backup; `relation-os migrate [--check]` does the same by hand.
   - `relation-os backup` takes a consistent copy while the server runs.
+- **Provider-neutral identity and a versioned API (done).** Schema v2 moves
+  identity out of the tenant row:
+  - `tenant_identity(provider, subject) → tenant_id`. The CLI became
+    `cli:local` and every other tenant `telegram:<id>`; tenant ids are
+    unchanged, so every graph row keeps its owner.
+  - `X-User-Id: <provider>:<subject>`; a bare id is a 400.
+  - The roster is per provider: `GET /v1/tenants/push-roster?provider=telegram`.
+  - Every engine route is under `/v1`; `/health` stays unversioned. Export
+    dumps carry `format_version`.
+
+  A web UI or the Kotlin app is now a new provider name, not a new column.
+  Linking two identities to one tenant (sign in on the web as your Telegram
+  self) is one more `tenant_identity` row; its verification flow is built
+  when a second client exists.
 
 ### 0.2 Still to do before a public launch (~3–4 days, ops more than code)
 
 | Item | Why | How |
 |---|---|---|
-| **TLS + reverse proxy** | The Mini App needs HTTPS; the API must never be public by accident | Caddy (automatic certificates) on the VM; app server and bot on 127.0.0.1. Path allow-list: only the Mini App and its API routes are public. `/health`, `/export`, `/import/*`, `/clear` and `/tenants/*` stay internal. |
+| **TLS + reverse proxy** | The Mini App needs HTTPS; the API must never be public by accident | Caddy (automatic certificates) on the VM; app server and bot on 127.0.0.1. Path allow-list: only the Mini App and its API routes are public. `/health`, `/v1/export`, `/v1/import/*`, `/v1/clear` and `/v1/tenants/*` stay internal. |
 | **Backup schedule** | One file holds every user's graph | `relation-os backup` exists (online, consistent, a reader). Still to do is the ops around it: a nightly cron, encrypted, copied off the VM, with a restore tested monthly. |
 | **Encryption at rest** | It's people's private lives | Encrypted VM disk (provider default) plus encrypted backups. SQLCipher would add a dependency (invariant 8) for little gain over disk encryption. |
 | **Rate limiting, upload caps** | Today only the bot can call the API; the Mini App makes routes publicly callable | At the proxy: per-IP request rate, and a body cap of 20 MB, matching Telegram's own bot download limit. |
@@ -341,8 +355,9 @@ This is the playbook's "ask about the surgery" moment, made proactive.
 ## Phase 3 — A screen: Telegram Mini App (~1–1.5 weeks)
 
 **Why a Mini App, not a web dashboard or the native app first:**
-- Same identity: Telegram `user.id` is already the tenant key (invariant 15),
-  so there is no new login system.
+- Same identity: a Mini App user's Telegram `user.id` is the `telegram:<id>`
+  identity the bot already uses (invariant 15), so there is no new login
+  system and the two surfaces open one graph.
 - It opens inside the wedge channel (playbook: Telegram is the wedge), on
   phone and desktop, with zero install.
 - The Kotlin app (roadmap v2) later consumes the same HTTP API, so nothing is
@@ -356,12 +371,12 @@ This is the playbook's "ask about the surgery" moment, made proactive.
   - `secret = HMAC_SHA256("WebAppData", bot_token)`;
   - `hash = HMAC_SHA256(secret, sorted data_check_string)`;
   - `auth_date` no older than 24 h;
-  - then `user.id` → `ensure_tenant`.
+  - then `Identity("telegram", user.id)` → `ensure_tenant`.
 
   Only someone holding the bot token can mint a valid `initData`, and the bot
   token never leaves the server.
 - **Never both, never mixed.** An `initData` caller gets tenant routes only.
-  Bot-only routes (`/tenants/push-roster`) and admin routes stay behind the
+  Bot-only routes (`/v1/tenants/push-roster`) and admin routes stay behind the
   internal token. `X-User-Id` is ignored on the Mini App path, so a tenant
   cannot claim another id.
 - **Browser hygiene:**

@@ -223,9 +223,10 @@ def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
     import pytest
     from relation_os import db
 
+    from tests.conftest import v1_database
     path = str(tmp_path / "old.db")
-    con = db.connect(path)
-    tid = db.ensure_tenant(con, "cli")
+    con, tids = v1_database(path)
+    tid = tids["cli"]
     er.create_entity(con, "Ma Clg Keerthana", tenant_id=tid)
     con.execute("ALTER TABLE alias ADD COLUMN phonetic_key TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE INDEX alias_phon ON alias(phonetic_key)")

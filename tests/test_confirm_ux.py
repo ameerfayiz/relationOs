@@ -76,8 +76,8 @@ def test_describe_label_names_the_kind_for_non_people():
 def test_server_ask_carries_identity(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "org: Zohi; wrk: Doshak works here"}, headers=h)
-    r = c.post("/notes", json={"text": "org: Zoho; wrk: Sreedar Vembu is CEO"},
+    c.post("/v1/notes", json={"text": "org: Zohi; wrk: Doshak works here"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "org: Zoho; wrk: Sreedar Vembu is CEO"},
                headers=h).json()
     ref = r["pending_references"][0]
     assert ref["reference"] == "Zoho" and ref["kind"] == "org"
@@ -167,7 +167,7 @@ def test_bot_someone_else_tap_sends_a_null_candidate(monkeypatch):
     out = Bot(Config()).handle_callback(
         {"id": "cq1", "data": "r:12:n", "from": {"id": 99}})
     assert isinstance(out, Reply)
-    assert ("http://127.0.0.1:8321/references/12/select",
+    assert ("http://127.0.0.1:8321/v1/references/12/select",
             {"candidate_id": None}) in calls
 
 
@@ -188,7 +188,7 @@ def test_bot_handles_button_tap(monkeypatch):
     out = bot.handle_callback({"id": "cq1", "data": "m:7:4", "from": {"id": 99}})
     assert "merged" in out
     assert any("answerCallbackQuery" in u for u, _ in calls)   # stop the spinner
-    assert ("http://127.0.0.1:8321/confirm",
+    assert ("http://127.0.0.1:8321/v1/confirm",
             {"dup_id": 7, "target_id": 4}) in calls
 
     calls.clear()
@@ -212,7 +212,7 @@ def test_bot_reference_choice_calls_server_and_renders_next_state(monkeypatch):
         {"id": "cq1", "data": "r:12:4", "from": {"id": 99}})
     assert isinstance(out, Reply)
     assert "pharmacist" in out.text
-    assert ("http://127.0.0.1:8321/references/12/select",
+    assert ("http://127.0.0.1:8321/v1/references/12/select",
             {"candidate_id": 4}) in calls
 
 

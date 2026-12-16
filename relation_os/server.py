@@ -2,20 +2,24 @@
 client (Telegram bot, future phone app, curl) goes through this.
 
   run the server:
-  python -m relation_os.server [config.yaml]
-  
+  relation-os serve [--config config.yaml]
+
   Answer context and question are logged at INFO with their size.
 
+Versioned: every endpoint lives under /v1 (API_PREFIX) except /health, the
+unversioned ops probe. A breaking change to a route's shape is a /v2, never an
+edit to /v1; FastAPI serves the contract at /openapi.json.
 
-Multi-tenant: every request must identify the caller via
-  X-User-Id: <tenant id|cli>
-and, when configured, prove bot identity via
+Multi-tenant: every request must identify the user via
+  X-User-Id: <provider>:<subject>        e.g. telegram:12345, cli:local, web:<uuid>
+and prove it is a trusted client via
   X-Internal-Token: <server.internal_token>
-The server auto-provisions a tenant (+ SELF node) on first sight and
-scopes every Engine to that tenant. Clients never share graphs.
+The provider is the client's identity namespace; the server auto-provisions a
+tenant (+ SELF node) on an identity's first sight and scopes every Engine to
+it. The internal tenant id never crosses the API. Clients never share graphs.
 
-Endpoints:
-  GET  /health
+Endpoints (all under /v1):
+  GET  /health                                   (unversioned)
   POST /message          {"text": "..."}        -> intent-classified + routed
   POST /notes            {"text": "..."}        -> saved facts + pending confirms
   POST /correct          {"text": "..."}        -> supersede wrong facts/edges
@@ -31,6 +35,7 @@ Endpoints:
                                                      scoped to one person's connected
                                                      neighborhood, same as /facts
   POST /loops/{fact_id}/resolve
+  GET  /tenants/push-roster?provider=telegram    -> every subject of one provider (client token only)
 """
 from __future__ import annotations
 
@@ -45,10 +50,11 @@ import threading
 import zoneinfo
 from typing import Annotated
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from . import __version__
 from . import config as cfg_mod
 from . import db
 from . import importer
@@ -58,7 +64,8 @@ from .cli import slice_entity
 from .engine import Engine
 from .extract import ExtractionError
 
-TENANT_HEADER = "X-User-Id"
+TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
+API_PREFIX = "/v1"
 TOKEN_HEADER = "X-Internal-Token"
 ENTITIES_PAGE = 50        # GET /entities default page size
 ENTITIES_MAX_PAGE = 100   # ...and its hard ceiling, whatever the caller asks for
@@ -169,7 +176,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     classifier = cfg_mod.build_intent_classifier(cfg)
     os.makedirs(cfg.media_dir, exist_ok=True)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
-    app = FastAPI(title="relationOs", version="0.1")
+    app = FastAPI(title="relationOs", version=__version__)
+    api = APIRouter(prefix=API_PREFIX)   # every route but the /health probe
 
     @app.exception_handler(ExtractionError)
     def _extraction_failed(request, exc: ExtractionError):
@@ -233,7 +241,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         _require_internal(x_internal_token)
         if not x_user_id or not str(x_user_id).strip():
             raise HTTPException(401, f"missing {TENANT_HEADER} header")
-        tid = db.ensure_tenant(con, str(x_user_id).strip())
+        try:
+            identity = db.Identity.parse(x_user_id)
+        except ValueError as exc:
+            raise HTTPException(400, f"{TENANT_HEADER}: {exc}") from None
+        tid = db.ensure_tenant(con, identity)
         return Engine(con, extractor, tid, embedder=embedder)
 
     def _eng(
@@ -289,7 +301,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"note_id": nid, **writeset,
                 "pending_confirms": confirms, "pending_references": references}
 
-    @app.post("/notes")
+    @api.post("/notes")
     def add_note(
             body: NoteIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -303,7 +315,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with lock:
             return _note_response(eng, eng.defer_or_ingest(body.text, prepared=prepared))
 
-    @app.post("/references/{reference_id}/select")
+    @api.post("/references/{reference_id}/select")
     def select_reference(
             reference_id: SqlInt, body: ReferenceSelectionIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -327,7 +339,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
-    @app.post("/message")
+    @api.post("/message")
     def message(
             body: NoteIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -355,7 +367,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 **add_note(NoteIn(text=intent.text),
                            x_user_id, x_internal_token)}
 
-    @app.post("/correct")
+    @api.post("/correct")
     def correct(
             body: NoteIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -401,7 +413,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "hint": r.hint,
         }
 
-    @app.post("/forget/{fact_id}")
+    @api.post("/forget/{fact_id}")
     def forget(
             fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -418,7 +430,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng.supersede_fact(fact_id)
         return {"forgotten": fact_id, "text": row["text"]}
 
-    @app.post("/forget-edge/{edge_id}")
+    @api.post("/forget-edge/{edge_id}")
     def forget_edge(
             edge_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -443,7 +455,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "text": f"{names['na']} -{names['relation']}-> {names['nb']}",
         }
 
-    @app.post("/notes/audio")
+    @api.post("/notes/audio")
     async def add_audio_note(
             file: UploadFile = File(...),
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -456,7 +468,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"transcript": text,
                 **add_note(NoteIn(text=text), x_user_id, x_internal_token)}
 
-    @app.post("/media")
+    @api.post("/media")
     async def add_media(
             person: str = Form(...), tg_file_id: str | None = Form(None),
             caption: str | None = Form(None),
@@ -478,7 +490,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 (pid, eng.tenant_id)).fetchone()[0]
         return {"media_id": mid, "entity_id": pid, "person": name}
 
-    @app.get("/media/{person}")
+    @api.get("/media/{person}")
     def list_media(
             person: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -491,10 +503,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             raise HTTPException(404, f"no photos for: {person}")
         return {"person": rows[0]["canonical_name"], "media": [
             {"media_id": r["id"], "tg_file_id": r["tg_file_id"],
-             "caption": r["caption"], "url": f"/media/file/{r['id']}"}
+             "caption": r["caption"], "url": f"{API_PREFIX}/media/file/{r['id']}"}
             for r in rows]}
 
-    @app.get("/media/file/{media_id}")
+    @api.get("/media/file/{media_id}")
     def media_file(
             media_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -509,7 +521,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             raise HTTPException(404, "not found")
         return FileResponse(r["local_path"])
 
-    @app.post("/confirm")
+    @api.post("/confirm")
     def confirm(
             body: ConfirmIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -523,7 +535,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 raise HTTPException(404, str(exc)) from exc
         return {"merged": body.dup_id, "into": body.target_id}
 
-    @app.post("/split/{fact_id}")
+    @api.post("/split/{fact_id}")
     def split(
             fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -540,7 +552,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(404, str(exc)) from exc
 
-    @app.post("/alias")
+    @api.post("/alias")
     def add_alias(
             body: AliasIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -556,7 +568,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
-    @app.get("/ask")
+    @api.get("/ask")
     def ask(
             q: str, person: str | None = None, top: SqlInt = 5,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -597,7 +609,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"answer": text, "people": [name for _, name in prep.people],
                 "scope": prep.scope.as_dict()}
 
-    @app.get("/answer")
+    @api.get("/answer")
     def answer(
             q: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -605,7 +617,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         return _synthesize(q, x_user_id, x_internal_token)
 
-    @app.get("/brief/{person}")
+    @api.get("/brief/{person}")
     def brief(
             person: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -622,7 +634,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "event_time": f["event_time"]}
             for s, f in items]}
 
-    @app.get("/slice/{person}")
+    @api.get("/slice/{person}")
     def slc(
             person: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -632,7 +644,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return {"slice": slice_entity(eng, person)}
 
-    @app.get("/entities")
+    @api.get("/entities")
     def entities(
             limit: SqlInt = ENTITIES_PAGE,
             offset: SqlInt = 0,
@@ -671,7 +683,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"entities": [dict(r) for r in rows], "total": total,
                 "limit": limit, "offset": offset}
 
-    @app.get("/facts")
+    @api.get("/facts")
     def facts(
             person: str | None = None,
             entity_id: SqlInt | None = None,
@@ -729,7 +741,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "event_date": r["event_date"], "event_time": r["event_time"]}
             for r in rows]}
 
-    @app.get("/graph")
+    @api.get("/graph")
     def graph(
             person: str | None = None,
             entity_id: SqlInt | None = None,
@@ -820,7 +832,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "edges": out_edges,
         }
 
-    @app.get("/export")
+    @api.get("/export")
     def export(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -831,7 +843,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return eng.export()
 
-    @app.post("/import/contacts")
+    @api.post("/import/contacts")
     async def import_contacts(
             file: UploadFile = File(...),
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -852,7 +864,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return eng.import_contacts(entries, source=file.filename or "upload",
                                        prepared=prepared)
 
-    @app.post("/import/graph")
+    @api.post("/import/graph")
     async def import_graph(
             file: UploadFile = File(...),
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -884,7 +896,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
-    @app.post("/clear")
+    @api.post("/clear")
     def clear(
             body: ClearIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -905,7 +917,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return eng.clear()
 
-    @app.get("/due-briefings")
+    @api.get("/due-briefings")
     def due_briefings(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -916,7 +928,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return {"due": eng.due_briefings(within_days=cfg.briefing.within_days)}
 
-    @app.post("/due-briefings/claim")
+    @api.post("/due-briefings/claim")
     def claim_due_briefings(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -937,19 +949,25 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                    "entity": entity["entity"], "briefing": fresh})
         return {"due": result}
 
-    @app.get("/tenants/push-roster")
+    @api.get("/tenants/push-roster")
     def push_roster(
+            provider: str,
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
-        """Internal: the Telegram ids the bot pushes briefings to when signups
-        are open (empty telegram.allowed_user_ids) — every tenant, i.e. everyone
-        who has used the bot. The bot's credential only: it carries no tenant
-        and lists other users, so a tenant credential must never reach it."""
+        """Internal: every subject one identity provider reaches a tenant by —
+        who a client serving everyone pushes briefings to (the Telegram bot
+        with an empty telegram.allowed_user_ids). The client's credential only:
+        it carries no tenant and lists other users, so a tenant credential must
+        never reach it."""
         _require_internal(x_internal_token)
-        with lock:
-            return {"user_ids": db.push_roster(con)}
+        try:
+            with lock:
+                return {"provider": provider,
+                        "subjects": db.push_roster(con, provider)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
 
-    @app.post("/tenant/tz")
+    @api.post("/tenant/tz")
     def set_tz(
             body: TzIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -977,7 +995,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             db.set_tenant_tz(con, eng.tenant_id, tz)
         return {"tz": tz}
 
-    @app.post("/loops/{fact_id}/resolve")
+    @api.post("/loops/{fact_id}/resolve")
     def resolve(
             fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -993,6 +1011,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     # Expose for tests that need to inject tenant without going through Depends.
     app.state.make_engine = _require_tenant  # type: ignore[attr-defined]
     app.state.lock = lock                    # type: ignore[attr-defined]
+    app.include_router(api)     # after every route is declared on it
     return app
 
 

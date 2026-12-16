@@ -61,7 +61,7 @@ built-in defaults. The template documenting every key ships inside the package
 ```bash
 relation-os serve                # HTTP API on :8321 — refuses to start without the token
 relation-os bot                  # Telegram bot; empty allowed_user_ids = open signups
-# bot: each Telegram sender gets an isolated graph (X-User-Id);
+# bot: each Telegram sender gets an isolated graph (X-User-Id: telegram:<id>);
 #      send text OR voice notes (whisper-large-v3-turbo via Groq) to save;
 #      send a photo captioned with the person's name to attach it;
 #      "/photo Arjun" or "show me picture of Arjun" to get it back;
@@ -152,7 +152,20 @@ relation_os                         one package, three layers
 
 A web or mobile UI is one more client of the same API: it authenticates its
 own users, then calls the API with `X-Internal-Token` + `X-User-Id` exactly as
-the bot does. It never imports the engine or opens the database file, so a UI,
+the bot does.
+
+- **Versioned API.** Every engine route lives under `/v1` (`POST /v1/notes`,
+  `GET /v1/facts`, …); only `GET /health` is unversioned, so probes never
+  move. An incompatible change ships as `/v2` beside it. The schema is at
+  `/openapi.json`, its `info.version` the package version.
+- **Identities, not Telegram ids.** `X-User-Id` is `<provider>:<subject>`:
+  the bot sends `telegram:<user id>`, the CLI is `cli:local`, and a web UI
+  picks its own namespace (`web:<its user id>`, `oidc.example:<sub>`). The
+  same subject under two providers is two separate users. A bare id is
+  refused with 400, never assumed to be Telegram's.
+- **Export format.** `/v1/export` dumps carry `format_version`; a release
+  refuses to restore a dump newer than it understands, and still restores
+  dumps from before the field existed. It never imports the engine or opens the database file, so a UI,
 the bot and future clients all see one graph through one set of invariants.
 Installing `relation-os` (no extra) gives a client everything it needs.
 

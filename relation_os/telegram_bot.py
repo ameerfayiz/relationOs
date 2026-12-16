@@ -32,12 +32,13 @@ Usage in chat:
 
 Auth: if telegram.allowed_user_ids is non-empty, only those Telegram user ids
 are served. An empty list allows everyone (a hosted bot with open signups).
-Every request carries the sender's Telegram user id (X-User-Id) so the server
-isolates that user's graph; chat_id is only used for replies. The server's
-internal_token is sent as X-Internal-Token on every call.
+Every request carries the sender's identity as X-User-Id: telegram:<user id>
+(the bot is the `telegram` identity provider), so the server isolates that
+user's graph; chat_id is only used for replies. The server's internal_token is
+sent as X-Internal-Token on every call. Every call goes to the server's /v1 API.
 
 Proactive briefings go to the allow-list, or, when signups are open, to every
-tenant the server knows (GET /tenants/push-roster).
+Telegram identity the server knows (GET /v1/tenants/push-roster?provider=telegram).
 """
 from __future__ import annotations
 
@@ -65,6 +66,11 @@ _MAX_WORKERS = 8
 # the server would pull FastAPI into the bot process. Pinned equal by
 # test_clear_confirm_token_matches_the_server.
 CLEAR_CONFIRM = "delete everything"
+# Same rule for the API version this bot speaks (server.API_PREFIX), pinned
+# equal by test_the_bot_speaks_the_servers_api_version.
+API_PREFIX = "/v1"
+# The identity namespace this client asserts users in (db.Identity.provider).
+IDENTITY_PROVIDER = "telegram"
 
 # Page size the bot asks /entities for. The server clamps to its own ceiling
 # (server.ENTITIES_MAX_PAGE) regardless — this is the readable-in-a-chat number,
@@ -309,7 +315,8 @@ class Bot:
     def __init__(self, cfg: cfg_mod.Config):
         self.cfg = cfg
         self.tg = f"https://api.telegram.org/bot{cfg.telegram.bot_token}"
-        self.api = cfg.telegram.server_url.rstrip("/")
+        self.server = cfg.telegram.server_url.rstrip("/")
+        self.api = self.server + API_PREFIX       # every engine call goes here
         self.offset = 0
         # One lock per chat: a worker takes its chat's lock so a single user's
         # messages stay serialized (never overlapping) while different users run
@@ -327,8 +334,10 @@ class Bot:
         return {"X-Internal-Token": token} if token else {}
 
     def tenant_headers(self, user_id: int | str) -> dict:
-        """Identity assertion forwarded to the server on every engine call."""
-        return {"X-User-Id": str(user_id), **self.internal_headers()}
+        """Identity assertion forwarded to the server on every engine call:
+        this Telegram user, in the telegram identity namespace."""
+        return {"X-User-Id": f"{IDENTITY_PROVIDER}:{user_id}",
+                **self.internal_headers()}
 
     def send(self, chat_id: int, reply) -> None:
         """reply: a plain string, or a Reply carrying inline keyboard buttons."""
@@ -349,7 +358,7 @@ class Bot:
             _http("POST", f"{self.tg}/sendPhoto",
                   {"chat_id": chat_id, "photo": media["tg_file_id"]})
         else:
-            url = f"{self.api}{media['url']}"
+            url = f"{self.server}{media['url']}"   # the server returns a full path
             if user_id is not None:
                 # FileResponse endpoints are tenant-scoped too.
                 req = urllib.request.Request(
@@ -711,14 +720,18 @@ class Bot:
 
     def push_roster(self) -> list[int]:
         """Who proactive briefings go to: the allow-list when there is one,
-        otherwise every tenant the server knows — a hosted bot with open
-        signups has no list in its config, but the tenant table is exactly the
-        set of people who have used it. Re-read every cycle so new users join."""
+        otherwise every Telegram identity the server knows — a hosted bot with
+        open signups has no list in its config, but its identities are exactly
+        the people who have used it. Re-read every cycle so new users join. A
+        Telegram subject is a user id, which is the private chat's id; anything
+        else is not a chat this bot can push to."""
         allowed = self.cfg.telegram.allowed_user_ids
         if allowed:
             return list(allowed)
-        return _http("GET", f"{self.api}/tenants/push-roster",
-                     headers=self.internal_headers())["user_ids"]
+        r = _http("GET", f"{self.api}/tenants/push-roster?"
+                  + urllib.parse.urlencode({"provider": IDENTITY_PROVIDER}),
+                  headers=self.internal_headers())
+        return [int(s) for s in r["subjects"] if s.isdigit()]
 
     def push_all_due(self) -> int:
         """One push cycle over the roster. A failure for one user (blocked the

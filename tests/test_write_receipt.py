@@ -84,7 +84,7 @@ def test_b6_notes_endpoint_and_bot_ack_name_the_gift(tmp_path, monkeypatch):
     from tests.conftest import tenant_headers
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    resp = c.post("/notes", json={"text": "person: Disha; gift: silk scarf"},
+    resp = c.post("/v1/notes", json={"text": "person: Disha; gift: silk scarf"},
                   headers=h).json()
     assert any("silk scarf" in g["item"] for g in resp["gifts"])
     ack = _bot()._render_note(resp).text

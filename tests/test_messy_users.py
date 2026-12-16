@@ -374,8 +374,8 @@ def test_blank_and_whitespace_contact_names_are_skipped():
 def test_bom_csv_through_the_http_upload(tmp_path):
     c = _client(tmp_path)
     data = "﻿Name,Phone\nArjun Rao,+91 98470 12345\n".encode("utf-8")
-    r = c.post("/import/contacts", files={"file": ("c.csv", data, "text/csv")},
-               headers={"X-User-Id": "hoarder"})
+    r = c.post("/v1/import/contacts", files={"file": ("c.csv", data, "text/csv")},
+               headers={"X-User-Id": "telegram:hoarder"})
     assert r.status_code == 200 and len(r.json()["created"]) == 1
 
 
@@ -494,59 +494,59 @@ def test_structurally_wrong_dumps_are_refused(dump):
 
 def test_restore_dump_with_bad_date_through_http(tmp_path):
     import json
-    c, h = _client(tmp_path), {"X-User-Id": "restorer"}
-    c.post("/notes", json={"text": "person: Arjun; loop: ring @2027-01-02"}, headers=h)
-    dump = c.get("/export", headers=h).json()
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:restorer"}
+    c.post("/v1/notes", json={"text": "person: Arjun; loop: ring @2027-01-02"}, headers=h)
+    dump = c.get("/v1/export", headers=h).json()
     dump["facts"][0]["status"] = "deleted"
-    r = c.post("/import/graph", headers=h, files={
+    r = c.post("/v1/import/graph", headers=h, files={
         "file": ("d.json", json.dumps(dump).encode(), "application/json")})
     assert r.status_code == 422
-    assert [f["text"] for f in c.get("/facts", headers=h).json()["facts"]] == ["ring"]
+    assert [f["text"] for f in c.get("/v1/facts", headers=h).json()["facts"]] == ["ring"]
 
 
 # ============ persona 6: a family sharing one bot (multi-tenant) ==============
 
 def test_one_tenant_can_never_touch_anothers_ids(tmp_path):
     c = _client(tmp_path)
-    A, B = {"X-User-Id": "alice"}, {"X-User-Id": "bob"}
-    c.post("/notes", json={"text": "person: Arjun; int: pens; "
+    A, B = {"X-User-Id": "telegram:alice"}, {"X-User-Id": "telegram:bob"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: pens; "
                            "loop: call @2027-01-05; edge: Arjun knows Meera"},
            headers=A)
-    c.post("/media", headers=A, data={"person": "Arjun"},
+    c.post("/v1/media", headers=A, data={"person": "Arjun"},
            files={"file": ("p.jpg", b"\xff\xd8jpeg", "image/jpeg")})
-    facts = c.get("/facts", headers=A).json()["facts"]
-    graph = c.get("/graph", headers=A).json()
+    facts = c.get("/v1/facts", headers=A).json()["facts"]
+    graph = c.get("/v1/graph", headers=A).json()
     fid, eid = facts[0]["fact_id"], graph["edges"][0]["edge_id"]
     arjun = next(n["id"] for n in graph["nodes"] if n["name"] == "Arjun")
     meera = next(n["id"] for n in graph["nodes"] if n["name"] == "Meera")
 
     attempts = [
-        c.post(f"/forget/{fid}", headers=B),
-        c.post(f"/loops/{fid}/resolve", headers=B),
-        c.post(f"/split/{fid}", headers=B),
-        c.post(f"/forget-edge/{eid}", headers=B),
-        c.post("/confirm", json={"dup_id": meera, "target_id": arjun}, headers=B),
-        c.post("/alias", json={"name": f"#{arjun}", "alias": "hacked"}, headers=B),
-        c.get("/facts", params={"entity_id": arjun}, headers=B),
-        c.get("/graph", params={"entity_id": arjun}, headers=B),
-        c.get("/media/file/1", headers=B),
+        c.post(f"/v1/forget/{fid}", headers=B),
+        c.post(f"/v1/loops/{fid}/resolve", headers=B),
+        c.post(f"/v1/split/{fid}", headers=B),
+        c.post(f"/v1/forget-edge/{eid}", headers=B),
+        c.post("/v1/confirm", json={"dup_id": meera, "target_id": arjun}, headers=B),
+        c.post("/v1/alias", json={"name": f"#{arjun}", "alias": "hacked"}, headers=B),
+        c.get("/v1/facts", params={"entity_id": arjun}, headers=B),
+        c.get("/v1/graph", params={"entity_id": arjun}, headers=B),
+        c.get("/v1/media/file/1", headers=B),
     ]
     assert all(400 <= r.status_code < 500 for r in attempts), \
         [(r.request.url.path, r.status_code) for r in attempts]
-    assert c.get("/facts", headers=A).json()["facts"] == facts
-    assert c.get("/graph", headers=A).json() == graph
-    assert c.get("/entities", headers=B).json()["total"] == 0
+    assert c.get("/v1/facts", headers=A).json()["facts"] == facts
+    assert c.get("/v1/graph", headers=A).json() == graph
+    assert c.get("/v1/entities", headers=B).json()["total"] == 0
 
 
 def test_same_name_in_two_tenants_is_two_unrelated_people(tmp_path):
     c = _client(tmp_path)
     for uid, fact in (("mom", "likes tea"), ("son", "likes coffee")):
-        r = c.post("/notes", json={"text": f"person: Arjun; int: {fact}"},
-                   headers={"X-User-Id": uid})
+        r = c.post("/v1/notes", json={"text": f"person: Arjun; int: {fact}"},
+                   headers={"X-User-Id": f"telegram:{uid}"})
         assert r.json()["pending_references"] == []
     for uid, fact in (("mom", "likes tea"), ("son", "likes coffee")):
-        got = c.get("/facts", params={"person": "Arjun"},
-                    headers={"X-User-Id": uid}).json()["facts"]
+        got = c.get("/v1/facts", params={"person": "Arjun"},
+                    headers={"X-User-Id": f"telegram:{uid}"}).json()["facts"]
         assert [f["text"] for f in got] == [fact]
 
 
@@ -567,61 +567,61 @@ def test_merging_an_entity_into_itself_is_refused_and_loses_nothing():
 
 
 def test_self_merge_over_http_never_corrupts_the_next_write(tmp_path):
-    c, h = _client(tmp_path), {"X-User-Id": "admin"}
-    c.post("/notes", json={"text": "person: Arjun; int: pens; "
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:admin"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: pens; "
                            "edge: Arjun knows Meera"}, headers=h)
-    arjun = c.get("/facts", params={"person": "Arjun"}, headers=h)
-    pid = next(n["id"] for n in c.get("/graph", headers=h).json()["nodes"]
+    arjun = c.get("/v1/facts", params={"person": "Arjun"}, headers=h)
+    pid = next(n["id"] for n in c.get("/v1/graph", headers=h).json()["nodes"]
                if n["name"] == "Arjun")
-    r = c.post("/confirm", json={"dup_id": pid, "target_id": pid}, headers=h)
+    r = c.post("/v1/confirm", json={"dup_id": pid, "target_id": pid}, headers=h)
     assert r.status_code == 404
-    c.post("/notes", json={"text": "person: Divya; int: chess"}, headers=h)
-    assert c.get("/facts", params={"person": "Arjun"}, headers=h).json() == \
+    c.post("/v1/notes", json={"text": "person: Divya; int: chess"}, headers=h)
+    assert c.get("/v1/facts", params={"person": "Arjun"}, headers=h).json() == \
         arjun.json()
-    assert len(c.get("/graph", headers=h).json()["edges"]) == 1
+    assert len(c.get("/v1/graph", headers=h).json()["edges"]) == 1
 
 
 def test_a_request_that_fails_mid_write_is_rolled_back(tmp_path, monkeypatch):
     """The server shares ONE connection. A handler that writes and then raises
     must not leave its half-done write for the next request's commit."""
-    c, h = _client(tmp_path), {"X-User-Id": "u"}
-    c.post("/notes", json={"text": "person: Arjun; int: pens"}, headers=h)
-    fid = c.get("/facts", headers=h).json()["facts"][0]["fact_id"]
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:u"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: pens"}, headers=h)
+    fid = c.get("/v1/facts", headers=h).json()["facts"][0]["fact_id"]
 
     def half_then_boom(self, old_fact_id, new_fact_id=None):
         self.con.execute("UPDATE fact SET status='stale' WHERE id=?", (old_fact_id,))
         raise RuntimeError("provider exploded mid-write")
     monkeypatch.setattr(Engine, "supersede_fact", half_then_boom)
-    assert c.post(f"/forget/{fid}", headers=h).status_code == 500
+    assert c.post(f"/v1/forget/{fid}", headers=h).status_code == 500
     monkeypatch.undo()
 
-    c.post("/notes", json={"text": "person: Divya; int: chess"}, headers=h)
-    assert [f["text"] for f in c.get("/facts", params={"person": "Arjun"},
+    c.post("/v1/notes", json={"text": "person: Divya; int: chess"}, headers=h)
+    assert [f["text"] for f in c.get("/v1/facts", params={"person": "Arjun"},
                                      headers=h).json()["facts"]] == ["pens"]
 
 
 @pytest.mark.parametrize("method,path,params", [
-    ("post", f"/forget/{2**63}", None),
-    ("post", f"/loops/{2**63}/resolve", None),
-    ("post", f"/split/{2**63}", None),
-    ("post", f"/forget-edge/{2**63}", None),
-    ("get", "/entities", {"offset": 2**63}),
-    ("get", "/media/file/" + str(2**64), None),
-    ("get", "/ask", {"q": "x", "top": 2**63}),
-    ("get", "/facts", {"entity_id": 2**63}),
+    ("post", f"/v1/forget/{2**63}", None),
+    ("post", f"/v1/loops/{2**63}/resolve", None),
+    ("post", f"/v1/split/{2**63}", None),
+    ("post", f"/v1/forget-edge/{2**63}", None),
+    ("get", "/v1/entities", {"offset": 2**63}),
+    ("get", "/v1/media/file/" + str(2**64), None),
+    ("get", "/v1/ask", {"q": "x", "top": 2**63}),
+    ("get", "/v1/facts", {"entity_id": 2**63}),
 ])
 def test_ids_beyond_64_bits_are_client_errors_not_500(tmp_path, method, path, params):
     c = _client(tmp_path)
-    r = getattr(c, method)(path, params=params, headers={"X-User-Id": "u"})
+    r = getattr(c, method)(path, params=params, headers={"X-User-Id": "telegram:u"})
     assert r.status_code == 422, (r.status_code, r.text)
 
 
 @pytest.mark.parametrize("path,body", [
-    ("/confirm", {"dup_id": 2**63, "target_id": 1}),
-    ("/references/1/select", {"candidate_id": 2**64}),
+    ("/v1/confirm", {"dup_id": 2**63, "target_id": 1}),
+    ("/v1/references/1/select", {"candidate_id": 2**64}),
 ])
 def test_body_ids_beyond_64_bits_are_rejected_at_the_boundary(tmp_path, path, body):
-    r = _client(tmp_path).post(path, json=body, headers={"X-User-Id": "u"})
+    r = _client(tmp_path).post(path, json=body, headers={"X-User-Id": "telegram:u"})
     assert r.status_code == 422
 
 
@@ -654,10 +654,10 @@ def test_fts_operator_soup_never_crashes_retrieval(q, tmp_path):
 
 
 def test_fts_soup_over_http(tmp_path):
-    c, h = _client(tmp_path), {"X-User-Id": "u"}
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:u"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
     for q in ('"', 'NEAR(', 'a AND', '*'):
-        assert c.get("/ask", params={"q": q}, headers=h).status_code == 200
+        assert c.get("/v1/ask", params={"q": q}, headers=h).status_code == 200
 
 
 @pytest.mark.parametrize("pronoun", ["she", "He", "they", "them"])
@@ -684,24 +684,24 @@ def test_very_long_note_does_not_crash():
 
 def test_missing_or_blank_tenant_header_is_401(tmp_path):
     c = _client(tmp_path)
-    assert c.post("/notes", json={"text": "x"}).status_code == 401
-    assert c.post("/notes", json={"text": "x"},
+    assert c.post("/v1/notes", json={"text": "x"}).status_code == 401
+    assert c.post("/v1/notes", json={"text": "x"},
                   headers={"X-User-Id": "  "}).status_code == 401
 
 
 @pytest.mark.parametrize("body", [None, {"text": None}, {"txt": "x"}, {"text": 5}])
 def test_malformed_note_bodies_are_422(tmp_path, body):
     c = _client(tmp_path)
-    r = c.post("/notes", json=body, headers={"X-User-Id": "u"})
+    r = c.post("/v1/notes", json=body, headers={"X-User-Id": "telegram:u"})
     assert r.status_code == 422
 
 
 def test_clear_without_the_exact_phrase_never_wipes(tmp_path):
-    c, h = _client(tmp_path), {"X-User-Id": "u"}
-    c.post("/notes", json={"text": "person: Arjun; int: pens"}, headers=h)
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:u"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: pens"}, headers=h)
     for body in (None, {}, {"confirm": "yes"}, {"confirm": "DELETE EVERYTHING "}):
-        assert c.post("/clear", json=body, headers=h).status_code == 422
-    assert c.get("/entities", headers=h).json()["total"] == 1
+        assert c.post("/v1/clear", json=body, headers=h).status_code == 422
+    assert c.get("/v1/entities", headers=h).json()["total"] == 1
 
 
 # ============ persona 9: night owl across timezones ==========================
@@ -740,8 +740,8 @@ def test_yesterday_follows_the_tenants_clock_not_the_servers(tmp_path):
 
 @pytest.mark.parametrize("raw", ["Mars/Olympus", "", "UTC+5:30", "../../etc/passwd"])
 def test_bogus_timezones_are_refused_or_cleared(tmp_path, raw):
-    c, h = _client(tmp_path), {"X-User-Id": "u"}
-    r = c.post("/tenant/tz", json={"tz": raw}, headers=h)
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:u"}
+    r = c.post("/v1/tenant/tz", json={"tz": raw}, headers=h)
     assert r.status_code in (200, 422)
     if r.status_code == 200:
         assert r.json()["tz"] is None
