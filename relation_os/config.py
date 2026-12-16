@@ -73,6 +73,11 @@ class ServerConfig:
     # loopback bind — and even there it is the operator's explicit promise that
     # no reverse proxy forwards to this port.
     allow_unauthenticated: bool = False
+    # Write the text sent to the model (the user's own facts, names and the
+    # question) into the server log. Off by default: the log of a hosted server
+    # is read by operators and shipped to log stores — every tenant's private
+    # graph has no business there. The size line is always logged.
+    log_prompts: bool = False
 
     def startup_error(self) -> str | None:
         """Why this server must not start, or None.

@@ -54,6 +54,26 @@ class ProviderHTTPError(RuntimeError):
 
 RETRY_CODES = {429, 500, 502, 503, 529}     # transient: rate limits, overload
 RETRY_DELAYS = (1.0, 3.0, 8.0)              # seconds between attempts
+# The longest a request waits for one retry. A provider asking for more (an
+# exhausted per-minute or daily quota) is answered at once: holding a user's
+# request open longer than that helps nobody, and retrying sooner than asked
+# only spends another refused call.
+MAX_RETRY_WAIT_S = 30.0
+_RETRY_DELAY_FIELD = re.compile(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"')
+
+
+def retry_hint(headers, body: str) -> float | None:
+    """Seconds the provider asked us to wait, or None when it did not say:
+    the standard `Retry-After` header (delta-seconds; an HTTP-date is not
+    honored), else the google.rpc.RetryInfo `retryDelay` Gemini puts in the
+    body ("37s")."""
+    raw = (headers.get("Retry-After") if headers is not None else None) or ""
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        pass
+    m = _RETRY_DELAY_FIELD.search(body or "")
+    return float(m.group(1)) if m else None
 
 
 def post(url: str, body: bytes, headers: dict) -> dict:
@@ -61,7 +81,11 @@ def post(url: str, body: bytes, headers: dict) -> dict:
 
     Transient provider errors (rate limits, overload) are retried with backoff
     before surfacing — a 429 on Groq's free tier must not become a bot error
-    the user sees. Non-transient codes (401, 403, 422) raise immediately.
+    the user sees. Each wait is the schedule's delay or the provider's own
+    hint (`retry_hint`), whichever is longer — retrying before the window a
+    rate limit names reopens is a wasted call; a hint beyond
+    MAX_RETRY_WAIT_S raises at once. Non-transient codes (401, 403, 422)
+    raise immediately.
     """
     req = urllib.request.Request(
         url, data=body, headers={"User-Agent": USER_AGENT, **headers})
@@ -73,7 +97,10 @@ def post(url: str, body: bytes, headers: dict) -> dict:
             err = ProviderHTTPError(url, e.code, e.read().decode(errors="replace"))
             if e.code not in RETRY_CODES or delay is None:
                 raise err from None
-            time.sleep(delay)
+            wait = max(delay, retry_hint(e.headers, err.body) or 0.0)
+            if wait > MAX_RETRY_WAIT_S:
+                raise err from None
+            time.sleep(wait)
     raise AssertionError("unreachable")
 
 

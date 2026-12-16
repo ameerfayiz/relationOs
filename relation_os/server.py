@@ -299,7 +299,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                             content={"detail": f"{IDEMPOTENCY_HEADER}: {exc}"})
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
-    # logger so the answer context is always visible in the server terminal.
+    # logger so startup and request-size lines are visible in the server
+    # terminal (user content only with server.log_prompts).
     if not logger.handlers:
         _h = logging.StreamHandler()
         _h.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
@@ -315,18 +316,21 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     n_reembedded, embedder.tag)
 
     def _log_llm_input(operation: str, context: str, question: str) -> None:
-        """Log only the dynamic answer input, not the static prompt instructions."""
+        """Log the size of the dynamic answer input (never the static prompt
+        instructions). Its CONTENT is a user's private graph, so it reaches
+        the log only when the operator opts in (`server.log_prompts`)."""
         question_bytes = len(question.encode("utf-8"))
         context_bytes = len(context.encode("utf-8"))
         # Tokenization is provider/model-specific; four UTF-8 bytes per token is
         # deliberately labeled as an estimate rather than presenting it as exact.
         logger.info(
             "LLM input for %s: context=%d chars/%d bytes (~%d tokens); "
-            "question=%d chars/%d bytes (~%d tokens)\n"
-            "Context:\n%s\nQuestion:\n%s",
+            "question=%d chars/%d bytes (~%d tokens)",
             operation, len(context), context_bytes, max(1, context_bytes // 4),
-            len(question), question_bytes, max(1, question_bytes // 4),
-            context, question)
+            len(question), question_bytes, max(1, question_bytes // 4))
+        if cfg.server.log_prompts:
+            logger.info("LLM input for %s:\nContext:\n%s\nQuestion:\n%s",
+                        operation, context, question)
 
     def _require_internal(x_internal_token: str | None) -> None:
         """The caller is the bot (the holder of server.internal_token). Compared

@@ -193,6 +193,105 @@ def test_b5_explicit_and_relative_forms_are_kept(monkeypatch):
                 tid, "flight out") == "2026-07-24"              # "next friday" resolves
 
 
+def _b5(transcript, facts, y, m, d):
+    """normalize_extraction on `facts` at local noon of y-m-d (pure: no DB)."""
+    from relation_os.extract import normalize_extraction
+    ts = _dt.datetime(y, m, d, 12, 0).timestamp()
+    ext = Extraction(entities=[EntityOut("Priya", "person")],
+                     facts=[FactOut(person="Priya", **f) for f in facts])
+    return normalize_extraction(ext, transcript, ts, None).facts
+
+
+@pytest.mark.parametrize("transcript", [
+    "her bday is 3rd aug", "her birthday is the 3rd of August",
+    "birthday on August 3rd", "bday aug. 3", "her birthday is 3 aug"])
+def test_b5_every_day_month_spelling_licenses_its_date(transcript):
+    """Live finding: Gemini computed 2027-08-03 for "3rd aug" — correctly — and
+    the licensing, which knew "aug 3" and "3 aug" but no ordinal, threw it
+    away. A calendar form is a calendar form however it is spelled."""
+    out = _b5(transcript, [{"text": "birthday", "category": "fam",
+                            "event_date": "2027-08-03", "recurrence": "yearly"}],
+              2026, 12, 16)
+    assert out[0].event_date == "2027-08-03" and out[0].recurrence == "yearly"
+
+
+@pytest.mark.parametrize("transcript", [
+    "she's moving to Pune in March", "moving to Pune mid-March",
+    "moving by march", "she moves to pune early march"])
+def test_b5_a_month_with_no_day_licenses_a_date(transcript):
+    """"in March" names a real span, the class of "next month": the day-15
+    date the prompt rule asks for is the user's, not an invention."""
+    out = _b5(transcript, [{"text": "moving to Pune", "category": "evt",
+                            "event_date": "2027-03-15"}], 2026, 12, 16)
+    assert out[0].event_date == "2027-03-15"
+
+
+def test_b5_month_words_that_are_verbs_license_nothing():
+    """"may" and "march" are verbs too: only a preposition or part-of-month
+    makes one a date, so a bare modal cannot wave an invented date through."""
+    out = _b5("she may join us, they march on", [
+        {"text": "joins", "category": "evt", "event_date": "2027-01-10"}],
+        2026, 12, 16)
+    assert out[0].event_date is None
+
+
+def test_b5_repairs_a_misread_relative_day_instead_of_dropping_it():
+    """Live finding: with "next Friday=…31" listed in the prompt, Gemini still
+    answered this week's Friday — on the fact AND its loop. The guard dropped
+    both dates and the 5pm with them: a reminder that never fires. The phrase
+    names exactly one day nobody carries and the facts carry exactly one day
+    nobody named, so the day is the transcript's, computed here."""
+    out = _b5("remind me to call Sahal next Friday at 5pm", [
+        {"text": "needs to call Sahal", "category": "evt",
+         "event_date": "2026-07-24", "event_time": "17:00"},
+        {"text": "call Sahal", "category": "evt", "is_loop": True,
+         "event_date": "2026-07-24", "event_time": "17:00"}], 2026, 7, 22)
+    assert [(f.event_date, f.event_time) for f in out] == [
+        ("2026-07-31", "17:00"), ("2026-07-31", "17:00")]
+
+
+@pytest.mark.parametrize("transcript,facts", [
+    # two days named, none carried: which one the model meant is a guess
+    ("call Sahal next friday or next saturday",
+     [{"event_date": "2026-07-24"}]),
+    # one day named, two different wrong days: two misreadings, not one
+    ("call Sahal next friday",
+     [{"event_date": "2026-07-24"}, {"event_date": "2026-07-25"}]),
+    # the named day is already carried by another fact: nothing is missing
+    ("dinner next friday",
+     [{"event_date": "2026-07-31"}, {"event_date": "2026-07-25"}]),
+])
+def test_b5_repair_only_when_it_is_unambiguous(transcript, facts):
+    out = _b5(transcript, [{"text": f"t{i}", "category": "evt", **f}
+                           for i, f in enumerate(facts)], 2026, 7, 22)
+    named = {"2026-07-31", "2026-08-01"}
+    assert all(f.event_date in named for f in out if f.event_date)
+    assert any(f.event_date is None for f in out)
+
+
+def test_prompt_says_how_to_read_the_months_and_where_a_touch_goes():
+    """Prompt rules are the contract for behavior a unit test cannot run (live
+    findings: "in March" stored in the past; a call put on "moving to Pune")."""
+    assert 'take its\n  year from "months"' in PROMPT
+    assert "the past value for something that happened" in PROMPT
+    assert "never on a fact about something said there" in PROMPT
+
+
+def test_date_anchors_list_both_readings_of_every_month():
+    """Invariant 11 for years: "in March" said in December is next year's as a
+    plan and this year's as a memory — both are listed, the model copies one.
+    The current month is the same either way."""
+    from relation_os.extract import date_anchors
+    text = date_anchors(_dt.datetime(2026, 12, 16, 12, 0).timestamp(), None)
+    assert "last month=2026-11, this month=2026-12, next month=2027-01" in text
+    assert "March=2026-03|2027-03" in text
+    assert "December=2026-12|2026-12" in text
+    text = date_anchors(_dt.datetime(2027, 1, 5, 12, 0).timestamp(), None)
+    assert "January=2027-01|2027-01" in text
+    assert "December=2026-12|2027-12" in text
+    assert "last month=2026-12" in text
+
+
 # --------------------------------------------------------------------------- #
 # B7 — a quoted nickname the model dropped is recovered into aliases
 # --------------------------------------------------------------------------- #

@@ -125,3 +125,67 @@ def test_http_error_surfaces_response_body(monkeypatch):
         LLMClient(provider="groq", api_key="bad").complete("hi")
     assert e.value.code == 401
     assert "invalid_api_key" in e.value.body
+
+
+def _rate_limited_then_ok(monkeypatch, headers, body, fail_times=1):
+    """urlopen that answers 429 `fail_times` times, then succeeds; records
+    every sleep."""
+    sleeps, attempts = [], []
+    monkeypatch.setattr(llm.time, "sleep", sleeps.append)
+
+    def flaky(req, timeout=None):
+        attempts.append(1)
+        if len(attempts) <= fail_times:
+            raise urllib.error.HTTPError(
+                "u", 429, "Too Many", headers, io.BytesIO(body))
+        return FakeResponse(json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}).encode())
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", flaky)
+    return sleeps, attempts
+
+
+def test_retry_waits_as_long_as_retry_after_says(monkeypatch):
+    """The fixed 1s/3s/8s schedule spent three refused calls inside a
+    per-minute window; the provider's own Retry-After is honored."""
+    sleeps, _ = _rate_limited_then_ok(monkeypatch, {"Retry-After": "7"}, b"{}")
+    assert LLMClient(provider="groq", api_key="k").complete("hi") == "ok"
+    assert sleeps == [7.0]
+
+
+def test_retry_reads_geminis_retry_delay_from_the_body(monkeypatch):
+    body = (b'[{"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", '
+            b'"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo",'
+            b' "retryDelay": "12s"}]}}]')
+    sleeps, _ = _rate_limited_then_ok(monkeypatch, {}, body)
+    assert LLMClient(provider="gemini", api_key="k").complete("hi") == "ok"
+    assert sleeps == [12.0]
+
+
+def test_a_short_hint_never_shortens_the_backoff(monkeypatch):
+    sleeps, _ = _rate_limited_then_ok(monkeypatch, {"Retry-After": "0"}, b"{}",
+                                      fail_times=2)
+    LLMClient(provider="groq", api_key="k").complete("hi")
+    assert sleeps == list(llm.RETRY_DELAYS[:2])
+
+
+def test_a_hint_beyond_the_cap_fails_at_once(monkeypatch):
+    """An exhausted quota ("retry in an hour") is answered now — not after
+    holding the user's request open and spending three more refused calls."""
+    sleeps, attempts = _rate_limited_then_ok(
+        monkeypatch, {}, b'{"retryDelay": "3600s"}', fail_times=9)
+    with pytest.raises(ProviderHTTPError) as e:
+        LLMClient(provider="gemini", api_key="k").complete("hi")
+    assert e.value.code == 429
+    assert sleeps == [] and len(attempts) == 1
+
+
+@pytest.mark.parametrize("headers,body,want", [
+    ({"Retry-After": "2.5"}, "", 2.5),
+    ({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, "", None),
+    ({}, '"retryDelay": "41s"', 41.0),
+    ({}, '{"error": "rate_limit"}', None),
+    (None, "", None),
+])
+def test_retry_hint_parsing(headers, body, want):
+    assert llm.retry_hint(headers, body) == want

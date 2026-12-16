@@ -103,6 +103,8 @@ Rules:
 - interaction: "met"|"call"|"message"|"video"|"email" ONLY when the note-taker
   personally met, called or messaged that person (put the others present in
   participants); null for anything someone else reported, and for plans.
+  It goes on its own fact about the meeting itself ("called Meera", dated that
+  day) — never on a fact about something said there ("moving to Pune").
 - contacts: contact details SHARED ABOUT OTHERS (phone/email/handle).
   Never record the note-taker's own phone/email/handle.
 - gifts: things given or received, so the user never re-gifts.
@@ -115,8 +117,10 @@ Rules:
   not small talk.
 - category: fam(family) wrk(work) hea(health) int(interest) pre(preference) evt(event)
 - Resolve relative dates using the calendar above -> event_date "YYYY-MM-DD", else null.
-  Copy the listed value; do not do date arithmetic. For a month with no day
-  ("next month"), use day 15. If the note states no date at all, use null.
+  Copy the listed value; do not do date arithmetic. For a month name take its
+  year from "months": the past value for something that happened, the upcoming
+  one for a plan. For a month with no day ("next month"), use day 15. If the
+  note states no date at all, use null.
 - event_time: "HH:MM" 24-hour if the note states a time of day ("4 pm" -> "16:00"), else null.
   For "in 2 hours"/"tonight", copy the listed times value (and its date, if shown).
   Never put a time inside event_date.

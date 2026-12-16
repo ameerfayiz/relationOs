@@ -52,7 +52,7 @@ class _Fixed:
     def __init__(self, ext_factory):
         self.ext_factory = ext_factory
 
-    def extract(self, transcript, note_ts):
+    def extract(self, transcript, note_ts, tz=None):
         return self.ext_factory()
 
 
@@ -1908,6 +1908,30 @@ def test_a_timed_reminder_pushes_in_quiet_hours():
     e.ingest("person: Arjun; loop: pick him up @2026-04-15 23:30")
     got = _claim(e, _ts(2026, 4, 15, 23, 31), PushPolicy(8, 22, 7))
     assert [d["reason"] for d in got] == ["reminder"]
+
+
+def test_a_misread_next_friday_still_fires_on_next_friday(monkeypatch):
+    """Live finding (Gemini): "next Friday" came back as THIS week's Friday on
+    the fact and its loop, though the prompt listed the right day. The guard
+    used to drop both dates and the 5pm with them — a reminder that never
+    fires. The transcript names one day and the facts carry one wrong day, so
+    the boundary repairs it: the reminder fires next Friday at 17:00."""
+    wed = _ts(2026, 7, 22)
+    monkeypatch.setattr("relation_os.engine.now", lambda: wed)
+
+    def sloppy():
+        return Extraction(
+            entities=[EntityOut("Sahal", "person")],
+            facts=[FactOut("Sahal", "needs to call Sahal", "evt",
+                           event_date="2026-07-24", event_time="17:00"),
+                   FactOut("Sahal", "call Sahal", "evt", is_loop=True,
+                           event_date="2026-07-24", event_time="17:00")])
+    e = make_engine("7", extractor=_Fixed(sloppy))
+    e.tz_name = "UTC"
+    e.defer_or_ingest("remind me to call Sahal next Friday at 5pm")
+    assert _claim(e, _ts(2026, 7, 24, 17, 1)) == []          # not this Friday
+    got = _claim(e, _ts(2026, 7, 31, 17, 1))
+    assert "reminder" in [d["reason"] for d in got]
 
 
 @pytest.mark.parametrize("start,end,quiet", [

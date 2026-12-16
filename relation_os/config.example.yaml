@@ -39,6 +39,9 @@ server:
   # Dev only: start with no token. Honored only when host is a loopback
   # address, and only safe when no reverse proxy forwards to this port.
   allow_unauthenticated: false
+  # Debugging only: also log the text sent to the model (users' facts, names,
+  # questions). Sizes are always logged; contents never are unless this is on.
+  log_prompts: false
 
 telegram:
   bot_token: ""           # from @BotFather

@@ -393,6 +393,16 @@ def date_anchors(note_ts: float, tz=None) -> str:
                      f"next {name}={iso(m[f'next {nm}'])}")
     lines.append(f"last week={iso(m['last week'])}, "
                  f"next week={iso(m['next week'])}")
+    # Months (invariant 11 for years): "in March" said in December is next
+    # year's March when it is a plan and this year's when it is a memory. The
+    # tense is the model's to read; the year is never its to compute — both
+    # readings are listed and the user's own words select, as with weekdays.
+    mo = [f"{_MONTH_FULL[i]}={recent:%Y-%m}|{upcoming:%Y-%m}"
+          for i, (recent, upcoming) in enumerate(_month_occurrences(today))]
+    lines.append(f"last month={_month_window(today, -1).start[:7]}, "
+                 f"this month={today:%Y-%m}, "
+                 f"next month={_month_window(today, 1).start[:7]}")
+    lines.append("months (past|upcoming): " + ", ".join(mo))
     # The clock twin (invariant 11 for times): "in 2 hours" is copied, never
     # added — a listed time that crosses midnight carries its date.
     now = _dt.datetime.fromtimestamp(note_ts, tz)
@@ -550,9 +560,34 @@ _EXPLICIT_DATE = re.compile(
 _MONTH_NAMES = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
                 r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
                 r"nov(?:ember)?|dec(?:ember)?")
-_MONTH_DATE = re.compile(                               # "august 3" / "3 aug"
-    r"\b(?:%s)\.?\s+\d{1,2}\b|\b\d{1,2}\s+(?:%s)\b" % (_MONTH_NAMES, _MONTH_NAMES),
-    re.I)
+_ORD = r"\d{1,2}(?:st|nd|rd|th)?"
+_MONTH_DATE = re.compile(               # "august 3" / "aug 3rd" / "3 aug" / "3rd of august"
+    r"\b(?:%(m)s)\.?\s+%(d)s\b|\b%(d)s\s+(?:of\s+)?(?:%(m)s)\b"
+    % {"m": _MONTH_NAMES, "d": _ORD}, re.I)
+# A month with no day ("in March", "mid-March", "by June") names a real span —
+# the same class as "next month". A bare month word is not enough: "may" and
+# "march" are also verbs, so a preposition or a part-of-month must lead it.
+_MONTH_SPAN = re.compile(
+    r"\b(?:in|by|during|until|till|before|after|since|from|this|next|last|"
+    r"early|mid|late|end\s+of|start\s+of|beginning\s+of)[\s-]+(?:%s)\b"
+    % _MONTH_NAMES, re.I)
+_MONTH_FULL = ["January", "February", "March", "April", "May", "June", "July",
+               "August", "September", "October", "November", "December"]
+
+
+def _month_occurrences(today: _dt.date) -> list[tuple[_dt.date, _dt.date]]:
+    """For each month (January first): (its most recent start, its upcoming
+    start) relative to `today` — the year a month name means as a memory and
+    as a plan. The current month is both: "in December" said in December is
+    this one either way. The one home of month-name arithmetic."""
+    out = []
+    for m in range(1, 13):
+        recent = _dt.date(today.year - (m > today.month), m, 1)
+        upcoming = _dt.date(today.year + (m < today.month), m, 1)
+        out.append((recent, upcoming))
+    return out
+
+
 _FUZZY_DATE = re.compile(                               # a real but imprecise span
     r"\b(?:next|last|this|coming|past|the)\s+(?:month|year|quarter|weekend|fortnight)\b"
     r"|\bin\s+(?:a|an|\d+)\s+(?:day|week|month|year)s?\b"
@@ -706,7 +741,7 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
                           tz=None) -> None:
     text = (transcript or "").lower()
     if (_EXPLICIT_DATE.search(text) or _MONTH_DATE.search(text)
-            or _FUZZY_DATE.search(text)):
+            or _MONTH_SPAN.search(text) or _FUZZY_DATE.search(text)):
         return                                     # explicit/fuzzy evidence: keep all
     licensed = {iso for phrase, iso in _relative_date_map(note_ts, tz).items()
                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
@@ -723,10 +758,25 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
             licensed |= {days[f"this {nm}"].isoformat(),
                          days[f"next {nm}"].isoformat()}
     today_iso = today.isoformat()
-    for f in ext.facts:
-        canon, _ = normalize_event(f.event_date, f.event_time)
-        if canon and canon > today_iso and canon not in licensed:
-            f.event_date = f.event_time = f.recurrence = None
+    dated = [(f, normalize_event(f.event_date, f.event_time)[0])
+             for f in ext.facts]
+    unlicensed = [(f, d) for f, d in dated
+                  if d and d > today_iso and d not in licensed]
+    # The transcript names exactly ONE future day that no fact carries, and
+    # the facts carry exactly ONE future day it never names: the model misread
+    # the phrase ("next Friday" -> this week's Friday, despite the listed
+    # anchor) — once, even when it copied that day onto a fact and its loop.
+    # The phrase is the user's and its day is computed here, so the date is
+    # repaired, not dropped: dropping it silently turned a reminder into one
+    # that never fires. Anything less clear-cut is dropped as before.
+    unclaimed = {d for d in licensed if d > today_iso} - {d for _, d in dated}
+    if len({d for _, d in unlicensed}) == 1 and len(unclaimed) == 1:
+        day = unclaimed.pop()
+        for f, _ in unlicensed:
+            f.event_date = day
+        return
+    for f, _ in unlicensed:
+        f.event_date = f.event_time = f.recurrence = None
 
 
 _BARE_WEEKDAY = {d.lower(): re.compile(
