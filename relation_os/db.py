@@ -25,6 +25,8 @@ EMBED_DIM = 256
 # these is a row no reader will ever see.
 FACT_STATUSES = ("active", "resolved", "stale")
 EDGE_STATUSES = ("active", "stale")
+# Gifts and contacts retire like edges (migration 5): believed, or not any more.
+GIFT_STATUSES = CONTACT_STATUSES = EDGE_STATUSES
 
 # Reserved for the first tenant seeded in a fresh DB so existing tests and
 # slice formats that historically assumed SELF_ID==0 keep working for the
@@ -564,6 +566,22 @@ def _v4_request_records(con: sqlite3.Connection) -> None:
     con.execute("CREATE INDEX edge_source_note ON edge(tenant_id, source_note_id)")
 
 
+def _v5_retire_gifts_and_contacts(con: sqlite3.Connection) -> None:
+    """Gifts and contacts gain a status, like edges: an edited message must be
+    able to retire the gift or phone number its earlier version logged
+    (append-only — they flip stale, never DELETE). The per-entity indexes serve
+    the slice's C/G lines (they scanned the tenant's contacts — thousands after
+    an import); the per-note ones serve the receipt and a revision's
+    retirement."""
+    for table in ("contact", "gift"):
+        con.execute(f"ALTER TABLE {table} ADD COLUMN status TEXT NOT NULL "
+                    "DEFAULT 'active'")
+        con.execute(f"CREATE INDEX {table}_entity ON "
+                    f"{table}(tenant_id, entity_id, status)")
+        con.execute(f"CREATE INDEX {table}_source_note ON "
+                    f"{table}(tenant_id, source_note_id)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -573,6 +591,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(3, "idempotency key on notes", _v3_note_client_key),
     Migration(4, "request fingerprints, receipts and note revisions",
               _v4_request_records),
+    Migration(5, "gifts and contacts retire like edges",
+              _v5_retire_gifts_and_contacts),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

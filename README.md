@@ -178,8 +178,9 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   client can retry a timed-out write. The bot does, for transient failures
   only. Reusing a key for a *different* request is a `422`.
 - **Edits.** `/v1/notes` and `/v1/message` take `"revises": "<key of the
-  edited request>"`: what the earlier version saved is retired (facts and
-  relationships go stale, never deleted) and replaced by the edit. In Telegram,
+  edited request>"`: what the earlier version saved is retired (facts,
+  relationships, gifts and contact details go stale, never deleted) and
+  replaced by the edit. In Telegram,
   editing a message you sent does this; editing a command is not re-run.
 - **Erased while in flight.** A write that was still being processed when the
   same user's graph was cleared, restored or deleted answers `409` and saves

@@ -109,8 +109,9 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
     `note.revises_note_id` records why); a correction stores its answer, so a
     retry replays it instead of correcting twice; a write that raced a
     clear/restore/account deletion answers 409 and saves nothing.
-  - Still open: a revision keeps the original's gifts and contacts (they carry
-    no status); a retried question is answered again (and recorded as a second
+  - Gifts and contacts retire like edges (migration 5), so a revision retires
+    them too and a retired phone number never acts as an import identifier.
+  - Still open: a retried question is answered again (and recorded as a second
     conversation turn); editing a correction does not undo what it retracted.
 
 ### 0.2 Still to do before a public launch (~3–4 days, ops more than code)

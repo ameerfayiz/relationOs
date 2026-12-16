@@ -1226,3 +1226,138 @@ def test_an_old_photo_link_is_gone_after_the_account_is_deleted(tmp_path):
            json={"confirm": "delete everything", "scope": "account"})
     assert c.get(f"/v1/media/file/{up['media_id']}", headers=h).status_code == 404
     assert not any((tmp_path / "m").rglob("*.jpg"))
+
+
+# --- persona 10, continued: the edit restates a gift or fixes a phone -------
+# Gifts and contacts had no status, so an edit could not retire them: a
+# restated gift was logged twice (the never-re-gift log lied) and a typo'd
+# phone number stayed a live identifier forever.
+
+def _export(c, uid=7):
+    return c.get("/v1/export", headers={"X-User-Id": f"telegram:{uid}"}).json()
+
+
+def test_an_edit_that_restates_a_gift_logs_it_once(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; gift: fountian pen"))
+    bot.route(70, _msg(1, "person: Arjun; gift: fountain pen", edit_date=1001))
+    assert [(g["item"], g["status"]) for g in _export(c)["gifts"]] == [
+        ("fountian pen", "stale"), ("fountain pen", "active")]
+    sliced = c.get("/v1/slice/Arjun", headers={"X-User-Id": "telegram:7"}).json()
+    assert "fountain pen" in str(sliced) and "fountian" not in str(sliced)
+
+
+def test_an_edit_that_fixes_a_phone_retires_the_typo(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; contact: phone +91 98450 00001"))
+    bot.route(70, _msg(1, "person: Arjun; contact: phone +91 98450 00002",
+                       edit_date=1001))
+    assert [(x["value"], x["status"]) for x in _export(c)["contacts"]] == [
+        ("+91 98450 00001", "stale"), ("+91 98450 00002", "active")]
+    sliced = str(c.get("/v1/slice/Arjun", headers={"X-User-Id": "telegram:7"}).json())
+    assert "00002" in sliced and "00001" not in sliced
+
+
+def test_an_edit_that_repeats_a_contact_keeps_it(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chss; contact: email a@x.in"))
+    bot.route(70, _msg(1, "person: Arjun; int: chess; contact: email a@x.in",
+                       edit_date=1001))
+    assert [(x["value"], x["status"]) for x in _export(c)["contacts"]] == [
+        ("a@x.in", "active")]
+
+
+def test_a_retired_phone_never_merges_two_people_on_import(tmp_path, monkeypatch):
+    """The typo'd number went to the wrong person; a contact card that really
+    carries that number must not be folded into them."""
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun Rao; contact: phone 9845000001"))
+    bot.route(70, _msg(1, "person: Arjun Rao; contact: phone 9845000002",
+                       edit_date=1001))
+    vcf = ("BEGIN:VCARD\nVERSION:3.0\nFN:Meera Nair\nTEL:9845000001\n"
+           "END:VCARD\n")
+    r = c.post("/v1/import/contacts", headers=h,
+               files={"file": ("c.vcf", vcf.encode(), "text/vcard")}).json()
+    assert [x["name"] for x in r["created"]] == ["Meera Nair"] and not r["merged"]
+    assert r["needs_review"] == []      # a retired number is no shared identifier
+    assert c.get("/v1/entities", headers=h).json()["total"] == 2
+
+
+def test_a_merge_keeps_a_live_number_the_target_only_held_retired():
+    e = make_engine()
+    e.ingest("person: Arjun; contact: phone 9845000001")
+    e.con.execute("UPDATE contact SET status='stale'")      # retired on target
+    target = e.con.execute("SELECT entity_id FROM contact").fetchone()[0]
+    e.ingest("person: Arjun K; contact: phone 9845000001")  # live on the dup
+    dup = e.con.execute("SELECT id FROM entity WHERE canonical_name='Arjun K'"
+                        ).fetchone()[0]
+    e.merge_entity(dup, target)
+    assert [tuple(r) for r in e.con.execute(
+        "SELECT entity_id, value, status FROM contact")] == [
+        (target, "9845000001", "active")]
+
+
+def test_a_split_moves_gifts_and_contacts_append_only():
+    e = make_engine()
+    e.ingest("person: Sahal; int: chess")
+    e.ingest("person: Sahal; int: surfing; gift: wetsuit; contact: email s@x.in")
+    fact = e.con.execute("SELECT id FROM fact WHERE text='surfing'").fetchone()[0]
+    moved = e.split_fact(fact)
+    rows = lambda t, col: [tuple(r) for r in e.con.execute(  # noqa: E731
+        f"SELECT entity_id, {col}, status FROM {t} ORDER BY id")]
+    old = e.con.execute("SELECT id FROM entity WHERE canonical_name='Sahal' "
+                        "ORDER BY id LIMIT 1").fetchone()[0]
+    new = moved["new_entity_id"]
+    assert rows("gift", "item") == [(old, "wetsuit", "stale"),
+                                    (new, "wetsuit", "active")]
+    assert rows("contact", "value") == [(old, "s@x.in", "stale"),
+                                        (new, "s@x.in", "active")]
+
+
+def test_retired_gifts_and_contacts_round_trip_a_restore(tmp_path, monkeypatch):
+    import json
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; gift: pen; contact: phone 9845000001"))
+    bot.route(70, _msg(1, "person: Arjun; gift: book; contact: phone 9845000002",
+                       edit_date=1001))
+    dump = _export(c)
+    r = c.post("/v1/import/graph", headers=h, files={
+        "file": ("d.json", json.dumps(dump).encode(), "application/json")})
+    assert r.status_code == 200
+    back = _export(c)
+    for table, col in (("gifts", "item"), ("contacts", "value")):
+        assert [(x[col], x["status"]) for x in back[table]] == [
+            (x[col], x["status"]) for x in dump[table]]
+
+
+@pytest.mark.parametrize("table", ["gifts", "contacts"])
+def test_a_dump_with_an_unknown_gift_or_contact_status_is_refused(tmp_path, table):
+    import json
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; gift: pen; "
+                              "contact: phone 9845000001"}, headers=h)
+    dump = _export(c)
+    dump[table][0]["status"] = "deleted"
+    r = c.post("/v1/import/graph", headers=h, files={
+        "file": ("d.json", json.dumps(dump).encode(), "application/json")})
+    assert r.status_code == 422
+    assert [x["status"] for x in _export(c)[table]] == ["active"]
+
+
+def test_gift_and_contact_reads_are_index_searches():
+    from relation_os import db
+    con = db.connect(":memory:")
+    for table in ("gift", "contact"):
+        for index, where in ((f"{table}_entity", "tenant_id=? AND entity_id=? "
+                              "AND status='active'"),
+                             (f"{table}_source_note", "tenant_id=? AND "
+                              "source_note_id=?")):
+            plan = " ".join(r[3] for r in con.execute(
+                f"EXPLAIN QUERY PLAN SELECT id FROM {table} WHERE {where}",
+                (1,) * where.count("?")))
+            assert index in plan, (index, plan)

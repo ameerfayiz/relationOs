@@ -12,7 +12,8 @@ import zoneinfo
 from dataclasses import dataclass, field
 
 from . import embed, er
-from .db import (EDGE_STATUSES, FACT_STATUSES, delete_tenant, now,
+from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
+                 delete_tenant, now,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF,
@@ -509,10 +510,11 @@ class Engine:
     def _retire_revised(self, revised_id: int, note_id: int) -> None:
         """An edited message replaces what its earlier version said: every row
         the revised note — and any earlier edit of it — still holds active is
-        retired. Append-only (invariant 1): facts flip stale, edges flip stale
-        with `retracted_note_id` = the edit, an unanswered question is closed;
-        nothing is deleted, and note.revises_note_id answers "why". Gifts and
-        contacts carry no status and stay (a log entry, not a belief).
+        retired. Append-only (invariant 1): facts, gifts and contacts flip
+        stale, edges flip stale with `retracted_note_id` = the edit, an
+        unanswered question is closed; nothing is deleted, and
+        note.revises_note_id answers "why". What the edit restates comes back
+        as a fresh row (a contact is revived: `_write_contact`).
 
         Runs BEFORE the edit is analyzed: the old wording must not contradict
         its own replacement (a job named in both versions would otherwise ask
@@ -533,6 +535,12 @@ class Engine:
             "WHERE tenant_id=? AND status='active' AND source_note_id<>? "
             "AND source_note_id IN (SELECT id FROM chain)",
             (revised_id, tid, note_id, tid, note_id))
+        for table in ("gift", "contact"):
+            self.con.execute(
+                chain + f"UPDATE {table} SET status='stale' WHERE tenant_id=? "
+                "AND status='active' AND source_note_id<>? "
+                "AND source_note_id IN (SELECT id FROM chain)",
+                (revised_id, tid, tid, note_id))
         self.con.execute(
             chain + "UPDATE pending_reference SET status='completed' "
             "WHERE tenant_id=? AND status<>'completed' AND note_id<>? "
@@ -736,11 +744,7 @@ class Engine:
             pid = (bindings.get(self._reference_key(c.person))
                    or pid_of.get(c.person)
                    or self._resolve_or_create(c.person, transcript, note_vec=note_vec))
-            self.con.execute(
-                "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
-                "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
-                (self.tenant_id, pid, c.channel if c.channel in CHANNELS else "other",
-                 c.value.strip(), note_id, ts))
+            self._write_contact(pid, c.channel, c.value, note_id, ts)
 
         for g in ext.gifts:
             if is_self_mention(g.person):
@@ -758,6 +762,24 @@ class Engine:
 
         self.con.commit()
         return pending
+
+    def _write_contact(self, entity_id: int, channel: str, value: str,
+                       note_id: int, ts: float) -> None:
+        """The one contact write of ingest and contact import. A channel the
+        entity already holds is not duplicated (UNIQUE); one retired since (an
+        edited message took it back) is revived by status flip — the edge
+        rule: first sighting keeps its provenance."""
+        channel = channel if channel in CHANNELS else "other"
+        value = value.strip()
+        cur = self.con.execute(
+            "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
+            "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, entity_id, channel, value, note_id, ts))
+        if cur.rowcount == 0:
+            self.con.execute(
+                "UPDATE contact SET status='active' WHERE tenant_id=? "
+                "AND entity_id=? AND channel=? AND value=? AND status='stale'",
+                (self.tenant_id, entity_id, channel, value))
 
     def _edge_endpoint(self, mention: str, pid_of: dict[str, int],
                        transcript: str, bindings: dict[str, int] | None = None,
@@ -1775,6 +1797,15 @@ class Engine:
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM fact_participant WHERE entity_id=? AND tenant_id=?",
                   (dup_id, tid))
+        # A channel both hold collides on UNIQUE and the dup's copy is dropped
+        # below — so when the dup's copy is believed and the target's retired,
+        # the target's is revived first, or merging would lose a live number.
+        c.execute("UPDATE contact SET status='active' WHERE tenant_id=? "
+                  "AND entity_id=? AND status='stale' AND EXISTS ("
+                  "SELECT 1 FROM contact d WHERE d.tenant_id=contact.tenant_id "
+                  "AND d.entity_id=? AND d.channel=contact.channel "
+                  "AND d.value=contact.value AND d.status='active')",
+                  (tid, target_id, dup_id))
         c.execute("UPDATE OR IGNORE contact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM contact WHERE entity_id=? AND tenant_id=?", (dup_id, tid))
@@ -1911,11 +1942,27 @@ class Engine:
                  e["relation"], e["attrs"], note_id, e["created_at"]))
             moved_edges += 1
 
-        for table in ("contact", "gift"):
+        # Gifts and contacts follow like edges: retired on the wrong person,
+        # recreated on the right one (the misattribution stays auditable).
+        for g in c.execute(
+                "SELECT * FROM gift WHERE tenant_id=? AND source_note_id=? "
+                "AND entity_id=? AND status='active'",
+                (tid, note_id, wrong)).fetchall():
+            c.execute("UPDATE gift SET status='stale' WHERE id=? AND tenant_id=?",
+                      (g["id"], tid))
             c.execute(
-                f"UPDATE OR IGNORE {table} SET entity_id=? WHERE tenant_id=? "
-                f"AND source_note_id=? AND entity_id=?",
-                (new_pid, tid, note_id, wrong))
+                "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion,"
+                "event_date, source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (tid, new_pid, g["item"], g["direction"], g["occasion"],
+                 g["event_date"], note_id, g["created_at"]))
+        for ct in c.execute(
+                "SELECT * FROM contact WHERE tenant_id=? AND source_note_id=? "
+                "AND entity_id=? AND status='active'",
+                (tid, note_id, wrong)).fetchall():
+            c.execute("UPDATE contact SET status='stale' WHERE id=? AND tenant_id=?",
+                      (ct["id"], tid))
+            self._write_contact(new_pid, ct["channel"], ct["value"], note_id,
+                                ct["created_at"])
         c.commit()
         return {"new_entity_id": new_pid, "name": new_name_out,
                 "moved_facts": moved_facts, "moved_edges": moved_edges,
@@ -2253,11 +2300,12 @@ class Engine:
                 "source_note_id, retracted_note_id, created_at FROM edge "
                 "WHERE tenant_id=? ORDER BY rowid"),
             "contacts": self._dump(
-                "SELECT id, entity_id, channel, value, source_note_id, created_at "
-                "FROM contact WHERE tenant_id=? ORDER BY id"),
-            "gifts": self._dump(
+                "SELECT id, entity_id, channel, value, status, source_note_id, "
+                "created_at FROM contact WHERE tenant_id=? ORDER BY id"),
+            "gifts": self._dump(                     # every status, including stale
                 "SELECT id, entity_id, item, direction, occasion, event_date, "
-                "source_note_id, created_at FROM gift WHERE tenant_id=? ORDER BY id"),
+                "status, source_note_id, created_at FROM gift WHERE tenant_id=? "
+                "ORDER BY id"),
             "media": self._dump(
                 "SELECT id, entity_id, kind, local_path, tg_file_id, caption, "
                 "created_at FROM media WHERE tenant_id=? ORDER BY id"),
@@ -2577,19 +2625,23 @@ class Engine:
             channel = c.get("channel") or "other"
             contacts += con.execute(
                 "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
-                " source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                " status, source_note_id, created_at) VALUES(?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, c.get("entity_id"), "entity"),
                  channel if channel in CHANNELS else "other",
-                 str(c.get("value") or ""), _ref(notes, c.get("source_note_id"), "note"),
+                 str(c.get("value") or ""),
+                 _choice(c, "status", CONTACT_STATUSES, "contact", "active"),
+                 _ref(notes, c.get("source_note_id"), "note"),
                  _stamp(c))).rowcount
 
         for g in payload.get("gifts", []):
             con.execute(
                 "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion,"
-                " event_date, source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                " event_date, status, source_note_id, created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, g.get("entity_id"), "entity"),
                  str(g.get("item") or ""), g.get("direction") or "given",
                  g.get("occasion"), normalize_event(g.get("event_date"))[0],
+                 _choice(g, "status", GIFT_STATUSES, "gift", "active"),
                  _ref(notes, g.get("source_note_id"), "note"),
                  _stamp(g)))
 
@@ -2680,7 +2732,8 @@ class Engine:
                     channel, set()).add(key)
 
         for row in self.con.execute(
-                "SELECT entity_id, channel, value FROM contact WHERE tenant_id=?",
+                "SELECT entity_id, channel, value FROM contact WHERE tenant_id=? "
+                "AND status='active'",       # a retired number identifies nobody
                 (self.tenant_id,)):
             _index(row["entity_id"], row["channel"], row["value"])
         for entry in entries:
@@ -2753,12 +2806,7 @@ class Engine:
                 if not value:
                     continue
                 channel = c.get("channel", "other")
-                self.con.execute(
-                    "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel,"
-                    " value, source_note_id, created_at) VALUES(?,?,?,?,?,?)",
-                    (self.tenant_id, pid,
-                     channel if channel in CHANNELS else "other",
-                     value, note_id, ts))
+                self._write_contact(pid, channel, value, note_id, ts)
                 _index(pid, channel, value)
         self.con.commit()
         return {"note_id": note_id, "created": created, "merged": merged,
