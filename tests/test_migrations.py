@@ -21,7 +21,7 @@ from relation_os import cli, db
 from relation_os import config as cfg_mod
 from relation_os.engine import Engine
 from relation_os.extract import RuleExtractor
-from tests.conftest import v1_database
+from tests.conftest import V1Engine, v1_database
 
 # The released v1 schema. Changing SCHEMA changes what migration 1 creates —
 # and every existing database was created by the OLD text. A schema change is
@@ -53,11 +53,10 @@ def _seed(path: str, *, release: int | None = None) -> None:
     file as schema v1 wrote it."""
     if release == 1:
         con, tids = v1_database(path)
-        tid = tids["cli"]
+        eng = V1Engine(con, RuleExtractor(), tids["cli"])
     else:
         con = db.connect(path)
-        tid = db.ensure_tenant(con, db.CLI_IDENTITY)
-    eng = Engine(con, RuleExtractor(), tid)
+        eng = Engine(con, RuleExtractor(), db.ensure_tenant(con, db.CLI_IDENTITY))
     eng.ingest("person: Arjun; alias: AJ; int: fountain pens")
     eng.ingest("person: Ma Clg Keerthana; wrk: works at Zoho")
     con.close()

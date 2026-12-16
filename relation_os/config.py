@@ -292,6 +292,13 @@ def build_extractor(cfg: Config):
     return LLMExtractor(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
 
 
+def build_media_store(cfg: Config):
+    """The owner of photo files (db.media_dir): where uploads go, what a tenant
+    may read back, and what a wipe deletes."""
+    from .media import MediaStore
+    return MediaStore(cfg.media_dir)
+
+
 def build_transcriber(cfg: Config):
     """STT factory. Uses llm.groq_api_key (Groq hosts whisper-large-v3-turbo)."""
     from .stt import GroqTranscriber

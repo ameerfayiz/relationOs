@@ -105,7 +105,9 @@ Backups use SQLite's online backup API, so they are consistent snapshots even
 while the server writes — unlike `cp` of a live database, which can miss what
 is still in the `-wal` file. Each one is a single private (mode 600) file,
 integrity-checked before it is kept. Photos (`db.media_dir`) are files, not
-part of the database: copy that directory too.
+part of the database: copy that directory too. A backup keeps whatever it
+captured — erasing a user (`/clear`, account deletion) does not reach into
+backups taken before, so rotate them.
 
 ## Deploy with Docker
 
@@ -152,7 +154,9 @@ relation_os                         one package, three layers
 
 A web or mobile UI is one more client of the same API: it authenticates its
 own users, then calls the API with `X-Internal-Token` + `X-User-Id` exactly as
-the bot does.
+the bot does. It never imports the engine or opens the database file, so a UI,
+the bot and future clients all see one graph through one set of invariants.
+Installing `relation-os` (no extra) gives a client everything it needs.
 
 - **Versioned API.** Every engine route lives under `/v1` (`POST /v1/notes`,
   `GET /v1/facts`, …); only `GET /health` is unversioned, so probes never
@@ -165,9 +169,18 @@ the bot does.
   refused with 400, never assumed to be Telegram's.
 - **Export format.** `/v1/export` dumps carry `format_version`; a release
   refuses to restore a dump newer than it understands, and still restores
-  dumps from before the field existed. It never imports the engine or opens the database file, so a UI,
-the bot and future clients all see one graph through one set of invariants.
-Installing `relation-os` (no extra) gives a client everything it needs.
+  dumps from before the field existed.
+- **Safe retries.** `POST /v1/notes`, `/v1/notes/audio` and `/v1/message`
+  accept `Idempotency-Key: <request id>` (unique per user; the bot sends
+  `<chat_id>:<message_id>`). A request whose key already saved a note writes
+  nothing and answers that note's receipt with `"replayed": true`, without
+  calling the LLM or speech provider again — so a client can retry a timed-out
+  write. The bot does, for transient failures only.
+- **Erasure.** `POST /v1/clear` with `{"confirm": "delete everything"}`
+  erases the caller's graph and its photo files. Add `"scope": "account"` to
+  delete the account as well (identities, timezone, everything); the bot's
+  `/deleteaccount` asks first. Backups you made earlier still hold the data
+  until you delete them.
 
 ## Modules → design doc
 

@@ -524,12 +524,23 @@ def _v2_tenant_identity(con: sqlite3.Connection) -> None:
     con.execute("ALTER TABLE tenant_v2 RENAME TO tenant")
 
 
+def _v3_note_client_key(con: sqlite3.Connection) -> None:
+    """A note remembers the client request that wrote it (the Idempotency-Key
+    header), so a retried request finds its note instead of writing a second
+    one. Unique per tenant; NULL for every note written without a key (the
+    partial index holds only keyed notes, and serves the lookup)."""
+    con.execute("ALTER TABLE note ADD COLUMN client_key TEXT")
+    con.execute("CREATE UNIQUE INDEX note_client_key ON note(tenant_id, client_key) "
+                "WHERE client_key IS NOT NULL")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline schema (adopts pre-versioning databases)", _v1_baseline),
     Migration(2, "provider-neutral tenant identity", _v2_tenant_identity,
               rebuilds=("tenant",)),
+    Migration(3, "idempotency key on notes", _v3_note_client_key),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -855,6 +866,16 @@ def tenant_tz(con: sqlite3.Connection, tenant_id: int) -> str | None:
 def set_tenant_tz(con: sqlite3.Connection, tenant_id: int, tz: str | None) -> None:
     con.execute("UPDATE tenant SET tz=? WHERE id=?", (tz, tenant_id))
     con.commit()
+
+
+def delete_tenant(con: sqlite3.Connection, tenant_id: int) -> None:
+    """Remove a tenant and every identity that reaches it — ensure_tenant's
+    inverse. The caller owns the transaction and must already have wiped the
+    tenant's graph (Engine.delete_account): with foreign keys checked at COMMIT,
+    any row still pointing at this tenant fails the commit instead of being
+    orphaned."""
+    con.execute("DELETE FROM tenant_identity WHERE tenant_id=?", (tenant_id,))
+    con.execute("DELETE FROM tenant WHERE id=?", (tenant_id,))
 
 
 def push_roster(con: sqlite3.Connection, provider: str) -> list[str]:

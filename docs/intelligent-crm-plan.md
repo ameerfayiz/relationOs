@@ -92,6 +92,21 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
   self) is one more `tenant_identity` row; its verification flow is built
   when a second client exists.
 
+- **Erasure and idempotent notes (done).**
+  - Photo files have one owner, `media.MediaStore`, with one directory per
+    tenant. Every wholesale rewrite (`/clear`, restore, account deletion)
+    deletes the files no row names any more, after the rows are committed.
+  - A file is served only from the caller's own directory. Before this, a
+    crafted restore dump could read any file the server could open.
+  - `/clear` takes `scope: account` to delete the user entirely (identities,
+    timezone); the bot asks first via `/deleteaccount`.
+  - `Idempotency-Key` on note-writing routes (migration 3, `note.client_key`):
+    a retry writes nothing and replays the note's receipt. The bot keys every
+    message and retries keyed writes on transient failures.
+  - Still open: corrections and questions through `/message` ignore the key.
+    A correction's outcome (pending retractions) is not derivable from
+    provenance, so honouring it there needs a stored response.
+
 ### 0.2 Still to do before a public launch (~3–4 days, ops more than code)
 
 | Item | Why | How |

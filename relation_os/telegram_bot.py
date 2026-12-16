@@ -28,6 +28,7 @@ Usage in chat:
   /export                 -> full tenant graph as a JSON document
   /import                 -> how to send a contact file or an export to restore
   /clear                  -> erase the whole graph (warns + confirms; no undo)
+  /deleteaccount          -> erase the graph AND the account (warns + confirms)
   /timezone <IANA>        -> set your timezone (fixes "today"/"yesterday" for you)
 
 Auth: if telegram.allowed_user_ids is non-empty, only those Telegram user ids
@@ -71,6 +72,15 @@ CLEAR_CONFIRM = "delete everything"
 API_PREFIX = "/v1"
 # The identity namespace this client asserts users in (db.Identity.provider).
 IDENTITY_PROVIDER = "telegram"
+# server.IDEMPOTENCY_HEADER, pinned equal by test. Every note-writing call
+# carries "<chat_id>:<message_id>": one Telegram message is one request, so a
+# retry of it can never save the note twice.
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+# A request carrying an Idempotency-Key is safe to repeat, so it is retried on
+# a transient failure (timeout, dropped connection, a restarting server behind
+# a proxy); an unkeyed one never is. The policy of invariant 14, for this hop.
+_RETRY_DELAYS = (1.0, 3.0)
+_RETRY_STATUS = {502, 503, 504}
 
 # Page size the bot asks /entities for. The server clamps to its own ceiling
 # (server.ENTITIES_MAX_PAGE) regardless — this is the readable-in-a-chat number,
@@ -126,6 +136,7 @@ _HELP_TEXT = (
     "/export - send my whole graph back to you as a JSON file\n"
     "/import - how to import contacts, or restore a whole graph from /export\n"
     "/clear - erase everything I remember about you (asks first; no undo)\n"
+    "/deleteaccount - delete your account and all your data (asks first; no undo)\n"
     "/timezone <IANA> - set your timezone (e.g. Asia/Kolkata)"
 )
 
@@ -199,8 +210,7 @@ def _http(method: str, url: str, payload: dict | None = None,
         hdrs.update(headers)
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=90) as r:
-        return json.loads(r.read())
+    return _open(req, timeout=90, retry=IDEMPOTENCY_HEADER in hdrs)
 
 
 def _http_multipart(url: str, fields: dict, files: dict,
@@ -210,8 +220,37 @@ def _http_multipart(url: str, fields: dict, files: dict,
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=body, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=180) as r:
-        return json.loads(r.read())
+    return _open(req, timeout=180, retry=IDEMPOTENCY_HEADER in hdrs)
+
+
+def _open(req: urllib.request.Request, timeout: float, retry: bool) -> dict:
+    """Send once — or, for a keyed (idempotent) request, up to
+    1 + len(_RETRY_DELAYS) times while the failure is transient. The last
+    failure is raised unchanged, so callers render it as before."""
+    delays = _RETRY_DELAYS if retry else ()
+    for attempt in range(len(delays) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:      # before URLError: a subclass
+            if attempt == len(delays) or e.code not in _RETRY_STATUS:
+                raise
+        except (TimeoutError, urllib.error.URLError):
+            if attempt == len(delays):
+                raise
+        time.sleep(delays[attempt])
+    raise AssertionError("unreachable")
+
+
+def _message_key(chat_id: int, msg: dict) -> str | None:
+    """One Telegram message = one request: message_id is unique within its
+    chat, so "<chat_id>:<message_id>" names this message for good."""
+    mid = msg.get("message_id")
+    return None if mid is None else f"{chat_id}:{mid}"
+
+
+def _key_header(key: str | None) -> dict:
+    return {IDEMPOTENCY_HEADER: key} if key else {}
 
 
 def _error_detail(e: urllib.error.HTTPError) -> str:
@@ -325,8 +364,10 @@ class Bot:
         # A sent export waits here (per sender, not per chat — it is that user's
         # graph at stake) until they tap the warning. file_id, name, parked_at.
         self._pending_restore: dict[int, tuple[str, str, float]] = {}
-        # Same idea for /clear: the tap, not the command, is the decision.
-        self._pending_clear: dict[int, float] = {}
+        # Same idea for /clear and /deleteaccount: the tap, not the command, is
+        # the decision. scope ("graph" | "account", the server's ClearIn.scope),
+        # parked_at.
+        self._pending_clear: dict[int, tuple[str, float]] = {}
 
     def internal_headers(self) -> dict:
         """The bot's own credential: proof the caller is this bot."""
@@ -386,11 +427,13 @@ class Bot:
         return _download(f"https://api.telegram.org/file/"
                          f"bot{self.cfg.telegram.bot_token}/{path}")
 
-    def handle_voice(self, file_id: str, filename: str, user_id: int) -> Reply:
+    def handle_voice(self, file_id: str, filename: str, user_id: int,
+                     key: str | None = None) -> Reply:
         audio = self._tg_file(file_id)
         r = _http_multipart(f"{self.api}/notes/audio", {},
                             {"file": (filename, audio, "application/octet-stream")},
-                            headers=self.tenant_headers(user_id))
+                            headers={**self.tenant_headers(user_id),
+                                     **_key_header(key)})
         note = self._render_note(r)
         return Reply(f"🎙 \"{r['transcript']}\"\n{note.text}", note.buttons)
 
@@ -452,10 +495,22 @@ class Bot:
             [[{"text": "♻️ Yes — replace everything", "callback_data": "gi"},
               {"text": "✋ Cancel", "callback_data": "gx"}]])
 
-    def _offer_clear(self, user_id: int) -> Reply:
-        """/clear asks; the tap wipes. The warning has to say what's actually lost
-        — 'are you sure?' is not a warning."""
-        self._pending_clear[user_id] = time.time()
+    def _offer_clear(self, user_id: int, scope: str = "graph") -> Reply:
+        """/clear (and /deleteaccount) asks; the tap wipes. The warning has to
+        say what's actually lost — 'are you sure?' is not a warning."""
+        self._pending_clear[user_id] = (scope, time.time())
+        if scope == "account":
+            return Reply(
+                "🗑 Delete your account?\n\n"
+                "⚠️ This erases your whole graph — every entity, fact, note, "
+                "relationship, photo and contact — and your account itself: your "
+                "settings, your timezone and the link to your Telegram id. "
+                "Reminders stop. It cannot be undone and there is no backup on "
+                "my side.\n\n"
+                "Send /export first if you want a copy. Messaging me again later "
+                "starts a brand-new, empty account.",
+                [[{"text": "🗑 Yes — delete my account", "callback_data": "ci"},
+                  {"text": "✋ Cancel", "callback_data": "cx"}]])
         return Reply(
             "🗑 Delete everything I remember about you?\n\n"
             "⚠️ This erases your whole graph: every entity, fact, note, "
@@ -470,14 +525,20 @@ class Bot:
         """Consumed on the first tap, like a restore: a chip left in the scrollback
         must not wipe a graph the user has since rebuilt."""
         parked = self._pending_clear.pop(user_id, None)
-        if parked is None or time.time() - parked > self.RESTORE_TTL:
-            return ("✋ that isn't open any more — send /clear again if you still "
-                    "want to erase everything.")
-        r = _http("POST", f"{self.api}/clear", {"confirm": CLEAR_CONFIRM},
+        if parked is None or time.time() - parked[1] > self.RESTORE_TTL:
+            return ("✋ that isn't open any more — send /clear (or /deleteaccount) "
+                    "again if you still want to erase everything.")
+        scope = parked[0]
+        r = _http("POST", f"{self.api}/clear",
+                  {"confirm": CLEAR_CONFIRM, "scope": scope},
                   headers=self.tenant_headers(user_id))
         old = r["removed"]
-        return (f"🗑 erased: {old['entity']} entities, {old['fact']} facts, "
-                f"{old['note']} notes. I don't remember anything now — "
+        erased = (f"{old['entity']} entities, {old['fact']} facts, "
+                  f"{old['note']} notes, {old.get('files', 0)} photo file(s)")
+        if scope == "account":
+            return (f"🗑 account deleted — erased {erased}. Nothing of yours is "
+                    "left with me. Goodbye — message me any time to start fresh.")
+        return (f"🗑 erased: {erased}. I don't remember anything now — "
                 "start talking and I'll begin again.")
 
     def _run_restore(self, user_id: int) -> str:
@@ -754,13 +815,16 @@ class Bot:
                 print(f"briefing cycle failed: {e}")
             time.sleep(self.cfg.briefing.poll_seconds)
 
-    def handle(self, chat_id: int, text: str, user_id: int) -> str | None:
+    def handle(self, chat_id: int, text: str, user_id: int,
+               key: str | None = None) -> str | None:
+        """`key` is this message's idempotency key (see _message_key): sent
+        with the calls that may save a note, so a retry never saves it twice."""
         th = self.tenant_headers(user_id)
         try:
             if text.startswith("/note "):     # explicit override: force ingest
                 return self._render_note(
                     _http("POST", f"{self.api}/notes", {"text": text[6:]},
-                          headers=th))
+                          headers={**th, **_key_header(key)}))
             if text.startswith("/answer "):
                 return self.answer(text[8:], user_id)
             if text.startswith("/ask "):
@@ -883,6 +947,8 @@ class Bot:
                         "I'll ask you to confirm before I touch anything.")
             if text.startswith("/clear"):
                 return self._offer_clear(user_id)
+            if text.startswith("/deleteaccount"):
+                return self._offer_clear(user_id, "account")
             if text.startswith("/timezone"):
                 tz = text[len("/timezone"):].strip()
                 if not tz:
@@ -895,7 +961,8 @@ class Bot:
                 return _HELP_TEXT
             # default: the server classifies the intent and routes it. The bot
             # never guesses what plain text meant — it only renders the result.
-            r = _http("POST", f"{self.api}/message", {"text": text}, headers=th)
+            r = _http("POST", f"{self.api}/message", {"text": text},
+                      headers={**th, **_key_header(key)})
             kind = r["intent"]
             if kind == "photo":
                 return self.photo_of(chat_id, r["person"], user_id)
@@ -1053,11 +1120,13 @@ class Bot:
         # the same way handle() renders command errors — otherwise a failed
         # transcription or import reaches the user as a bare "HTTP Error 422".
         # (handle() has its own try/except, so the text path never lands here.)
+        key = _message_key(chat_id, msg)
         try:
             voice = msg.get("voice") or msg.get("audio")
             if voice:
                 ext = ".ogg" if "voice" in msg else ".m4a"
-                return self.handle_voice(voice["file_id"], "audio" + ext, uid)
+                return self.handle_voice(voice["file_id"], "audio" + ext, uid,
+                                         key=key)
             if msg.get("photo"):
                 biggest = max(msg["photo"], key=lambda p: p.get("file_size", 0))
                 return self.handle_photo(biggest["file_id"],
@@ -1071,7 +1140,7 @@ class Bot:
                 return None
             if text.startswith("/photo "):
                 return self.photo_of(chat_id, text[7:], uid)
-            return self.handle(chat_id, text, uid)
+            return self.handle(chat_id, text, uid, key=key)
         except urllib.error.HTTPError as e:
             return _http_error_text(e)
         except urllib.error.URLError:      # HTTPError is a subclass — order matters

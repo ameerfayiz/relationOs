@@ -510,7 +510,8 @@ def test_clear_erases_the_graph_but_keeps_the_tenant_usable():
 
     assert r["removed"] == {"entity": len(before["entities"]),
                             "fact": len(before["facts"]),
-                            "note": len(before["notes"])}
+                            "note": len(before["notes"]),
+                            "files": 0}        # no media store: rows only
     dump = e.export()
     assert dump["facts"] == [] and dump["notes"] == [] and dump["edges"] == []
     # SELF is re-seeded, not left deleted: the user keeps talking to the same bot.
@@ -594,7 +595,7 @@ def test_bot_clear_runs_on_the_tap_and_is_consumed(monkeypatch):
     bot.handle(555, "/clear", user_id=1)
     out = bot.handle_callback({"id": "cq1", "data": "ci", "from": {"id": 1}})
 
-    assert posted["payload"] == {"confirm": tb.CLEAR_CONFIRM}
+    assert posted["payload"] == {"confirm": tb.CLEAR_CONFIRM, "scope": "graph"}
     assert posted["headers"]["X-User-Id"] == "telegram:1"  # the tapper's own graph
     assert "4 entities" in out and "11 facts" in out
     assert "isn't open any more" in bot.handle_callback(

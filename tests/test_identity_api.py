@@ -23,7 +23,7 @@ from relation_os.config import Config, ServerConfig
 from relation_os.engine import EXPORT_FORMAT_VERSION, Engine
 from relation_os.extract import RuleExtractor
 from relation_os.server import create_app
-from tests.conftest import make_engine, v1_database
+from tests.conftest import V1Engine, make_engine, v1_database
 
 TOKEN = "t" * 32
 
@@ -118,7 +118,7 @@ def test_v1_tenants_keep_their_ids_and_gain_the_identity_they_were_addressed_by(
     con, tids = v1_database(path, users=("cli", "111", "222"))
     db.set_tenant_tz(con, tids["111"], "Asia/Kolkata")
     for user, tid in tids.items():
-        Engine(con, RuleExtractor(), tid).ingest(f"person: Arjun; int: {user} pens")
+        V1Engine(con, RuleExtractor(), tid).ingest(f"person: Arjun; int: {user} pens")
     before = {u: _graph(con, t) for u, t in tids.items()}
     con.close()
 

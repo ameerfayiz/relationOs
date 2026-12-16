@@ -291,7 +291,10 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{cmd}: {exc}") from None
     con, embedder = store.con, store.embedder
     tid = db.ensure_tenant(con, db.CLI_IDENTITY)
-    eng = Engine(con, RuleExtractor(), tid, embedder=embedder)
+    # The media store too: `import-graph --replace` sweeps the photo files its
+    # replaced rows named, exactly as the server's restore does.
+    eng = Engine(con, RuleExtractor(), tid, embedder=embedder,
+                 media=cfg_mod.build_media_store(cfg))
     arg = " ".join(rest)
 
     if cmd == "note":

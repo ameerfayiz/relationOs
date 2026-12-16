@@ -11,7 +11,8 @@ import zoneinfo
 from dataclasses import dataclass, field
 
 from . import embed, er
-from .db import EDGE_STATUSES, FACT_STATUSES, now, tenant_self_id, tenant_tz
+from .db import (EDGE_STATUSES, FACT_STATUSES, delete_tenant, now, tenant_self_id,
+                 tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF,
                       Extraction,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
@@ -183,11 +184,29 @@ def _norm_ident(channel: str, value: str) -> str | None:
     return None
 
 
+# The Idempotency-Key a client may send with a note: an opaque request id
+# (the bot uses "<chat_id>:<message_id>"), unique per tenant.
+MAX_CLIENT_KEY = 255
+
+
+def check_client_key(key: str) -> str:
+    """Validate an idempotency key: 1-MAX_CLIENT_KEY printable characters with
+    no surrounding whitespace. One request has one spelling of its key."""
+    if (not isinstance(key, str) or not key or key != key.strip()
+            or not key.isprintable() or len(key) > MAX_CLIENT_KEY):
+        raise ValueError(f"an idempotency key is 1-{MAX_CLIENT_KEY} printable "
+                         f"characters without surrounding spaces")
+    return key
+
+
 class Engine:
     def __init__(self, con: sqlite3.Connection, extractor, tenant_id: int,
-                 embedder=None):
+                 embedder=None, media=None):
         self.con = con
         self.extractor = extractor
+        # Owner of the photo FILES behind media rows (media.MediaStore). None =
+        # no file side (tests, in-memory use): rows only, nothing on disk.
+        self.media = media
         # Embedder is a swappable contract (invariant 6). Defaults to the lexical
         # hashing embedder so tests and offline use stay byte-identical.
         self.embedder = embedder or embed.HashEmbedder()
@@ -357,10 +376,52 @@ class Engine:
         note_vec = self.embedder.embed(transcript)
         return PreparedNote(transcript, ts, ext, vecs, note_vec)
 
-    def _new_note(self, transcript: str, ts: float) -> int:
+    def _new_note(self, transcript: str, ts: float,
+                  client_key: str | None = None) -> int:
+        """The one note INSERT of the write path. A keyed note is unique per
+        tenant (note_client_key), so the database itself refuses a second note
+        for one client request."""
         return self.con.execute(
-            "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
-            (self.tenant_id, transcript, ts)).lastrowid
+            "INSERT INTO note(tenant_id, raw_transcript, created_at, client_key) "
+            "VALUES(?,?,?,?)",
+            (self.tenant_id, transcript, ts, client_key)).lastrowid
+
+    def replay_note(self, client_key: str | None) -> dict | None:
+        """The result of the note an earlier request with this idempotency key
+        wrote, or None (no key, or a request not seen before).
+
+        A note's receipt is a provenance read (note_writeset), so a retry is
+        answered from the note's CURRENT state rather than a stored response: a
+        note parked on a question still pending replays that question (same
+        reference id — no second pending row); one answered since replays what
+        it saved. What a replay cannot recover: the declared aliases (the alias
+        table keeps no note provenance) and the ask's render-only context
+        (suspected_new/conflict, never persisted — the question itself and its
+        candidates are). One index search on note_client_key."""
+        if client_key is None:
+            return None
+        row = self.con.execute(
+            "SELECT id, raw_transcript FROM note WHERE tenant_id=? AND client_key=?",
+            (self.tenant_id, client_key)).fetchone()
+        if row is None:
+            return None
+        nid = row["id"]
+        ref = self.con.execute(
+            "SELECT id, reference, kind, candidate_ids FROM pending_reference "
+            "WHERE note_id=? AND tenant_id=? AND status='pending' "
+            "ORDER BY id DESC LIMIT 1", (nid, self.tenant_id)).fetchone()
+        pending = None
+        if ref is not None:
+            pronoun = is_pronoun_mention(ref["reference"])
+            pending = PendingReference(
+                ref["id"], nid, ref["reference"], json.loads(ref["candidate_ids"]),
+                ref["kind"], pronoun=pronoun,
+                # the same rule the ask was built with: a role phrase or a
+                # pronoun can only mean someone the graph already holds
+                allow_new=not (pronoun or self._is_role_reference(ref["reference"])))
+        return {"note_id": nid, "pending_confirms": [], "pending_reference": pending,
+                "applied_aliases": [], "replayed": True,
+                "transcript": row["raw_transcript"]}
 
     def ingest(self, transcript: str, auto_confirm: bool = True,
                note_id: int | None = None, extraction: Extraction | None = None,
@@ -1180,16 +1241,25 @@ class Engine:
                                 conflict=a.conflict, pronoun=a.pronoun)
 
     def defer_or_ingest(self, transcript: str,
-                        prepared: PreparedNote | None = None) -> dict:
+                        prepared: PreparedNote | None = None,
+                        client_key: str | None = None) -> dict:
         """Hold a note only when an existing-reference choice is required.
 
         `prepared` (from prepare_note, computed outside the lock) supplies the
-        extraction + fact vectors so this method does zero network I/O."""
+        extraction + fact vectors so this method does zero network I/O.
+
+        `client_key` (the request's Idempotency-Key) makes the write happen at
+        most once: when a note already carries it — an earlier attempt that
+        finished while this one was extracting — this returns that note's
+        replay and writes nothing."""
+        replay = self.replay_note(client_key)
+        if replay is not None:
+            return replay
         prepared = prepared if prepared is not None else self.prepare_note(transcript)
         ts = prepared.ts
         a = self._analyze_references(transcript, {}, ts, ext=prepared.extraction,
                                      note_vec=prepared.note_vec)
-        note_id = self._new_note(transcript, ts)
+        note_id = self._new_note(transcript, ts, client_key)
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
                     "pending_reference": self._park(note_id, a, ts),
@@ -2079,7 +2149,7 @@ class Engine:
         The caller owns the transaction and must have deferred FK checks — this
         is one half of a destructive operation, never a complete one: it leaves
         the tenant without the SELF node invariant 10 requires, and the FTS index
-        stale. Use `clear()` or `import_graph()`, which finish the job.
+        stale. Only `_rewrite_tenant` calls it, which finishes the job.
         """
         removed = {t: self.con.execute(
             f"SELECT COUNT(*) FROM {t} WHERE tenant_id=?",
@@ -2107,19 +2177,62 @@ class Engine:
         data) and its reserved SELF node, re-seeded empty. The user keeps talking
         to the same bot; it just no longer remembers anything.
         """
+        removed, _ = self._rewrite_tenant(self._ensure_self)
+        self.self_id = tenant_self_id(self.con, self.tenant_id)  # SELF was re-seeded
+        return {"removed": removed}
+
+    def delete_account(self) -> dict:
+        """Erase this tenant entirely — the right to be forgotten, where `clear`
+        only forgets the graph: every graph row, the tenant itself (with its
+        timezone) and every identity that reached it, then its photo files.
+        Irreversible, so every caller confirms first.
+
+        Nothing can be left pointing at the deleted tenant: foreign keys are
+        checked at COMMIT, so a tenant-scoped table missing from `_WIPE_ORDER`
+        fails the whole erasure (rolled back, nothing deleted) rather than
+        orphaning rows. The next request from the same identity provisions a
+        brand-new, empty tenant. This Engine is unusable afterwards."""
+        removed, _ = self._rewrite_tenant(
+            lambda: delete_tenant(self.con, self.tenant_id))
+        self.self_id = None
+        return {"removed": removed}
+
+    def _rewrite_tenant(self, then):
+        """THE wholesale-rewrite path (clear, restore, account deletion): wipe
+        every graph row, run `then` (re-seed SELF / restore a dump / delete the
+        tenant) in the same transaction, rebuild the FTS index, commit — then
+        delete the photo files no row names any more. Returns (removed counts
+        incl. files, then's result).
+
+        Deferring FK checks to COMMIT is what makes a whole-tenant wipe legal:
+        fact.supersedes_fact_id and every source_note_id point inside the set
+        being deleted, so row-at-a-time enforcement would reject the deletes.
+        SQLite resets this pragma at COMMIT/ROLLBACK. The FTS index is
+        external-content with an insert trigger only, so a delete leaves it
+        stale and SQLite reuses the freed rowids — a stale entry would then
+        match a brand-new fact; hence the rebuild."""
         con = self.con
         con.commit()                    # start from a clean transaction boundary
         con.execute("PRAGMA defer_foreign_keys=ON")
         try:
             removed = self._wipe_tenant()
-            self._ensure_self()
+            result = then()
             con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
             con.commit()
         except Exception:
             con.rollback()
             raise
-        self.self_id = tenant_self_id(con, self.tenant_id)   # SELF was re-seeded
-        return {"removed": removed}
+        # Files go only after the rows are committed (see media.py).
+        removed["files"] = self._sweep_media()
+        return removed, result
+
+    def _sweep_media(self) -> int:
+        """Delete this tenant's photo files that no media row names any more."""
+        if self.media is None:
+            return 0
+        keep = [r[0] for r in self.con.execute(
+            "SELECT local_path FROM media WHERE tenant_id=?", (self.tenant_id,))]
+        return self.media.sweep(self.tenant_id, keep)
 
     def prepare_import(self, payload: dict) -> PreparedImport:
         """Validate an export dump and embed every fact — NO DB access, so the
@@ -2165,25 +2278,13 @@ class Engine:
         payload, vecs = prepared.payload, prepared.fact_vecs
         if len(vecs) != len(payload["facts"]):
             raise ValueError("prepared vectors do not match the dump's facts")
-        con, ts = self.con, now()
-        con.commit()                    # start from a clean transaction boundary
-        # Deferring FK checks to COMMIT is what makes a whole-tenant wipe legal:
-        # fact.supersedes_fact_id and every source_note_id point inside the set
-        # being deleted, so row-at-a-time enforcement would reject the deletes.
-        # SQLite resets this pragma at COMMIT/ROLLBACK.
-        con.execute("PRAGMA defer_foreign_keys=ON")
-        try:
-            removed = self._wipe_tenant()
-            counts = self._restore(payload, vecs, ts)
-            # The FTS index is external-content with an insert trigger only, so a
-            # delete leaves it stale and SQLite reuses the freed rowids — a stale
-            # entry would then match a brand-new fact. Rebuild from the fact table.
-            con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
-        self.self_id = tenant_self_id(con, self.tenant_id)   # SELF was re-inserted
+        ts = now()
+        # A restored media row keeps its photo only when it names one of this
+        # tenant's own files (restoring your own export); every other file of
+        # the tenant's is swept with the rows it belonged to.
+        removed, counts = self._rewrite_tenant(
+            lambda: self._restore(payload, vecs, ts))
+        self.self_id = tenant_self_id(self.con, self.tenant_id)  # SELF re-inserted
         return {"restored": counts, "removed": removed,
                 "source_tenant": payload.get("tenant_id"),
                 "exported_at": payload.get("exported_at")}
