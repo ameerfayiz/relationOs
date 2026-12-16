@@ -1373,6 +1373,13 @@ class Bot:
         allowed = set(self.cfg.telegram.allowed_user_ids)
         print("bot up; allowed users: "
               + ("ALL" if not allowed else str(sorted(allowed))))
+        menu = self.cfg.telegram.menu_button()   # a bad URL fails the start
+        if menu is not None:
+            try:
+                _http("POST", f"{self.tg}/setChatMenuButton", {"menu_button": menu})
+                print(f"mini app: {self.cfg.telegram.webapp_url}")
+            except Exception as exc:              # the chat works without it
+                print(f"could not set the Mini App menu button: {exc}")
         if self.cfg.briefing.enabled:
             threading.Thread(target=self._briefing_loop, daemon=True).start()
             print(f"proactive briefings on (every {self.cfg.briefing.poll_seconds}s, "

@@ -45,6 +45,8 @@ telegram:
   allowed_user_ids: []    # Telegram numeric user ids; empty = allow everyone (each gets own graph)
   server_url: http://127.0.0.1:8321
   poll_timeout: 30
+  webapp_url: ""          # the Mini App: https://<your host>/app/ (the server serves it);
+                          # "" = no menu button. Needs bot_token on the SERVER too
 
 briefing:
   enabled: false          # proactive push of upcoming dated facts/loops — to

@@ -319,15 +319,13 @@ class Synthesizer:
             return ""
         ph = ",".join("?" * len(pids))
         tid = self.eng.tenant_id
+        held, args = self.eng.facts_held(pids, col="fact.id")
         note_ids = {
             r["source_note_id"]
             for r in self.eng.con.execute(
-                f"SELECT source_note_id FROM fact "
-                f"WHERE tenant_id=? AND (entity_id IN ({ph}) OR EXISTS ("
-                f"SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=fact.tenant_id "
-                f"AND fp.fact_id=fact.id AND fp.entity_id IN ({ph}))) "
+                f"SELECT source_note_id FROM fact WHERE tenant_id=? AND {held} "
                 f"AND status='active' AND source_note_id IS NOT NULL",
-                (tid, *pids, *pids))
+                (tid, *args))
         }
         note_ids |= {
             r["source_note_id"]

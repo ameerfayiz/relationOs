@@ -113,6 +113,19 @@ class TelegramConfig:
     allowed_user_ids: list[int] = field(default_factory=list)
     server_url: str = "http://127.0.0.1:8321"
     poll_timeout: int = 30
+    webapp_url: str = ""            # the Mini App page (https://<host>/app/); "" = none
+
+    def menu_button(self) -> dict | None:
+        """The bot's chat menu button opening the Mini App, or None when no
+        page is configured. Telegram opens only https pages, so any other URL
+        fails the start instead of a button that silently does nothing."""
+        if not self.webapp_url:
+            return None
+        if not self.webapp_url.startswith("https://"):
+            raise ConfigError("telegram.webapp_url must be an https:// URL "
+                              "(Telegram opens Mini Apps over https only)")
+        return {"type": "web_app", "text": "Open",
+                "web_app": {"url": self.webapp_url}}
 
 
 @dataclass

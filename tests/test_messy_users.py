@@ -1841,7 +1841,7 @@ def test_the_bot_acks_what_it_sent_and_not_what_failed(tmp_path, monkeypatch):
     monkeypatch.setattr(type(bot), "send", send)
     assert bot.push_due_briefings(7) == 1                 # Arjun went, Meera failed
     h = {"X-User-Id": "telegram:7"}
-    rows = c.app.state.make_engine(h["X-User-Id"], None).con.execute(
+    rows = c.app.state.make_engine(h["X-User-Id"]).con.execute(
         "SELECT f.text, n.delivered_at IS NOT NULL FROM notification_log n "
         "JOIN fact f ON f.id=n.fact_id ORDER BY f.text").fetchall()
     assert [tuple(r) for r in rows] == [("exam", 0), ("surgery", 1)]
@@ -3035,3 +3035,298 @@ def test_the_circle_and_meeting_reads_are_index_searches():
             continue
         plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
         assert "SCAN" not in plan, (sql, plan)
+
+
+# ============ persona 15: the screen user ======================================
+# Opens the Mini App from the bot's menu button: browses people, searches a
+# 2k-name contact book by a fragment of a name, scrolls a long timeline while
+# the bot keeps saving notes, answers the questions that scrolled away in the
+# chat — and is sometimes not who they claim to be. What used to go wrong (or
+# could not be done):
+#   * there was no screen at all; a question chip that scrolled away was lost
+#   * a person's card and briefing walked EVERY active fact of the tenant
+#   * the facts list had no pages: a long history was one response
+
+import json as _json  # noqa: E402
+import time as _time  # noqa: E402
+import urllib.parse as _up  # noqa: E402
+
+from relation_os import miniapp  # noqa: E402
+from relation_os.config import ConfigError, TelegramConfig  # noqa: E402
+
+_BOT = "4242:SCREEN-test"
+_TOKEN = "t" * 24
+
+
+def _screen(tmp_path, bot_token=_BOT):
+    return TestClient(create_app(Config(
+        db_path=str(tmp_path / "t.db"), server=ServerConfig(internal_token=_TOKEN),
+        telegram=TelegramConfig(bot_token=bot_token),
+        briefing=BriefingConfig(hour=0, quiet_start=0, quiet_end=0))),
+        raise_server_exceptions=False)
+
+
+def _tma(uid=7, token=_BOT, age=0):
+    fields = {"auth_date": str(int(_time.time() - age)),
+              "user": _json.dumps({"id": uid, "first_name": "Ann"})}
+    fields["hash"] = miniapp.sign(fields, token)
+    return {"Authorization": "tma " + _up.urlencode(fields)}
+
+
+def _bot_h(uid=7):
+    return {"X-Internal-Token": _TOKEN, "X-User-Id": f"telegram:{uid}"}
+
+
+def _tenants(c):
+    return c.app.state.make_engine("cli:local").con.execute(
+        "SELECT count(*) FROM tenant").fetchone()[0]
+
+
+def test_the_chat_and_the_screen_open_one_graph(tmp_path):
+    c = _screen(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Arjun Rao; hea: knee surgery"},
+           headers=_bot_h())
+    listed = c.get("/v1/entities", headers=_tma(7)).json()["entities"]
+    assert [e["canonical_name"] for e in listed] == ["Arjun Rao"]
+    assert c.get("/v1/entities", headers=_tma(8)).json()["entities"] == []
+
+
+@pytest.mark.parametrize("extra", [{"X-User-Id": "telegram:8"},
+                                   {"X-Internal-Token": _TOKEN}])
+def test_a_page_cannot_claim_another_user_or_borrow_the_bots_token(tmp_path, extra):
+    c = _screen(tmp_path)
+    r = c.get("/v1/entities", headers={**_tma(7), **extra})
+    assert r.status_code == 400 and "carries its own identity" in r.json()["detail"]
+
+
+def test_a_page_never_reaches_the_bot_only_roster(tmp_path):
+    c = _screen(tmp_path)
+    assert c.get("/v1/tenants/push-roster?provider=telegram",
+                 headers=_tma(7)).status_code == 401
+    assert c.get("/v1/tenants/push-roster?provider=telegram",
+                 headers={"X-Internal-Token": _TOKEN}).status_code == 200
+
+
+@pytest.mark.parametrize("headers,why", [
+    (_tma(7, age=miniapp.INIT_DATA_MAX_AGE_S + 60), "expired"),
+    (_tma(7, token="1:SOMEONE-ELSES-BOT"), "signature"),
+    ({"Authorization": "tma "}, "missing"),
+    ({"Authorization": "Bearer abc"}, "unsupported"),
+    ({}, "internal token"),
+])
+def test_a_forged_or_stale_page_is_refused_and_provisions_nobody(tmp_path,
+                                                                 headers, why):
+    c = _screen(tmp_path)
+    before = _tenants(c)
+    r = c.post("/v1/message", json={"text": "person: Arjun; int: chess"},
+               headers=headers)
+    assert r.status_code == 401 and why in r.json()["detail"]
+    assert _tenants(c) == before
+
+
+def test_without_a_bot_token_the_server_takes_no_page(tmp_path):
+    c = _screen(tmp_path, bot_token="")
+    r = c.get("/v1/entities", headers=_tma(7, token=""))
+    assert r.status_code == 401 and "not configured" in r.json()["detail"]
+
+
+def test_search_finds_a_name_behind_its_label_in_any_script(tmp_path):
+    c = _screen(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    e.import_contacts([{"name": n, "contacts": []} for n in (
+        "Ma Clg Keerthana", "Arjun Rao", "Arjun Menon", "Ravi", "ശ്രീധർ")])
+    find = lambda q: sorted(x["canonical_name"] for x in c.get(  # noqa: E731
+        "/v1/entities", params={"q": q}, headers=_tma(7)).json()["entities"])
+    assert find("keer") == ["Ma Clg Keerthana"]
+    assert find("ARJ") == ["Arjun Menon", "Arjun Rao"]
+    assert find("ar ra") == ["Arjun Rao"]              # every token must match
+    assert find("ശ്രീ") == ["ശ്രീധർ"]
+    assert find("zz") == [] and find("!!") == []
+
+
+def test_search_and_the_views_are_index_searches():
+    e = make_engine("alice")
+    e.import_contacts([{"name": f"Person {i}", "contacts": []} for i in range(30)])
+    traced = []
+    e.con.set_trace_callback(traced.append)
+    e.list_entities(q="pers")
+    e.list_entities(view="recent")
+    e.list_entities(view="overdue")
+    e.con.set_trace_callback(None)
+    for sql in traced:
+        if sql.lstrip().upper().startswith("SELECT"):
+            plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+            assert "SCAN" not in plan.replace("SCAN CONSTANT", ""), (sql, plan)
+
+
+def test_a_person_page_reads_their_facts_not_the_whole_graph():
+    """The card, the briefing and person-scoped retrieval used to walk every
+    active fact of the tenant (`entity_id=? OR EXISTS(...)`) — one person's
+    page cost the graph. Now two index searches."""
+    e = make_engine("alice")
+    e.ingest("person: Arjun; hea: knee; int: chess")
+    e.ingest("person: Meera; int: pens | with: Arjun")
+    arjun = _pid(e, "Arjun")
+    traced = []
+    e.con.set_trace_callback(traced.append)
+    e.briefing_by_id(arjun)
+    e.active_facts(arjun)
+    e.ask("chess", entity_id=arjun)
+    e.facts_in_window("2026-01-01", "2026-12-31", entity_ids=[arjun])
+    e.con.set_trace_callback(None)
+    walks = []
+    for sql in traced:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
+        walks += [p for p in plan
+                  if p.endswith("USING INDEX fact_tenant (tenant_id=? AND status=?)")]
+    assert walks == []
+    assert {r["text"] for r in e.active_facts(arjun)} == {"knee", "chess", "pens"}
+
+
+def test_a_long_timeline_pages_by_keyset_while_notes_keep_arriving(tmp_path):
+    c = _screen(tmp_path)
+    for i in range(5):
+        c.post("/v1/notes", json={"text": f"person: Arjun; int: hobby {i}"},
+               headers=_bot_h())
+    pid = c.get("/v1/facts?person=Arjun", headers=_tma()).json()["entity_id"]
+    seen, before = [], None
+    while True:
+        q = f"/v1/facts?entity_id={pid}&limit=2" + (f"&before={before}" if before else "")
+        page = c.get(q, headers=_tma()).json()
+        seen += [f["text"] for f in page["facts"]]
+        if len(seen) == 2:          # the bot saves another note mid-scroll
+            c.post("/v1/notes", json={"text": "person: Arjun; int: late"},
+                   headers=_bot_h())
+        before = page["next_before"]
+        if before is None:
+            break
+    assert seen == [f"hobby {i}" for i in (4, 3, 2, 1, 0)]  # no repeat, no gap
+    assert c.get(f"/v1/facts?entity_id={pid}&limit=1000",
+                 headers=_tma()).json()["next_before"] is None   # clamped, still whole
+
+
+def test_the_card_is_the_whole_person_and_only_yours(tmp_path):
+    c = _screen(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery; "
+                                      "contact: phone +91 98450 12345; gift: pen"},
+           headers=_bot_h())
+    c.post("/v1/circles/tag", json={"members": ["Arjun"], "circle": "college"},
+           headers=_bot_h())
+    college = c.get("/v1/facts?person=college&kind=group", headers=_tma()).json()
+    c.put(f"/v1/entities/{college['entity_id']}/cadence", json={"every_days": 60},
+          headers=_tma())
+    card = c.get("/v1/facts?person=Arjun", headers=_tma()).json()
+    assert (card["name"], card["kind"], card["rhythm"]) == (
+        "Arjun", "person", {"every_days": 60, "phrase": "every 2 months",
+                            "circle": "college"})
+    assert card["contacts"] == [{"channel": "phone", "value": "+91 98450 12345"}]
+    assert [g["item"] for g in card["gifts"]] == ["pen"]
+    assert card["briefing"] == [f["fact_id"] for f in card["facts"]]
+    assert c.get(f"/v1/facts?entity_id={card['entity_id']}",
+                 headers=_tma(8)).status_code == 404            # another user
+    members = c.get(f"/v1/entities?circle={college['entity_id']}",
+                    headers=_tma()).json()
+    assert [m["canonical_name"] for m in members["entities"]] == ["Arjun"]
+    assert c.get(f"/v1/entities?circle={card['entity_id']}",
+                 headers=_tma()).status_code == 404             # not a circle
+    assert c.get("/v1/entities?view=sideways", headers=_tma()).status_code == 422
+
+
+def test_the_people_views_show_who_you_talk_to_and_who_you_let_slip(tmp_path):
+    c = _screen(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Ravi; int: chess"}, headers=_bot_h())
+    for name, ago in (("Arjun", 3), ("Meera", 1), ("Sahal", 40)):
+        c.post("/v1/notes", json={"text": f"person: {name}; int: x"},
+               headers=_bot_h())
+        pid = c.get(f"/v1/facts?person={name}", headers=_tma()).json()["entity_id"]
+        c.post(f"/v1/entities/{pid}/touch", json={"channel": "call",
+                                                  "date": _day(-ago)},
+               headers=_tma())
+        if name == "Sahal":
+            c.put(f"/v1/entities/{pid}/cadence", json={"every_days": 30},
+                  headers=_tma())
+    recent = c.get("/v1/entities?view=recent", headers=_tma()).json()
+    assert [e["canonical_name"] for e in recent["entities"]] == [
+        "Meera", "Arjun", "Sahal"]                            # Ravi: never touched
+    assert recent["entities"][0]["last_touch"]["ago"] == "yesterday"
+    overdue = c.get("/v1/entities?view=overdue", headers=_tma()).json()["entities"]
+    assert [(e["canonical_name"], e["overdue_days"]) for e in overdue] == [
+        ("Sahal", 10)]
+
+
+def test_a_question_that_scrolled_away_is_still_answerable(tmp_path):
+    c = _screen(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee"}, headers=_bot_h())
+    r = c.post("/v1/notes", json={"text": "person: another Arjun; int: pens"},
+               headers=_bot_h()).json()
+    c.post(f"/v1/references/{r['pending_references'][0]['id']}/select",
+           json={"candidate_id": None}, headers=_bot_h())
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=_bot_h())
+    [ref] = c.get("/v1/references", headers=_tma()).json()["references"]
+    assert (ref["reference"], ref["transcript"], ref["allow_new"],
+            len(ref["candidates"])) == ("Arjun", "person: Arjun; int: chess",
+                                        True, 2)
+    out = c.post(f"/v1/references/{ref['id']}/select",
+                 json={"candidate_id": ref["candidates"][0]["id"]},
+                 headers=_tma()).json()
+    assert [f["text"] for f in out["facts"]] == ["chess"]
+    assert c.get("/v1/references", headers=_tma()).json()["references"] == []
+
+
+def test_the_page_is_served_locked_down(tmp_path):
+    c = _screen(tmp_path)
+    page = c.get("/app/")
+    csp = page.headers["content-security-policy"]
+    assert page.status_code == 200 and "default-src 'none'" in csp
+    assert "script-src 'self' https://telegram.org;" in csp      # no inline script
+    assert "connect-src 'self';" in csp
+    assert page.headers["x-content-type-options"] == "nosniff"
+    for name in ("app.js", "app.css"):
+        r = c.get(f"/app/{name}")
+        assert r.status_code == 200 and r.headers["content-security-policy"] == csp
+    import re as _re
+    scripts = _re.findall(r"<script\b[^>]*>", page.text)
+    assert scripts and all("src=" in s for s in scripts)          # none inline
+    js = c.get("/app/app.js").text
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+                 "eval(", "new Function"):
+        assert sink not in js, sink                               # text only
+
+
+def test_the_bot_opens_the_page_from_its_menu(monkeypatch):
+    from relation_os import telegram_bot as tb
+    assert TelegramConfig().menu_button() is None
+    with pytest.raises(ConfigError, match="https"):
+        TelegramConfig(webapp_url="http://host/app/").menu_button()
+    calls = []
+
+    def http(method, url, payload=None, headers=None):
+        calls.append((url.rsplit("/", 1)[-1].split("?")[0], payload))
+        if "getUpdates" in url:
+            raise KeyboardInterrupt            # stop the poll loop
+        return {"ok": True}
+    monkeypatch.setattr(tb, "_http", http)
+    bot = tb.Bot(Config(server=ServerConfig(), telegram=TelegramConfig(
+        bot_token="1:x", webapp_url="https://crm.example/app/")))
+    with pytest.raises(KeyboardInterrupt):
+        bot.run()
+    assert calls[0] == ("setChatMenuButton", {"menu_button": {
+        "type": "web_app", "text": "Open",
+        "web_app": {"url": "https://crm.example/app/"}}})
+
+
+def test_a_call_logged_today_is_not_announced_as_coming_up(tmp_path):
+    """Seen on the Mini App's Today screen: the call logged that morning came
+    back as "Arjun — coming up · called" (a touch is dated the day it
+    happened, so the dated digest took it for an event). The bot pushed it
+    the same way."""
+    c = _screen(tmp_path)
+    c.post("/v1/notes", json={"text": f"person: Arjun; evt: review @{_day(1)}"},
+           headers=_bot_h())
+    pid = c.get("/v1/facts?person=Arjun", headers=_tma()).json()["entity_id"]
+    c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"}, headers=_tma())
+    due = c.get("/v1/due-briefings", headers=_tma()).json()["due"]
+    assert [(d["reason"], [f["text"] for f in d["briefing"]]) for d in due] == [
+        ("date", ["review"])]

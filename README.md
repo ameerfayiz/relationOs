@@ -85,6 +85,29 @@ commands work on the local `cli` tenant of the configured database; Telegram
 users' graphs are reached through the API, which is the only process that
 writes the file while it runs.
 
+## The Mini App (a screen inside Telegram)
+
+The server also serves a small web app at `/app/`: **Today** (what is due, with
+the same buttons as a push), **People** (search by any part of a name, "talked
+recently", "overdue", circles), a **Person** page (top of mind, rhythm, last
+touch, contact details, gifts, connections, the full timeline, with forget,
+done and "different person?" on every fact), **Review** (every "which Arjun
+did you mean?" still waiting, including the ones that scrolled away in the
+chat) and **Note**. It opens from the bot's menu button and reads the same
+graph the chat writes.
+
+1. Put the server behind HTTPS (Telegram opens Mini Apps over https only), so
+   `https://<your host>/app/` reaches it.
+2. In `config.yaml`, set `telegram.webapp_url: https://<your host>/app/`, and
+   make sure the **server's** config has `telegram.bot_token` too: the page
+   proves who it is with Telegram's signed `initData`, which only the bot token
+   verifies. The page never sees the internal token.
+3. Restart the bot; it sets the menu button on start.
+
+For development without Telegram, run the server with
+`allow_unauthenticated: true` on loopback and open
+`http://127.0.0.1:8321/app/?user=<your telegram id>`.
+
 ## Backups and upgrades
 
 ```bash

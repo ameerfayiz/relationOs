@@ -441,6 +441,34 @@ This is the playbook's "ask about the surgery" moment, made proactive.
 
 ## Phase 3 — A screen: Telegram Mini App (~1–1.5 weeks)
 
+**Status: done** (no migration). Built as designed below, with these
+deviations:
+- **One credential seam**, not a second check: every tenant route now takes a
+  verified caller (`_caller`), which accepts either the bot's credential or
+  `tma <initData>`, never both. A forged or stale page is refused before the
+  lock and provisions nobody. The server needs `telegram.bot_token` to verify.
+- **No `GET /entities/{id}` aggregate.** The existing person card
+  (`/facts?entity_id=`) was extended instead: keyset paging (`limit`,
+  `before`, `next_before`) plus `Engine.card` (rhythm in force, top-3
+  briefing, contacts, gifts). Connections come from the existing
+  `/graph?entity_id=`; the page calls both at once.
+- **`view=` instead of `sort=`**: `recent` and `overdue` are bounded lists
+  (people touched this year; people past their rhythm), not reorderings of
+  the whole book, so they stay cheap at 10k people.
+- **Search is per token**, on `alias_token(tenant_id, token)`, not a prefix of
+  the whole alias: "keer" finds "Ma Clg Keerthana", which a whole-name prefix
+  never would.
+- **A real scale bug this found:** six readers spelled "facts this person
+  holds" as `entity_id=? OR EXISTS(...)`, which walked every active fact of
+  the tenant. They now share `Engine.facts_held` (two index searches).
+- **A real push bug the screen showed:** a call logged today appeared in the
+  dated digest as "coming up". `_due_dated` now skips interactions.
+- **Three files** (`index.html`, `app.js`, `app.css`), not one, so the CSP can
+  forbid inline script. The page is served same-origin, so no CORS is needed
+  at all.
+- **Review** lists `GET /references` (new, read-only) and answers through the
+  existing select endpoint. The deferred `needs_review` table stays deferred.
+
 **Why a Mini App, not a web dashboard or the native app first:**
 - Same identity: a Mini App user's Telegram `user.id` is the `telegram:<id>`
   identity the bot already uses (invariant 15), so there is no new login
