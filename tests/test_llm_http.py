@@ -40,28 +40,43 @@ def test_llm_sends_user_agent(monkeypatch):
     assert seen["req"].get_header("User-agent") == llm.USER_AGENT
 
 
-def test_gemini_stream_generate_content_request(monkeypatch):
-    """Gemini uses the Generative Language REST payload and config key query."""
+def test_gemini_speaks_the_openai_shape_with_a_bearer_key(monkeypatch):
+    """Gemini goes through its OpenAI-compatible endpoint: the key travels as a
+    Bearer header, never in the URL (proxies and servers log URLs), and
+    thinking stays at the minimal level the native call used."""
     seen = capture(monkeypatch, {
-        "candidates": [{"content": {"parts": [{"text": "gemini answer"}]}}],
-    })
+        "choices": [{"message": {"content": "gemini answer"}}]})
 
-    result = LLMClient(provider="gemini", api_key="key with space").complete(
+    result = LLMClient(provider="gemini", api_key="secret-key").complete(
         "hello Gemini", max_tokens=123, temperature=0.1)
 
     req = seen["req"]
     payload = json.loads(req.data)
     assert result == "gemini answer"
     assert req.full_url == (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-flash-lite-latest:streamGenerateContent?key=key%20with%20space")
-    assert payload["contents"] == [{
-        "role": "user", "parts": [{"text": "hello Gemini"}],
-    }]
-    assert payload["generationConfig"]["thinkingConfig"] == {
-        "thinkingLevel": "MINIMAL",
-    }
-    assert payload["generationConfig"]["maxOutputTokens"] == 123
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+    assert "secret-key" not in req.full_url
+    assert req.get_header("Authorization") == "Bearer secret-key"
+    assert payload == {
+        "model": "gemini-flash-lite-latest", "max_completion_tokens": 123,
+        "temperature": 0.1, "reasoning_effort": "minimal",
+        "messages": [{"role": "user", "content": "hello Gemini"}]}
+
+
+def test_groq_request_carries_no_gemini_fields(monkeypatch):
+    seen = capture(monkeypatch, {"choices": [{"message": {"content": "ok"}}]})
+    LLMClient(provider="groq", api_key="k").complete("hi")
+    assert seen["req"].full_url == "https://api.groq.com/openai/v1/chat/completions"
+    assert "reasoning_effort" not in json.loads(seen["req"].data)
+
+
+@pytest.mark.parametrize("provider", ["gemini", "groq"])
+def test_an_unset_key_sends_no_authorization_header(monkeypatch, provider):
+    """Like Anthropic's x-api-key: no key, no header — never `Bearer ` with
+    nothing after it (a credential-injecting proxy supplies the real one)."""
+    seen = capture(monkeypatch, {"choices": [{"message": {"content": "ok"}}]})
+    LLMClient(provider=provider).complete("hi")
+    assert seen["req"].get_header("Authorization") is None
 
 
 def test_stt_sends_user_agent(monkeypatch):

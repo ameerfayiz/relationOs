@@ -2,6 +2,8 @@
 backfill, config wiring, the Gemini adapter, and the 'ask anything' acceptance
 probe. The hashing default keeps every other test byte-identical."""
 import json
+
+import pytest
 import re
 
 from fastapi.testclient import TestClient
@@ -104,16 +106,54 @@ def test_gemini_embedder_requests_and_normalizes(monkeypatch):
     captured = {}
 
     def fake_post(url, body, headers):
-        captured["url"] = url
+        captured["url"], captured["headers"] = url, headers
         captured["body"] = json.loads(body)
-        return {"embedding": {"values": [3.0, 4.0] + [0.0] * (db.EMBED_DIM - 2)}}
+        # the real response omits a zero index (proto3 default elision)
+        return {"data": [{"embedding": [3.0, 4.0] + [0.0] * (db.EMBED_DIM - 2)}]}
 
     monkeypatch.setattr(llm, "post", fake_post)
     v = GeminiEmbedder(api_key="k").embed("hello")
-    assert "embedContent" in captured["url"]
-    assert captured["body"]["outputDimensionality"] == db.EMBED_DIM
+    assert captured["url"] == (
+        "https://generativelanguage.googleapis.com/v1beta/openai/embeddings")
+    assert captured["headers"]["Authorization"] == "Bearer k"
+    assert captured["body"] == {"model": "gemini-embedding-001",
+                                "input": ["hello"], "dimensions": db.EMBED_DIM}
     # (3,4,0...) L2-normalizes to (0.6, 0.8, 0...)
     assert abs(v[0] - 0.6) < 1e-6 and abs(v[1] - 0.8) < 1e-6
+
+
+def test_gemini_embedder_batches_and_orders_by_index(monkeypatch):
+    """A re-embed of N facts is ceil(N/BATCH) requests, not N; vectors are
+    matched to texts by `index` (absent = 0), not by response order."""
+    import relation_os.llm as llm
+    calls = []
+
+    def fake_post(url, body, headers):
+        texts = json.loads(body)["input"]
+        calls.append(len(texts))
+        rows = []
+        for i, t in enumerate(texts):
+            vec = [0.0] * db.EMBED_DIM
+            vec[int(t) % db.EMBED_DIM] = 1.0
+            rows.append({"embedding": vec} if i == 0
+                        else {"index": i, "embedding": vec})
+        return {"data": rows[::-1]}                # out of order on purpose
+
+    monkeypatch.setattr(llm, "post", fake_post)
+    texts = [str(n) for n in range(250)]
+    vecs = GeminiEmbedder(api_key="k").embed_batch(texts)
+    assert calls == [100, 100, 50]
+    assert all(v[int(t) % db.EMBED_DIM] == 1.0 for t, v in zip(texts, vecs))
+
+
+def test_gemini_embedder_refuses_a_short_answer(monkeypatch):
+    """A response with fewer vectors than texts must fail loudly: zipping it
+    would silently give facts their neighbours' vectors."""
+    import relation_os.llm as llm
+    monkeypatch.setattr(llm, "post", lambda url, body, headers: {
+        "data": [{"embedding": [1.0] + [0.0] * (db.EMBED_DIM - 1)}]})
+    with pytest.raises(ValueError):
+        GeminiEmbedder(api_key="k").embed_batch(["a", "b"])
 
 
 # ---- the "ask anything" acceptance probe (audit failure) ----

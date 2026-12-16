@@ -9,7 +9,6 @@ import json
 import re
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 DEFAULT_MODEL = {
@@ -20,6 +19,16 @@ DEFAULT_MODEL = {
 # Groq sits behind Cloudflare, which blocks urllib's default UA with a bare
 # "error code: 1010" 403. Any identifiable UA gets through.
 USER_AGENT = "relation_os/1.0"
+# Providers spoken through the OpenAI chat-completions shape: base URL + the
+# provider's extra request fields. The key always travels as a Bearer header,
+# never in a URL (URLs are logged by every proxy on the way). Gemini's thinking
+# stays at "minimal": this is structured extraction, not reasoning, and thinking
+# tokens are billed against the same max_completion_tokens budget.
+GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+OPENAI_COMPAT = {
+    "groq": ("https://api.groq.com/openai/v1", {}),
+    "gemini": (GEMINI_OPENAI_BASE, {"reasoning_effort": "minimal"}),
+}
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
@@ -68,6 +77,12 @@ def post(url: str, body: bytes, headers: dict) -> dict:
     raise AssertionError("unreachable")
 
 
+def bearer(api_key: str) -> dict:
+    """The Authorization header for a key, or none: like Anthropic's x-api-key,
+    an unset key sends no header (a proxy that injects credentials supplies it)."""
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
 class LLMClient:
     def __init__(self, provider: str = "anthropic", model: str | None = None,
                  api_key: str = ""):
@@ -91,44 +106,13 @@ class LLMClient:
                 {"anthropic-version": "2023-06-01",
                  **({"x-api-key": self.api_key} if self.api_key else {})})
             text = "".join(b.get("text", "") for b in data["content"])
-        elif self.provider == "groq":
+        else:  # an OpenAI-compatible chat-completions endpoint
+            base, extra = OPENAI_COMPAT[self.provider]
             data = self._post(
-                "https://api.groq.com/openai/v1/chat/completions",
+                f"{base}/chat/completions",
                 {"model": self.model, "max_completion_tokens": max_tokens,
-                 "temperature": temperature,
+                 "temperature": temperature, **extra,
                  "messages": [{"role": "user", "content": prompt}]},
-                {"Authorization": f"Bearer {self.api_key}"})
+                bearer(self.api_key))
             text = data["choices"][0]["message"]["content"] or ""
-        else:  # Gemini Generative Language API
-            # Keep the provider-specific shape from the Gemini REST example.
-            # streamGenerateContent without alt=sse returns JSON and lets the
-            # shared retrying `post()` implementation remain transport-agnostic.
-            model = urllib.parse.quote(self.model, safe="-_.")
-            key = urllib.parse.quote(self.api_key, safe="")
-            data = self._post(
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:streamGenerateContent?key={key}",
-                {
-                    "contents": [{
-                        "role": "user",
-                        "parts": [{"text": prompt}],
-                    }],
-                    "generationConfig": {
-                        "maxOutputTokens": max_tokens,
-                        "temperature": temperature,
-                        "thinkingConfig": {"thinkingLevel": "MINIMAL"},
-                    },
-                },
-                {},
-            )
-            # The endpoint normally returns one GenerateContentResponse. Be
-            # permissive about a response array so a proxy/SDK stream wrapper
-            # still produces a usable completion.
-            chunks = data if isinstance(data, list) else [data]
-            text = "".join(
-                part.get("text", "")
-                for chunk in chunks
-                for candidate in chunk.get("candidates", [])[:1]
-                for part in candidate.get("content", {}).get("parts", [])
-            )
         return _THINK.sub("", text).strip()
