@@ -55,3 +55,5 @@ briefing:
   quiet_start: 22         # quiet hours [start, end), local: only reminders the
   quiet_end: 7            # user timed push inside them; equal values = none
   poll_seconds: 60        # how often the bot asks; the server decides timing
+  opener: false           # add a one-line suggested message to keep-in-touch
+                          # pushes (one LLM call each; needs llm.provider)

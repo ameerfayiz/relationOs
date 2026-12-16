@@ -2175,7 +2175,7 @@ def test_every_through_the_bot_asks_which_namesake(tmp_path, monkeypatch):
     chip = ask.buttons[1][0]["callback_data"]
     assert chip.startswith("e:") and chip.endswith(":14")
     done = bot.handle_callback({"id": "q", "data": chip, "from": {"id": 7}})
-    assert done == "🔁 I'll nudge you when it's been longer than every 2 weeks"
+    assert done == "🔁 I'll nudge you when it's been longer than 2 weeks"
     assert bot.handle(70, "/every Arjun soon", 7).startswith("usage:")
     assert "don't know anyone" in bot.handle(70, "/every Nobody 1m", 7)
 
@@ -2184,7 +2184,7 @@ def test_every_off_clears_the_rhythm(tmp_path, monkeypatch):
     c = _client(tmp_path)
     bot = _bot_on(c, monkeypatch)
     bot.route(70, _msg(1, "person: Meera; int: chess"))
-    assert bot.handle(70, "/every Meera 1m", 7).endswith("monthly")
+    assert bot.handle(70, "/every Meera 1m", 7).endswith("longer than a month")
     assert bot.handle(70, "/every Meera off", 7) == (
         "🔕 no keep-in-touch rhythm for them")
     assert c.get("/v1/facts?person=Meera", headers={"X-User-Id": "telegram:7"}
@@ -2276,4 +2276,302 @@ def test_the_new_reads_are_index_searches():
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
         plan = " ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "SCAN" not in plan, (sql, plan)
+
+
+# ============ persona 13: the reconnector ======================================
+# Logs coffees and calls but never sets a rhythm; mentions a friend's surgery
+# and forgets to ask how it went; wants a nudge to sound like them. What used
+# to go wrong:
+#   * nothing noticed a rhythm the user already had (only a typed /every set one)
+#   * the briefing looked only forward: "surgery was 2 days ago" never surfaced
+#   * a set rhythm was confirmed as "longer than monthly"
+
+from relation_os.engine import (FOLLOWUP_CAP, SUGGEST_CAP,  # noqa: E402
+                                suggest_cadence)
+
+
+@pytest.mark.parametrize("dates,expected", [
+    (["2026-03-01", "2026-03-22"], None),                     # 2 days: no rhythm yet
+    (["2026-03-01", "2026-03-01", "2026-03-22"], None),       # a day counts once
+    (["2026-03-01", "2026-03-22", "2026-04-12"], (21, 30)),   # 3 weeks -> monthly
+    (["2026-04-01", "2026-04-08", "2026-04-15", "2026-04-29"], (7, 14)),
+    (["2026-01-01", "2026-03-02", "2026-05-01"], (60, 90)),
+    (["2026-04-10", "2026-04-11", "2026-04-12"], (1, 7)),     # daily chats: weekly
+])
+def test_a_rhythm_is_the_users_own_history_snapped_to_a_preset(dates, expected):
+    assert suggest_cadence(dates) == expected
+
+
+def _reconnector(name="Meera", days=("2026-03-01", "2026-03-22", "2026-04-12")):
+    e = _utc_engine()
+    for d in days:
+        e.ingest(f"person: {name}; met: coffee @{d}")
+    return e
+
+
+def _reasons(items, reason):
+    return [i for i in items if (i["reason"] if isinstance(i, dict)
+                                 else i.reason) == reason]
+
+
+def test_a_rhythm_is_offered_once_from_the_users_own_touches():
+    e = _reconnector()
+    now = _ts(2026, 4, 13, 9)
+    offer = _reasons(_claim(e, now), "suggest")
+    assert [(o["entity"], o["lead"], o["every_days"]) for o in offer] == [
+        ("Meera", "You talk to Meera about every 3 weeks — nudge you if it's "
+                  "been longer than a month?", 30)]
+    e.ack_notifications(offer[0]["ledger_ids"], now=now)
+    assert _reasons(_claim(e, now + 86400), "suggest") == []        # never re-asked
+    assert _reasons(e.due_items(now=now + 86400), "suggest") == []  # nor peeked
+
+
+def test_a_dropped_offer_comes_back_the_next_day():
+    e = _reconnector()
+    now = _ts(2026, 4, 13, 9)
+    assert len(_reasons(_claim(e, now), "suggest")) == 1          # never acked
+    assert _reasons(_claim(e, now + 60), "suggest") == []           # leased
+    assert len(_reasons(_claim(e, now + 86400), "suggest")) == 1
+
+
+@pytest.mark.parametrize("why", ["has a rhythm", "touched long ago",
+                                 "two days of contact", "a place", "a reminder"])
+def test_no_rhythm_is_offered_without_a_reason(why):
+    days = ("2026-03-01", "2026-03-22", "2026-04-12")
+    if why == "touched long ago":
+        days = ("2026-01-01", "2026-01-22", "2026-02-12")
+    if why == "two days of contact":
+        days = ("2026-03-22", "2026-04-12")
+    e = _reconnector(days=days)
+    for d in ("2026-03-02", "2026-03-23", "2026-04-11"):     # the control: offered
+        e.ingest(f"person: Arjun; call: @{d}")
+    meera = _pid(e, "Meera")
+    if why == "has a rhythm":
+        e.set_cadence(meera, 90, now=_ts(2026, 4, 12))
+    if why == "a place":
+        e.con.execute("UPDATE entity SET kind='place' WHERE id=?", (meera,))
+    if why == "a reminder":
+        e.con.execute("UPDATE fact SET interaction=NULL, is_loop=1 "
+                      "WHERE entity_id=?", (meera,))
+    assert [o.entity for o in _reasons(e.due_items(now=_ts(2026, 4, 13, 9)),
+                                       "suggest")] == ["Arjun"]
+
+
+def test_an_address_book_and_a_quiet_graph_get_no_offers():
+    e = _utc_engine()
+    entries = [{"name": f"Contact {i}"} for i in range(30)]
+    e.import_contacts(entries, prepared=e.prepare_contacts(entries))
+    e.ingest("person: Meera; int: chess")
+    assert e.due_items(now=_ts(2026, 4, 13, 9)) == []
+    for d in ("2026-03-02", "2026-03-23", "2026-04-11"):      # the one with a rhythm
+        e.ingest(f"person: Arjun; call: @{d}")
+    assert [o.entity for o in e.due_items(now=_ts(2026, 4, 13, 9))] == ["Arjun"]
+
+
+def test_one_offer_a_day_the_best_evidenced_first():
+    e = _reconnector()
+    for d in ("2026-02-01", "2026-02-15", "2026-03-01", "2026-03-15", "2026-03-29",
+              "2026-04-12"):
+        e.ingest(f"person: Arjun; call: @{d}")
+    now = _ts(2026, 4, 13, 9)
+    first = _reasons(_claim(e, now), "suggest")
+    assert [o["entity"] for o in first] == ["Arjun"]       # 6 days of contact beat 3
+    assert SUGGEST_CAP == 1
+    e.ack_notifications(first[0]["ledger_ids"], now=now)
+    assert _reasons(_claim(e, now + 3600), "suggest") == []           # today's spent
+    assert [o["entity"] for o in _reasons(_claim(e, now + 86400), "suggest")] == [
+        "Meera"]
+
+
+def test_a_shared_dinner_counts_for_everyone_at_the_table():
+    e = _utc_engine()
+    for d in ("2026-03-01", "2026-03-22", "2026-04-12"):
+        e.ingest(f"person: Arjun; met: dinner @{d} | with: Meera")
+    offered = {o.entity for o in _reasons(e.due_items(now=_ts(2026, 4, 13, 9)),
+                                          "suggest")}
+    assert offered == {"Arjun"}                     # one a day: the cap holds
+    e.set_cadence(_pid(e, "Arjun"), 30, now=_ts(2026, 4, 13))
+    assert [o.entity for o in _reasons(e.due_items(now=_ts(2026, 4, 13, 9)),
+                                       "suggest")] == ["Meera"]
+
+
+# ---- 2.6 follow-ups ----
+
+def test_an_event_two_days_ago_asks_how_it_went_once():
+    e = _utc_engine()
+    e.ingest("person: Sahal; hea: knee surgery @2026-04-13")
+    now = _ts(2026, 4, 15, 9)
+    ask = _reasons(_claim(e, now), "followup")
+    assert [(a["entity"], a["lead"]) for a in ask] == [
+        ("Sahal", "Sahal — knee surgery, 2d ago · ask how it went?")]
+    assert ask[0]["briefing"][0]["days_until"] == -2
+    e.ack_notifications(ask[0]["ledger_ids"], now=now)
+    assert _reasons(_claim(e, now + 86400), "followup") == []       # once ever
+
+
+@pytest.mark.parametrize("note,why", [
+    ("person: Sahal; hea: knee surgery @2026-04-11", "four days ago"),
+    ("person: Sahal; hea: knee surgery @2026-04-15", "today: not over yet"),
+    ("person: Sahal; wrk: started at Zoho @2026-04-13", "work news"),
+    ("person: Sahal; loop: call about the surgery @2026-04-13", "a plan"),
+    ("person: Sahal; met: lunch @2026-04-13", "itself a touch"),
+    ("person: me; hea: my knee surgery @2026-04-13", "the user's own"),
+])
+def test_no_follow_up_where_there_is_nothing_to_ask(note, why):
+    e = _utc_engine()
+    e.ingest(note)
+    e.ingest("person: Arjun; hea: flu @2026-04-13")             # the control: asked
+    assert [a.entity for a in _reasons(e.due_items(now=_ts(2026, 4, 15, 9)),
+                                       "followup")] == ["Arjun"], why
+
+
+def test_a_touch_since_the_event_means_you_already_asked():
+    e = _utc_engine()
+    e.ingest("person: Sahal; hea: knee surgery @2026-04-13")
+    e.ingest("person: Arjun; hea: flu @2026-04-13")             # the control: asked
+    e.ingest("person: Sahal; call: @2026-04-14")
+    assert [a.entity for a in _reasons(e.due_items(now=_ts(2026, 4, 15, 9)),
+                                       "followup")] == ["Arjun"]
+
+
+def test_at_most_three_follow_ups_a_day_most_recent_first():
+    e = _utc_engine()
+    for name, day in (("A", 13), ("B", 13), ("C", 14), ("D", 14), ("E", 13)):
+        e.ingest(f"person: {name}; evt: moved house @2026-04-{day}")
+    now = _ts(2026, 4, 15, 9)
+    first = _reasons(_claim(e, now), "followup")
+    assert len(first) == FOLLOWUP_CAP == 3
+    assert [f["entity"] for f in first][:2] == ["C", "D"]
+    e.ack_notifications([i for f in first for i in f["ledger_ids"]], now=now)
+    assert _reasons(_claim(e, now + 3600), "followup") == []           # spent
+    rest = _reasons(_claim(e, now + 86400), "followup")
+    assert {f["entity"] for f in rest} | {f["entity"] for f in first} == set("ABCDE")
+    assert len(rest) == 2                  # the rest, while still inside the window
+
+
+# ---- through the bot, and the opener ----
+
+def test_the_bot_offers_a_rhythm_and_a_yes_sets_it(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    h = {"X-User-Id": "telegram:7"}
+    for delta in (-30, -16, -2):
+        c.post("/v1/notes", json={"text": f"person: Meera; met: coffee @{_day(delta)}"},
+               headers=h)
+    sent = []
+    monkeypatch.setattr(type(bot), "send", lambda self, chat, r: sent.append(r))
+    bot.push_due_briefings(7)
+    offer = next(r for r in sent if r.text.startswith("💡"))
+    pid = _person(c, "Meera")
+    assert offer.text == ("💡 You talk to Meera about every 2 weeks — nudge you "
+                          "if it's been longer than a month?")     # 1.5 x 14d -> 30
+    assert [(b["text"], b["callback_data"]) for b in offer.buttons[0]] == [
+        ("🔁 yes, every month", f"e:{pid}:30"), ("no thanks", f"e:{pid}:0")]
+    assert all(d["reason"] != "suggest"                          # delivered: done
+               for d in c.get("/v1/due-briefings", headers=h).json()["due"])
+    tap = {"id": "q", "data": f"e:{pid}:30", "from": {"id": 7},
+           "message": {"message_id": 9, "chat": {"id": 70}}}
+    assert bot.handle_callback(tap) == ("🔁 I'll nudge you when it's been "
+                                        "longer than a month")
+    assert c.get(f"/v1/facts?entity_id={pid}", headers=h).json()["every_days"] == 30
+
+
+def test_the_bot_asks_how_it_went_with_touch_chips(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    c.post("/v1/notes", json={"text": f"person: Sahal; hea: knee surgery @{_day(-2)}"},
+           headers={"X-User-Id": "telegram:7"})
+    sent = []
+    monkeypatch.setattr(type(bot), "send", lambda self, chat, r: sent.append(r))
+    assert bot.push_due_briefings(7) == 1
+    pid = _person(c, "Sahal")
+    assert sent[0].text == "💬 Sahal — knee surgery, 2d ago · ask how it went?"
+    assert [b["callback_data"] for b in sent[0].buttons[0]] == [
+        f"t:{pid}:call", f"t:{pid}:met", f"t:{pid}:message"]
+    assert bot.push_due_briefings(7) == 0                       # acked: asked once
+
+
+class _FakeLLM:
+    def __init__(self, holder, reply="How's the knee healing, Sahal?", fail=False):
+        self.holder, self.reply, self.fail, self.prompts = holder, reply, fail, []
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2):
+        assert not self.holder["lock"].locked(), "the opener ran under the lock"
+        self.prompts.append(prompt)
+        if self.fail:
+            raise TimeoutError("provider down")
+        return self.reply
+
+
+def _opener_client(tmp_path, monkeypatch, llm_kw=None):
+    from relation_os import config as cfg_mod
+    from relation_os.answer import Opener
+    holder: dict = {}
+    llm = _FakeLLM(holder, **(llm_kw or {}))
+    monkeypatch.setattr(cfg_mod, "build_opener", lambda cfg: Opener(llm))
+    c = _client(tmp_path)
+    holder["lock"] = c.app.state.lock
+    return c, llm
+
+
+def test_a_nudge_carries_an_opener_phrased_outside_the_lock(tmp_path, monkeypatch):
+    c, llm = _opener_client(tmp_path, monkeypatch, {
+        "reply": "<think>hmm</think>\n\"How's the knee healing, Sahal?\"\nextra"})
+    h = {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": f"person: Sahal; hea: knee surgery @{_day(-2)}; "
+                                      f"evt: exam @{_day(1)}"}, headers=h)
+    due = c.post("/v1/due-briefings/claim", headers=h).json()["due"]
+    by = {d["reason"]: d for d in due}
+    assert by["followup"]["opener"] == "How's the knee healing, Sahal?"
+    assert "opener" not in by["date"]                    # only a nudge about a person
+    assert len(llm.prompts) == 1 and "- knee surgery" in llm.prompts[0]
+    assert "exam" not in llm.prompts[0]                  # only the push's own facts
+
+
+def test_a_failing_opener_never_costs_the_push(tmp_path, monkeypatch):
+    c, _ = _opener_client(tmp_path, monkeypatch, {"fail": True})
+    bot = _bot_on(c, monkeypatch)
+    c.post("/v1/notes", json={"text": f"person: Sahal; hea: knee surgery @{_day(-2)}"},
+           headers={"X-User-Id": "telegram:7"})
+    sent = []
+    monkeypatch.setattr(type(bot), "send", lambda self, chat, r: sent.append(r))
+    assert bot.push_due_briefings(7) == 1
+    assert "✍️" not in sent[0].text
+
+
+def test_the_opener_renders_under_the_nudge():
+    from relation_os.telegram_bot import Bot
+    text = Bot._due_text({"reason": "followup", "entity_id": 1, "entity": "Sahal",
+                          "lead": "Sahal — knee surgery, 2d ago · ask how it went?",
+                          "briefing": [{"text": "knee surgery", "is_loop": False,
+                                        "event_date": None, "event_time": None}],
+                          "opener": "How's the knee?"})
+    assert text == ("💬 Sahal — knee surgery, 2d ago · ask how it went?\n"
+                    "✍️ How's the knee?")
+
+
+def test_the_opener_is_off_by_default_and_needs_a_model():
+    from relation_os import config as cfg_mod
+    from relation_os.answer import Opener
+    from relation_os.config import LLMConfig
+    assert cfg_mod.build_opener(Config()) is None
+    assert cfg_mod.build_opener(Config(briefing=BriefingConfig(opener=True))) is None
+    on = Config(briefing=BriefingConfig(opener=True),
+                llm=LLMConfig(provider="groq", groq_api_key="k"))
+    assert isinstance(cfg_mod.build_opener(on), Opener)
+
+
+def test_the_follow_up_and_offer_reads_are_index_searches():
+    e = _reconnector()
+    e.ingest("person: Sahal; hea: knee surgery @2026-04-11")
+    traced = []
+    e.con.set_trace_callback(traced.append)
+    due = e.claim_due(OPEN, now=_ts(2026, 4, 13, 9))
+    e.con.set_trace_callback(None)
+    assert {d["reason"] for d in due} >= {"followup", "suggest"}   # both reads ran
+    for sql in traced:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
         assert "SCAN" not in plan, (sql, plan)

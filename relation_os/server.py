@@ -235,6 +235,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
+    opener = cfg_mod.build_opener(cfg)  # None unless briefing.opener
     classifier = cfg_mod.build_intent_classifier(cfg)
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
@@ -1145,7 +1146,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         """What's due for this tenant — a PURE read (no ledger, no clock
         gates), so a manual peek never consumes a push. Each item names its
-        `reason` (date | reminder | overdue) and a precomputed `lead`."""
+        `reason` (date | reminder | followup | overdue | suggest) and a
+        precomputed `lead`; a suggestion carries the `every_days` offered."""
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
             return {"due": [i.as_dict() for i in eng.due_items(
@@ -1159,10 +1161,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         """What to push NOW (the server owns timing, in the tenant's clock:
         `Engine.claim_due`). Each item is leased under its `ledger_ids`; the
         client acks them after a successful send, or they come back after the
-        lease — a failed push is retried, not lost."""
+        lease — a failed push is retried, not lost. With `briefing.opener`,
+        a keep-in-touch push also carries `opener` — phrased AFTER the lock is
+        released (invariant 16): the claim is already leased, so a slow
+        provider delays this one answer, never another tenant."""
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return {"due": eng.claim_due(policy, cfg.briefing.within_days)}
+            due = eng.claim_due(policy, cfg.briefing.within_days)
+        if opener is not None:
+            for item in due:
+                line = opener(item)
+                if line:
+                    item["opener"] = line
+        return {"due": due}
 
     @api.post("/notifications/ack")
     def ack_notifications(

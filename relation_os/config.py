@@ -126,6 +126,7 @@ class BriefingConfig:
     quiet_start: int = 22           # quiet hours [start, end), tenant tz: only
     quiet_end: int = 7              # timed reminders push inside them; equal = none
     poll_seconds: int = 60          # how often the bot asks; the server decides timing
+    opener: bool = False            # one LLM line per keep-in-touch push (needs llm.provider)
 
     def policy(self):
         """The server's push timing (engine.PushPolicy); a bad hour fails the
@@ -371,6 +372,18 @@ def build_llm(cfg: Config):
     from .llm import LLMClient
     key = _llm_key(cfg)
     return LLMClient(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
+
+
+def build_opener(cfg: Config):
+    """The suggested-opener phraser for keep-in-touch pushes, or None: off
+    by default (`briefing.opener`), and nothing to phrase with under 'rule'."""
+    if not cfg.briefing.opener:
+        return None
+    llm = build_llm(cfg)
+    if llm is None:
+        return None
+    from .answer import Opener
+    return Opener(llm)
 
 
 def _llm_key(cfg: Config) -> str:

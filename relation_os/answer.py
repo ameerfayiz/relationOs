@@ -560,3 +560,47 @@ class Synthesizer:
                 "people": [name for _, name in prep.people],
                 "context": prep.context,
                 "scope": prep.scope.as_dict()}
+
+
+# ---- the suggested opener (optional; briefing.opener) ----
+OPENER_PROMPT = """You help someone keep in touch with people they know.
+Write ONE short, warm message (at most 25 words) they could send {name} now.
+Why now: {lead}
+What they know about {name} — use ONLY these, never invent anything:
+{facts}
+Reply with the message only: no quotes, no preamble, no sign-off."""
+
+OPENER_REASONS = ("overdue", "followup")   # a nudge about a person, with facts
+OPENER_MAX_TOKENS = 80
+OPENER_MAX_CHARS = 280
+_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+
+
+class Opener:
+    """Phrases a one-line conversation opener for a keep-in-touch push from
+    the facts ALREADY in it (the synthesis grounding rule: nothing invented).
+    The model only phrases; who to nudge and why stays deterministic.
+
+    Cost: one completion (~300 tokens) per opener-eligible push, at most
+    OVERDUE_CAP + FOLLOWUP_CAP a user a day; off unless `briefing.opener`.
+    Called by the server OUTSIDE the DB lock (invariant 16), after the claim.
+    Never fails a push: any provider error, or an empty reply, is None."""
+
+    def __init__(self, client: LLMClient):
+        self.client = client
+
+    def __call__(self, item: dict) -> str | None:
+        if item.get("reason") not in OPENER_REASONS:
+            return None
+        facts = "\n".join(f"- {f['text']}" for f in item.get("briefing") or ())
+        prompt = OPENER_PROMPT.format(name=item["entity"], lead=item["lead"],
+                                      facts=facts or "- (nothing recorded)")
+        try:
+            raw = self.client.complete(prompt, max_tokens=OPENER_MAX_TOKENS,
+                                       temperature=0.2)
+        except Exception:                       # a nicety, never a failure
+            return None
+        lines = [ln.strip().strip('"“”').strip()
+                 for ln in _THINK.sub("", raw or "").splitlines()]
+        line = next((ln for ln in lines if ln and not ln.startswith("```")), "")
+        return line[:OPENER_MAX_CHARS] or None

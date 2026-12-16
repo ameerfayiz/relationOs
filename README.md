@@ -204,6 +204,13 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   (`briefing.quiet_start`/`quiet_end`). Pushes are leased: the bot acks the
   ones it delivered (`POST /v1/notifications/ack`), and one that failed to
   send is offered again after 10 minutes instead of being lost.
+- **It notices.** Three coffees with Meera about three weeks apart, and it
+  offers once: "You talk to Meera about every 3 weeks — nudge you if it's
+  been longer than a month?" (arithmetic over your own touches, no model).
+  Mention Sahal's knee surgery and, two days after it, it asks "ask how it
+  went?" unless you already called. With `briefing.opener: true` (and an LLM
+  configured) a keep-in-touch push also suggests a one-line message, written
+  only from the facts in that push.
 - **Erased while in flight.** A write that was still being processed when the
   same user's graph was cleared, restored or deleted answers `409` and saves
   nothing.

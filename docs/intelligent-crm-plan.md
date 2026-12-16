@@ -277,7 +277,19 @@ deviations:
 - **B5 also licenses bare weekdays** ("remind me friday at 5pm" used to lose
   its date) and ladder dates. A future `event_time` with no clock word in
   the transcript is dropped (`_license_future_times`).
-- **Not built:** the "suggested opener" (Pro), 2.5 and 2.6.
+- **2.5, 2.6 and the opener are done** (no migration needed):
+  - **Rhythm offers.** Candidates come from interactions in the last 14 days,
+    read on `fact_dated`, because every touch is dated. History is read
+    through the shared `_touch_rows` reader. The answer is "no thanks" (the
+    existing `e:<id>:0` callback). At most one offer a day.
+  - **Follow-ups.** One "ask how it went?" a day per person, capped at 3 a
+    day, for an event dated 1–3 days ago. Skipped when a touch was logged on
+    or after the event day.
+  - **The opener.** `answer.Opener`, built by `config.build_opener` and off
+    unless `briefing.opener` is set. It is called after the claim, outside the
+    lock, for overdue and follow-up pushes. A failure only drops the line.
+    This replaces the plan's `prepare`/`complete` split: the claim already
+    is the prepare step.
 
 ### 2.1 Delivery ledger: generalize `notification_log` and fix lost pushes
 

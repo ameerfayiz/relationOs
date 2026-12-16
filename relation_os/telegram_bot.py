@@ -174,6 +174,19 @@ def _cadence_row(entity_id: int) -> list[dict]:
             for label, days in CADENCE_CHIPS]
 
 
+def _days_label(days: int) -> str:
+    """A rhythm chip's label: 14 -> '2 weeks', 30 -> 'month', 90 -> '3 months'."""
+    if days % 30 == 0:
+        n = days // 30
+        return "month" if n == 1 else f"{n} months"
+    if days == 365:
+        return "year"
+    if days % 7 == 0:
+        n = days // 7
+        return "week" if n == 1 else f"{n} weeks"
+    return f"{days} days"
+
+
 def _cadence_days(spec: str) -> int | None:
     """'2w' -> 14, '1m' -> 30, '90d' -> 90, 'off' -> 0; else None."""
     spec = spec.strip().lower()
@@ -676,7 +689,7 @@ class Bot:
                   {"every_days": days or None}, headers=th)
         if r.get("every_days") is None:
             return "🔕 no keep-in-touch rhythm for them"
-        return f"🔁 I'll nudge you when it's been longer than {r['phrase']}"
+        return f"🔁 I'll nudge you when it's been longer than {r['span']}"
 
     def _every(self, arg: str, th: dict):
         """/every <name> <2w|1m|90d|off>: a rhythm for one person, the name
@@ -862,10 +875,15 @@ class Bot:
         if reason == "reminder":
             f = entity["briefing"][0]
             return f"⏰ {entity['lead']}{event_suffix(f)}"
-        if reason == "overdue":
-            lines = [f"☕ {entity['lead']}"]
+        if reason == "suggest":
+            return f"💡 {entity['lead']}"
+        if reason in ("overdue", "followup"):
+            facts = entity["briefing"][reason == "followup":]   # a follow-up's lead names its first
+            lines = [("☕ " if reason == "overdue" else "💬 ") + entity["lead"]]
             lines += [("🔁 " if f["is_loop"] else "• ") + f["text"]
-                      + event_suffix(f) for f in entity["briefing"]]
+                      + event_suffix(f) for f in facts]
+            if entity.get("opener"):
+                lines.append(f"✍️ {entity['opener']}")
             return "\n".join(lines)
         lines = [f"🔔 {entity.get('lead') or entity['entity'] + ' — coming up'}:"]
         for f in entity["briefing"]:
@@ -879,8 +897,16 @@ class Bot:
     def _render_due(cls, entity: dict) -> Reply:
         """One push, by why it was made: a dated briefing or a keep-in-touch
         nudge carries the one-tap log of the conversation it prompts (the
-        nudge also a "not now"); a reminder carries done / snooze."""
+        nudge also a "not now"); a reminder carries done / snooze; a rhythm
+        suggestion its yes / no thanks (the `e:` cadence callback — "no" sets
+        none, and the offer is never repeated)."""
         reason = entity.get("reason", "date")
+        if reason == "suggest":
+            eid = entity["entity_id"]
+            return Reply(cls._due_text(entity), [[
+                {"text": f"🔁 yes, every {_days_label(entity['every_days'])}",
+                 "callback_data": f"e:{eid}:{entity['every_days']}"},
+                {"text": "no thanks", "callback_data": f"e:{eid}:0"}]])
         if reason == "reminder":
             fid = entity["briefing"][0]["fact_id"]
             return Reply(cls._due_text(entity), [[
