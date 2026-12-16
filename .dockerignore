@@ -1,0 +1,9 @@
+# An allow-list: the image is built from these files only. Anything else —
+# config.yaml (API keys, the token), *.db, media/, exports — can never reach a
+# build context or an image layer, whatever it is named.
+*
+!pyproject.toml
+!README.md
+!constraints.txt
+!relation_os/
+**/__pycache__

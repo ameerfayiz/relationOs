@@ -137,7 +137,7 @@ def test_fact_lines_carry_saved_clock_stamp():
 
 def test_saved_stamp_uses_tenant_timezone():
     con = db.connect(":memory:")
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     db.set_tenant_tz(con, tid, "Asia/Kolkata")
     e = Engine(con, RuleExtractor(), tid)
     assert e.local_stamp(0.0) == "700101 05:30"        # UTC epoch on an IST clock
@@ -177,7 +177,7 @@ def test_now_header_uses_tenant_tz_and_rolls_over_at_boundary():
     Monday the 20th at 01:30 in Kolkata (invariant 17)."""
     import datetime as _dt
     con = db.connect(":memory:")
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     db.set_tenant_tz(con, tid, "Asia/Kolkata")
     e = Engine(con, RuleExtractor(), tid)
     ts = _dt.datetime(2026, 7, 19, 20, 0, tzinfo=_dt.timezone.utc).timestamp()
@@ -220,7 +220,7 @@ def test_age_phrase_is_timezone_independent():
     stamp, never the elapsed-time age. Two tenants in different zones age the
     same pair of timestamps identically."""
     con = db.connect(":memory:")
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     db.set_tenant_tz(con, tid, "Asia/Kolkata")
     kol = Engine(con, RuleExtractor(), tid)
     utc = make_engine()                                 # default tz = server-local
@@ -251,13 +251,13 @@ def test_server_answer_path_records_and_uses_turns(tmp_path, monkeypatch):
                  llm=LLMConfig(provider="groq", groq_api_key="x"))
     c = TestClient(create_app(cfg))
     h = tenant_headers()
-    c.post("/notes", json={"text": "place: mall; person: user; "
+    c.post("/v1/notes", json={"text": "place: mall; person: user; "
                                    "evt: reached mall @2026-07-19; "
                                    "edge: user located_in mall"}, headers=h)
 
-    r1 = c.get("/answer", params={"q": "where am i now?"}, headers=h)
+    r1 = c.get("/v1/answer", params={"q": "where am i now?"}, headers=h)
     assert r1.json()["answer"] == "You are at the mall."
 
-    r2 = c.get("/answer", params={"q": "how do you know?"}, headers=h)
+    r2 = c.get("/v1/answer", params={"q": "how do you know?"}, headers=h)
     assert r2.json()["people"] == ["mall"]
     assert "you: You are at the mall." in prompts[1]

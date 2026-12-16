@@ -277,10 +277,10 @@ def test_llm_value_correction_untouched_by_wrong_person_net():
 def test_server_message_routes_wrong_person_correction(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Sahal; int: photographer"}, headers=h)
-    c.post("/notes", json={"text": "person: Sahal; wrk: trainer at Cult"},
+    c.post("/v1/notes", json={"text": "person: Sahal; int: photographer"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Sahal; wrk: trainer at Cult"},
            headers=h)
-    r = c.post("/message", json={"text": "that was another Sahal"},
+    r = c.post("/v1/message", json={"text": "that was another Sahal"},
                headers=h).json()
     assert r["intent"] == "correction"
     assert r["reattributed"]["moved_facts"] == 1
@@ -288,7 +288,7 @@ def test_server_message_routes_wrong_person_correction(tmp_path):
     assert r["retracted_facts"] == [] and r["facts"] == []
     # hint surface: "the other X" with one namesake... now there are two, so
     # exercise the ambiguous-target hint instead
-    r = c.post("/message", json={"text": "it was Sahal, not Sahal"},
+    r = c.post("/v1/message", json={"text": "it was Sahal, not Sahal"},
                headers=h).json()
     assert r["reattributed"] is not None or r["hint"] is not None
 

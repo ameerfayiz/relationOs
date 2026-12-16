@@ -1,13 +1,29 @@
 """YAML config loader. Single source of truth for all settings — no env vars.
 
-Search order: explicit path arg > ./config.yaml > ./config.example.yaml
+Search order: an explicit path (which MUST exist) > ./config.yaml > built-in
+defaults. The packaged template (`config.example.yaml`, written out by
+`relation-os init-config`) documents every key and its default, and is pinned
+equal to the defaults by test. Unknown keys are refused, never ignored: a
+misspelled `allowed_user_ids` would otherwise open the bot to everyone.
+
+This module is also the composition root: every factory that turns config into
+a live object (`build_*`, `open_store`) lives here and nowhere else.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
+import secrets
+import sqlite3
 from dataclasses import dataclass, field
+from importlib import resources
+from typing import NamedTuple
 
 import yaml
+
+DEFAULT_PATH = "config.yaml"
+TEMPLATE = "config.example.yaml"          # package data, beside this module
 
 
 @dataclass
@@ -37,14 +53,58 @@ class EmbedConfig:
     t_ask: float | None = None
 
 
+# A shared secret short enough to guess is no secret: 24 chars of
+# `secrets.token_urlsafe` is ~144 bits.
+MIN_TOKEN_LEN = 24
+_TOKEN_HINT = ("`relation-os init-config` writes a config with one; for an "
+               "existing config: python -c \"import secrets; "
+               "print(secrets.token_urlsafe(32))\"")
+
+
 @dataclass
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8321
-    # Shared secret the bot sends as X-Internal-Token. Empty = trust any
-    # caller that supplies X-User-Id (localhost/dev). Set a token
-    # whenever the server is reachable beyond the bot process.
+    # Shared secret the bot sends as X-Internal-Token. REQUIRED to launch the
+    # server (`startup_error`): without it any caller holding a Telegram id
+    # reads and erases that user's graph.
     internal_token: str = ""
+    # Dev-only escape hatch: launch without a token. Honored only on a
+    # loopback bind — and even there it is the operator's explicit promise that
+    # no reverse proxy forwards to this port.
+    allow_unauthenticated: bool = False
+
+    def startup_error(self) -> str | None:
+        """Why this server must not start, or None.
+
+        A loopback bind does NOT mean only local callers: a hosted server binds
+        127.0.0.1 behind its reverse proxy and serves the internet from there.
+        So the token is required everywhere, and only an explicit dev opt-in on
+        a loopback bind may skip it — never inferred from the bind address.
+        """
+        if self.internal_token:
+            if len(self.internal_token) < MIN_TOKEN_LEN:
+                return (f"server.internal_token is shorter than {MIN_TOKEN_LEN} "
+                        f"characters — {_TOKEN_HINT}")
+            return None
+        if self.allow_unauthenticated and _is_loopback(self.host):
+            return None
+        if self.allow_unauthenticated:
+            return (f"server.allow_unauthenticated is honored only on a loopback "
+                    f"bind, not host {self.host!r} — set server.internal_token")
+        return ("server.internal_token is empty, so anyone who can reach the API "
+                "could read or erase any user's graph. Set it (the bot reads the "
+                f"same config and sends it) — {_TOKEN_HINT}. For a localhost-only "
+                "dev run, set server.allow_unauthenticated: true instead.")
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False              # a hostname: cannot prove it is loopback
 
 
 @dataclass
@@ -78,28 +138,148 @@ class Config:
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
 
 
+class ConfigError(ValueError):
+    """The config file cannot be used as written. Entry points turn it into a
+    one-line exit message (`load_for_cli`), never a traceback."""
+
+
+_SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
+             "server": ServerConfig, "telegram": TelegramConfig,
+             "briefing": BriefingConfig}
+_DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
+
+
 def load(path: str | None = None) -> Config:
-    for candidate in ([path] if path else ["config.yaml", "config.example.yaml"]):
-        if candidate and os.path.exists(candidate):
-            with open(candidate) as f:
-                raw = yaml.safe_load(f) or {}
-            return Config(
-                db_path=(raw.get("db") or {}).get("path", "relation_os.db"),
-                media_dir=(raw.get("db") or {}).get("media_dir", "media"),
-                stt=STTConfig(**{k: v for k, v in (raw.get("stt") or {}).items()
-                                 if k in STTConfig.__dataclass_fields__}),
-                embed=EmbedConfig(**{k: v for k, v in (raw.get("embed") or {}).items()
-                                     if k in EmbedConfig.__dataclass_fields__}),
-                llm=LLMConfig(**{k: v for k, v in (raw.get("llm") or {}).items()
-                                 if k in LLMConfig.__dataclass_fields__}),
-                server=ServerConfig(**{k: v for k, v in (raw.get("server") or {}).items()
-                                       if k in ServerConfig.__dataclass_fields__}),
-                telegram=TelegramConfig(**{k: v for k, v in (raw.get("telegram") or {}).items()
-                                           if k in TelegramConfig.__dataclass_fields__}),
-                briefing=BriefingConfig(**{k: v for k, v in (raw.get("briefing") or {}).items()
-                                           if k in BriefingConfig.__dataclass_fields__}),
-            )
-    return Config()
+    """Read the config. An explicit `path` must exist: a typo'd --config used
+    to fall back silently to defaults — a server on an empty database in the
+    working directory. With no path, ./config.yaml, else built-in defaults."""
+    if path is None:
+        if not os.path.exists(DEFAULT_PATH):
+            return Config()
+        path = DEFAULT_PATH
+    try:
+        with open(path) as f:
+            raw = yaml.safe_load(f)
+    except FileNotFoundError:
+        raise ConfigError(f"config file not found: {path}") from None
+    except OSError as exc:      # unreadable by this user, or a directory
+        raise ConfigError(f"cannot read config file {path}: {exc.strerror}") from None
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"{path} is not valid YAML: {exc}") from None
+    return from_dict(raw or {}, source=path)
+
+
+def from_dict(raw: dict, source: str = "config") -> Config:
+    """Build a Config from parsed YAML, refusing anything it does not know."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{source}: expected a mapping of sections")
+    unknown = sorted(set(raw) - {"db", *_SECTIONS})
+    if unknown:
+        raise ConfigError(f"{source}: unknown section(s) {unknown}; "
+                          f"known: {sorted(['db', *_SECTIONS])}")
+
+    def section(name: str, known) -> dict:
+        body = raw.get(name) or {}
+        if not isinstance(body, dict):
+            raise ConfigError(f"{source}: '{name}' must be a mapping")
+        bad = sorted(set(body) - set(known))
+        if bad:
+            raise ConfigError(f"{source}: unknown key(s) {bad} in '{name}'; "
+                              f"known: {sorted(known)}")
+        return body
+
+    kwargs = {_DB_KEYS[k]: v for k, v in section("db", _DB_KEYS).items()}
+    for name, cls in _SECTIONS.items():
+        kwargs[name] = cls(**section(name, cls.__dataclass_fields__))
+    return Config(**kwargs)
+
+
+def config_path(args: list[str]) -> str | None:
+    """The config path an entry point was given: `--config PATH`,
+    `--config=PATH`, or (the older form) a bare first argument."""
+    for i, a in enumerate(args):
+        if a == "--config":
+            if i + 1 >= len(args):
+                raise ConfigError("--config needs a path")
+            return args[i + 1]
+        if a.startswith("--config="):
+            return a.split("=", 1)[1]
+    return args[0] if args and not args[0].startswith("-") else None
+
+
+def split_config_arg(args: list[str]) -> tuple[str | None, list[str]]:
+    """Pull `--config PATH` out of a command's arguments, keeping the rest in
+    order — for the CLI, whose first positional is the command, not a path."""
+    out, path, it = [], None, iter(args)
+    for a in it:
+        if a == "--config":
+            path = next(it, None)
+            if path is None:
+                raise ConfigError("--config needs a path")
+        elif a.startswith("--config="):
+            path = a.split("=", 1)[1]
+        else:
+            out.append(a)
+    return path, out
+
+
+def load_for_cli(path: str | None) -> Config:
+    """`load` for an entry point: a config problem exits with one line."""
+    try:
+        return load(path)
+    except ConfigError as exc:
+        raise SystemExit(f"config error: {exc}") from None
+
+
+def template_text() -> str:
+    """The packaged, fully commented config template."""
+    return resources.files(__package__).joinpath(TEMPLATE).read_text()
+
+
+# Values `render_config` rewrites in the template. Each key must occur exactly
+# once as `<indent>key: value`, so a template edit that breaks that fails loudly.
+DOCKER_OVERRIDES = {"path": "/data/relation_os.db", "media_dir": "/data/media",
+                    "host": "0.0.0.0", "server_url": "http://server:8321"}
+
+
+def render_config(docker: bool = False, token: str | None = None) -> str:
+    """A ready-to-edit config.yaml: the template with a freshly generated
+    server.internal_token (the server refuses to start without one), and for
+    `docker` the container paths and service URL of compose.yaml."""
+    overrides = {"internal_token": token or secrets.token_urlsafe(32)}
+    if docker:
+        overrides.update(DOCKER_OVERRIDES)
+    text = template_text()
+    for key, value in overrides.items():
+        text, n = re.subn(rf"(?m)^(\s*{re.escape(key)}:)[ \t]*[^#\n]*?([ \t]*(#.*)?)$",
+                          lambda m: f'{m.group(1)} "{value}"{m.group(2)}', text)
+        if n != 1:
+            raise ConfigError(f"template must define '{key}' exactly once, found {n}")
+    return text
+
+
+class Store(NamedTuple):
+    con: sqlite3.Connection
+    embedder: object
+    reembedded: int
+    upgrade: object = None          # db.Upgrade when `upgrade=True` was asked
+
+
+def open_store(cfg: Config, *, check_same_thread: bool = True,
+               upgrade: bool = False) -> Store:
+    """The one way an entry point opens the graph: bring an older schema up to
+    date when asked (`upgrade`: backup first — the server does this at startup),
+    connect, wait (not fail) on a briefly locked file, and bring the stored
+    vectors into the configured embedder's space (invariant 6) before anything
+    reads or writes them. Server and CLI both come through here, so neither can
+    write vectors from a different space into a shared file. Without
+    `upgrade`, an outdated file is refused (`db.SchemaError`), never migrated."""
+    from . import db, embed
+    up = db.upgrade_file(cfg.db_path) if upgrade else None
+    con = db.connect(cfg.db_path, check_same_thread=check_same_thread)
+    con.execute("PRAGMA busy_timeout=5000")
+    embedder = build_embedder(cfg)
+    return Store(con, embedder, embed.reconcile_embedder(con, embedder), up)
 
 
 def build_extractor(cfg: Config):
@@ -110,6 +290,13 @@ def build_extractor(cfg: Config):
     from .llm_extract import LLMExtractor
     key = _llm_key(cfg)
     return LLMExtractor(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
+
+
+def build_media_store(cfg: Config):
+    """The owner of photo files (db.media_dir): where uploads go, what a tenant
+    may read back, and what a wipe deletes."""
+    from .media import MediaStore
+    return MediaStore(cfg.media_dir)
 
 
 def build_transcriber(cfg: Config):

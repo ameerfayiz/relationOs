@@ -257,14 +257,14 @@ def test_server_pronoun_park_carries_flag_and_binds(monkeypatch):
     monkeypatch.setattr(cfg_mod, "build_extractor", lambda cfg: ex)
     c = TestClient(create_app(Config(db_path=":memory:")))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Priya; wrk: at A; person: Meera; "
+    c.post("/v1/notes", json={"text": "person: Priya; wrk: at A; person: Meera; "
                                    "wrk: at B"}, headers=h)
-    r = c.post("/notes", json={"text": "she got a bonus"}, headers=h).json()
+    r = c.post("/v1/notes", json={"text": "she got a bonus"}, headers=h).json()
     ref = r["pending_references"][0]
     assert ref["pronoun"] is True and ref["allow_new"] is False
     assert ref["suspected_new"] is False and ref["conflict"] is None
     # someone-else is refused server-side too
-    bad = c.post(f"/references/{ref['id']}/select", json={"candidate_id": None},
+    bad = c.post(f"/v1/references/{ref['id']}/select", json={"candidate_id": None},
                  headers=h)
     assert bad.status_code == 422
 

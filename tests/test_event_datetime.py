@@ -110,7 +110,7 @@ def test_migration_adds_event_time_to_legacy_db(tmp_path):
     assert "event_time" not in {r[1] for r in
                                 sqlite3.connect(path).execute("PRAGMA table_info(fact)")}
 
-    con = db.connect(path)                          # connect() migrates
+    con = db.connect(path, upgrade=True)            # migration 1 adopts the file
     assert "event_time" in {r["name"] for r in con.execute("PRAGMA table_info(fact)")}
     from tests.conftest import make_engine
     eng = make_engine(con=con)

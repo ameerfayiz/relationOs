@@ -39,7 +39,7 @@ def test_date_anchors_default_is_server_local_and_unchanged():
 # ---- engine resolution ----
 def test_engine_resolves_tenant_tz():
     con = db.connect(":memory:")
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     db.set_tenant_tz(con, tid, "Pacific/Auckland")
     e = Engine(con, None, tid)
     assert e.tz_name == "Pacific/Auckland"
@@ -49,7 +49,7 @@ def test_engine_resolves_tenant_tz():
 
 def test_engine_default_tz_is_server_local():
     con = db.connect(":memory:")
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     e = Engine(con, None, tid)
     assert e.tz_name is None
     assert e.today_date(_BOUNDARY) == _dt.datetime.fromtimestamp(_BOUNDARY).date()
@@ -59,13 +59,13 @@ def test_engine_default_tz_is_server_local():
 def test_tenant_tz_endpoint_sets_validates_and_clears(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    assert c.post("/tenant/tz", json={"tz": "Asia/Kolkata"},
+    assert c.post("/v1/tenant/tz", json={"tz": "Asia/Kolkata"},
                   headers=h).json()["tz"] == "Asia/Kolkata"
     # unknown zone rejected, never stored
-    assert c.post("/tenant/tz", json={"tz": "Mars/Phobos"},
+    assert c.post("/v1/tenant/tz", json={"tz": "Mars/Phobos"},
                   headers=h).status_code == 422
     # empty clears back to server-local
-    assert c.post("/tenant/tz", json={"tz": ""}, headers=h).json()["tz"] is None
+    assert c.post("/v1/tenant/tz", json={"tz": ""}, headers=h).json()["tz"] is None
 
 
 @pytest.mark.parametrize("typed", [
@@ -76,7 +76,7 @@ def test_tenant_tz_accepts_any_case_and_stores_canonical(tmp_path, typed):
     'asia/kolkata' used to 422; it must resolve to canonical Asia/Kolkata."""
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    r = c.post("/tenant/tz", json={"tz": typed}, headers=h)
+    r = c.post("/v1/tenant/tz", json={"tz": typed}, headers=h)
     assert r.status_code == 200
     assert r.json()["tz"] == "Asia/Kolkata"          # canonical spelling stored
 
@@ -85,8 +85,8 @@ def test_tenant_tz_stored_value_is_usable_by_the_engine(tmp_path):
     """The stored name must round-trip into a real ZoneInfo, not just validate."""
     app = create_app(Config(db_path=str(tmp_path / "t.db")))
     c = TestClient(app)
-    c.post("/tenant/tz", json={"tz": "pacific/auckland"}, headers=tenant_headers())
-    eng = app.state.make_engine("cli")
+    c.post("/v1/tenant/tz", json={"tz": "pacific/auckland"}, headers=tenant_headers())
+    eng = app.state.make_engine(str(db.CLI_IDENTITY))
     assert eng.tz_name == "Pacific/Auckland"
     assert eng._tzinfo() is not None                  # resolves, not silently None
     assert eng.today_date(_BOUNDARY) == _dt.date(2026, 6, 16)
@@ -94,7 +94,7 @@ def test_tenant_tz_stored_value_is_usable_by_the_engine(tmp_path):
 
 def test_unknown_tz_error_names_the_input_and_suggests_a_format(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
-    detail = c.post("/tenant/tz", json={"tz": "IST"},
+    detail = c.post("/v1/tenant/tz", json={"tz": "IST"},
                     headers=tenant_headers()).json()["detail"]
     assert "IST" in detail and "Asia/Kolkata" in detail   # actionable, not bare 422
 

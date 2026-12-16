@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import math
 import re
@@ -11,13 +12,24 @@ import zoneinfo
 from dataclasses import dataclass, field
 
 from . import embed, er
-from .db import now, tenant_self_id, tenant_tz
-from .extract import (CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF, Extraction,
+from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
+                 delete_tenant, now,
+                 tenant_generation, tenant_self_id,
+                 tenant_tz)
+from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
+                      INTERACTIONS, KINDS, ROLE_REF,
+                      Extraction, FactOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
-                      normalize_relation, role_relation, role_walk)
+                      normalize_interaction, normalize_relation, role_relation,
+                      role_walk)
 
 RRF_K = 60
+# The shape of `Engine.export()` — the portable backup/restore format, which
+# outlives any one release. Bump it when the dump changes shape; a restore
+# refuses a dump newer than the code reading it. Dumps written before the
+# field existed have the v1 shape and carry no number.
+EXPORT_FORMAT_VERSION = 1
 # Briefing weights (§7)
 W_LOOP, W_REC, W_DATE, W_IMP = 3.0, 1.0, 2.0, 0.5
 LAMBDA = math.log(2) / 45.0          # 45-day recency half-life
@@ -141,6 +153,10 @@ class PreparedNote:
     extraction: Extraction
     fact_vecs: list[bytes]         # to_blob(embed(f.text)) per fact, in order
     note_vec: list[float]          # embed(transcript): the ER context vector (s_ctx)
+    # Mentions the caller already resolved to ids (a one-tap touch names its
+    # person by id): analysis starts from them and never re-scores them, and
+    # defer_or_ingest re-checks each id under the lock.
+    bindings: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -150,6 +166,14 @@ class PreparedImport:
     PreparedNote. `fact_vecs` is aligned by index with `payload["facts"]`."""
     payload: dict
     fact_vecs: list[bytes]
+
+
+@dataclass
+class PreparedContacts:
+    """The network-bound half of a contact import — the ER context vector of
+    every distinct name in the file — computed with NO DB access so the
+    embedding runs OUTSIDE the lock. Same seam as PreparedNote/PreparedImport."""
+    name_vecs: dict[str, list[float]]
 
 
 def _norm_ident(channel: str, value: str) -> str | None:
@@ -169,11 +193,61 @@ def _norm_ident(channel: str, value: str) -> str | None:
     return None
 
 
+# The Idempotency-Key a client may send with a note: an opaque request id
+# (the bot uses "<chat_id>:<message_id>"), unique per tenant.
+MAX_CLIENT_KEY = 255
+
+
+def check_client_key(key: str) -> str:
+    """Validate an idempotency key: 1-MAX_CLIENT_KEY printable characters with
+    no surrounding whitespace. One request has one spelling of its key."""
+    if (not isinstance(key, str) or not key or key != key.strip()
+            or not key.isprintable() or len(key) > MAX_CLIENT_KEY):
+        raise ValueError(f"an idempotency key is 1-{MAX_CLIENT_KEY} printable "
+                         f"characters without surrounding spaces")
+    return key
+
+
+class IdempotencyConflict(Exception):
+    """An idempotency key was reused for a different request. Replaying the
+    first request's answer would silently drop the second (an edited message
+    keeps its message id); the client must send a new key."""
+
+
+@dataclass(frozen=True)
+class ClientRequest:
+    """One client request, as idempotency sees it: its Idempotency-Key and a
+    fingerprint of what it asked (route + payload). The key decides "seen
+    before?"; the fingerprint decides "the SAME request?" — a reuse for another
+    request is an IdempotencyConflict, never a replay."""
+    key: str
+    fingerprint: str
+
+    @classmethod
+    def of(cls, key: str | None, *parts: str | bytes | None) -> ClientRequest | None:
+        """None without a key (an unkeyed request is never deduplicated);
+        otherwise the validated key (ValueError) and a length-prefixed sha256
+        of the parts, so ("ab", "c") and ("a", "bc") never collide."""
+        if key is None:
+            return None
+        h = hashlib.sha256()
+        for part in parts:
+            raw = (b"" if part is None
+                   else part.encode() if isinstance(part, str) else bytes(part))
+            h.update(b"-" if part is None else b"+")
+            h.update(len(raw).to_bytes(8, "big"))
+            h.update(raw)
+        return cls(check_client_key(key), h.hexdigest())
+
+
 class Engine:
     def __init__(self, con: sqlite3.Connection, extractor, tenant_id: int,
-                 embedder=None):
+                 embedder=None, media=None):
         self.con = con
         self.extractor = extractor
+        # Owner of the photo FILES behind media rows (media.MediaStore). None =
+        # no file side (tests, in-memory use): rows only, nothing on disk.
+        self.media = media
         # Embedder is a swappable contract (invariant 6). Defaults to the lexical
         # hashing embedder so tests and offline use stay byte-identical.
         self.embedder = embedder or embed.HashEmbedder()
@@ -181,6 +255,18 @@ class Engine:
         self.self_id = tenant_self_id(con, tenant_id)
         # Per-tenant IANA timezone; None = server-local (pinned tests unchanged).
         self.tz_name = tenant_tz(con, tenant_id)
+        # The graph this engine was built against (see is_current).
+        self.generation = self._read_generation()
+
+    def _read_generation(self) -> int | None:
+        return tenant_generation(self.con, self.tenant_id)
+
+    def is_current(self) -> bool:
+        """False once a wholesale rewrite (clear, restore, account deletion)
+        ran after this engine was built: its SELF id and every id it planned
+        with name a graph that no longer exists. A caller that released the
+        DB lock between reading and writing checks this before writing."""
+        return self._read_generation() == self.generation
 
     def _tzinfo(self):
         """Resolve the tenant's tzinfo, or None (server-local) — including when an
@@ -307,7 +393,8 @@ class Engine:
             (self.tenant_id, time.time() - max_age_s, limit)).fetchall()
         return rows[::-1]
 
-    def _extract(self, transcript: str, ts: float):
+    def _extract(self, transcript: str, ts: float,
+                 extraction: Extraction | None = None):
         """Extract, then funnel through the ONE normalization boundary so every
         extractor and every write path shares the same hygiene guards (B1/B5/B7/
         B11) — the read-path twin of invariant 11's date_anchors. tz is passed to
@@ -315,7 +402,9 @@ class Engine:
         compatible; normalize_extraction is pure, so it is safe outside the lock
         (invariant 16)."""
         tz = self._tzinfo()
-        if tz is not None:
+        if extraction is not None:      # built by the engine itself (a touch)
+            ext = extraction
+        elif tz is not None:
             ext = self.extractor.extract(transcript, ts, tz=tz)
         else:
             ext = self.extractor.extract(transcript, ts)
@@ -332,21 +421,183 @@ class Engine:
             (fact_id, self.tenant_id)).fetchone() is not None
 
     # ---------------- ingest ----------------
-    def prepare_note(self, transcript: str, ts: float | None = None) -> PreparedNote:
+    def prepare_note(self, transcript: str, ts: float | None = None,
+                     extraction: Extraction | None = None,
+                     bindings: dict[str, int] | None = None) -> PreparedNote:
         """Extract + embed with NO DB access, so the network work happens OUTSIDE
         the lock (CLAUDE.md invariant). `ingest(prepared=...)` then runs entirely
-        under the lock without any network I/O."""
+        under the lock without any network I/O. An `extraction` the engine built
+        itself skips the extractor but not the normalization boundary."""
         ts = now() if ts is None else ts
-        ext = self._extract(transcript, ts)
+        ext = self._extract(transcript, ts, extraction)
         vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
             [f.text for f in ext.facts])]
         note_vec = self.embedder.embed(transcript)
-        return PreparedNote(transcript, ts, ext, vecs, note_vec)
+        return PreparedNote(transcript, ts, ext, vecs, note_vec,
+                            dict(bindings or {}))
 
-    def _new_note(self, transcript: str, ts: float) -> int:
+    def touch_subject(self, entity_id: int) -> str:
+        """The name a one-tap touch is filed under: an entity of this tenant,
+        never SELF (the note-taker does not interact with themselves). Read
+        under the lock, before prepare_touch runs outside it."""
+        row = self.con.execute(
+            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+        if row is None or row["kind"] == "self":
+            raise ValueError(f"unknown entity: {entity_id}")
+        return row["canonical_name"]
+
+    def prepare_touch(self, entity_id: int, name: str, channel: str,
+                      date: str | None = None,
+                      ts: float | None = None) -> PreparedNote:
+        """One tap ("📞 called Arjun") as the note that says it: a synthetic
+        transcript and the interaction fact a note saying it would extract.
+        So a touch has provenance, supersedes, splits, exports and passes the
+        boundary (B13) like any note, through the one write path
+        (defer_or_ingest). The mention is bound to `entity_id`, so no ER runs
+        and a namesake is never asked about. NO DB access (`name` comes from
+        touch_subject); a refusal is a ValueError, before anything is written."""
+        if channel not in INTERACTIONS:
+            raise ValueError(f"unknown channel {channel!r} — one of: "
+                             + ", ".join(INTERACTIONS))
+        ts = now() if ts is None else ts
+        day = None
+        if date is not None:
+            day, _ = normalize_event(date, None)
+            if day is None:
+                raise ValueError(f"not a date: {date!r} (use YYYY-MM-DD)")
+            if day > self.today_date(ts).isoformat():
+                raise ValueError("a touch is something that happened — "
+                                 f"{day} is in the future")
+        text = INTERACTION_TEXT[channel]
+        ext = Extraction(facts=[FactOut(name, text, "evt", event_date=day,
+                                        interaction=channel)])
+        return self.prepare_note(f"(logged: {text} {name})", ts, extraction=ext,
+                                 bindings={self._reference_key(name): entity_id})
+
+    def _new_note(self, transcript: str, ts: float,
+                  request: ClientRequest | None = None,
+                  revises_note_id: int | None = None) -> int:
+        """The one note INSERT of the write path. A keyed note is unique per
+        tenant (note_client_key), so the database itself refuses a second note
+        for one client request; its fingerprint is what a later reuse of the
+        key is checked against."""
         return self.con.execute(
-            "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
-            (self.tenant_id, transcript, ts)).lastrowid
+            "INSERT INTO note(tenant_id, raw_transcript, created_at, client_key, "
+            "client_fingerprint, revises_note_id) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, transcript, ts,
+             None if request is None else request.key,
+             None if request is None else request.fingerprint,
+             revises_note_id)).lastrowid
+
+    def note_for_key(self, client_key: str | None) -> sqlite3.Row | None:
+        """The note a request with this idempotency key wrote, or None. One
+        index search on note_client_key."""
+        if client_key is None:
+            return None
+        return self.con.execute(
+            "SELECT id, raw_transcript, client_fingerprint, client_receipt, "
+            "revises_note_id FROM note WHERE tenant_id=? AND client_key=?",
+            (self.tenant_id, client_key)).fetchone()
+
+    def replay_note(self, request: ClientRequest | None) -> dict | None:
+        """The result of the note an earlier request with this idempotency key
+        wrote, or None (no key, or a request not seen before). A key reused for
+        a different request raises IdempotencyConflict — replaying the first
+        answer would drop the second request without a word.
+
+        A note's receipt is a provenance read (note_writeset), so a retry is
+        answered from the note's CURRENT state rather than a stored response: a
+        note parked on a question still pending replays that question (same
+        reference id — no second pending row); one answered since replays what
+        it saved. What a replay cannot recover: the declared aliases (the alias
+        table keeps no note provenance) and the ask's render-only context
+        (suspected_new/conflict, never persisted — the question itself and its
+        candidates are). A request whose outcome is NOT provenance (a
+        correction) stored it as the note's receipt: that replays verbatim."""
+        if request is None:
+            return None
+        row = self.note_for_key(request.key)
+        if row is None:
+            return None
+        if row["client_fingerprint"] not in (None, request.fingerprint):
+            # NULL = a note keyed before fingerprints were recorded (v3): its
+            # payload is unknown, so the key alone has to stand for it.
+            raise IdempotencyConflict(
+                "already used for a different request — send a new key")
+        nid = row["id"]
+        base = {"note_id": nid, "replayed": True,
+                "transcript": row["raw_transcript"],
+                "revises_note_id": row["revises_note_id"]}
+        if row["client_receipt"] is not None:
+            return {**base, "receipt": json.loads(row["client_receipt"])}
+        ref = self.con.execute(
+            "SELECT id, reference, kind, candidate_ids FROM pending_reference "
+            "WHERE note_id=? AND tenant_id=? AND status='pending' "
+            "ORDER BY id DESC LIMIT 1", (nid, self.tenant_id)).fetchone()
+        pending = None
+        if ref is not None:
+            pronoun = is_pronoun_mention(ref["reference"])
+            pending = PendingReference(
+                ref["id"], nid, ref["reference"], json.loads(ref["candidate_ids"]),
+                ref["kind"], pronoun=pronoun,
+                # the same rule the ask was built with: a role phrase or a
+                # pronoun can only mean someone the graph already holds
+                allow_new=not (pronoun or self._is_role_reference(ref["reference"])))
+        return {**base, "pending_confirms": [], "pending_reference": pending,
+                "applied_aliases": []}
+
+    def record_receipt(self, note_id: int | None, receipt: dict) -> None:
+        """Keep the answer of a keyed request whose outcome is not provenance
+        (a correction: which facts it retracted, which it asks about), so a
+        retry replays it instead of correcting twice. Unkeyed notes keep none."""
+        if note_id is None:
+            return
+        self.con.execute(
+            "UPDATE note SET client_receipt=? WHERE id=? AND tenant_id=? "
+            "AND client_key IS NOT NULL",
+            (json.dumps(receipt, sort_keys=True), note_id, self.tenant_id))
+        self.con.commit()
+
+    def _retire_revised(self, revised_id: int, note_id: int) -> None:
+        """An edited message replaces what its earlier version said: every row
+        the revised note — and any earlier edit of it — still holds active is
+        retired. Append-only (invariant 1): facts, gifts and contacts flip
+        stale, edges flip stale with `retracted_note_id` = the edit, an
+        unanswered question is closed; nothing is deleted, and
+        note.revises_note_id answers "why". What the edit restates comes back
+        as a fresh row (a contact is revived: `_write_contact`).
+
+        Runs BEFORE the edit is analyzed: the old wording must not contradict
+        its own replacement (a job named in both versions would otherwise ask
+        "job change, or a different Arjun?") nor be a pronoun's antecedent.
+        No commit: the edit's park/ingest commits it, so a failure rolls the
+        retirement back with the rest."""
+        tid = self.tenant_id
+        chain = ("WITH RECURSIVE chain(id) AS (SELECT ? UNION "
+                 "SELECT n.id FROM note n JOIN chain c ON n.revises_note_id=c.id "
+                 "WHERE n.tenant_id=?) ")
+        self.con.execute(
+            chain + "UPDATE fact SET status='stale' WHERE tenant_id=? "
+            "AND status='active' AND source_note_id<>? "
+            "AND source_note_id IN (SELECT id FROM chain)",
+            (revised_id, tid, tid, note_id))
+        self.con.execute(
+            chain + "UPDATE edge SET status='stale', retracted_note_id=? "
+            "WHERE tenant_id=? AND status='active' AND source_note_id<>? "
+            "AND source_note_id IN (SELECT id FROM chain)",
+            (revised_id, tid, note_id, tid, note_id))
+        for table in ("gift", "contact"):
+            self.con.execute(
+                chain + f"UPDATE {table} SET status='stale' WHERE tenant_id=? "
+                "AND status='active' AND source_note_id<>? "
+                "AND source_note_id IN (SELECT id FROM chain)",
+                (revised_id, tid, tid, note_id))
+        self.con.execute(
+            chain + "UPDATE pending_reference SET status='completed' "
+            "WHERE tenant_id=? AND status<>'completed' AND note_id<>? "
+            "AND note_id IN (SELECT id FROM chain)",
+            (revised_id, tid, tid, note_id))
 
     def ingest(self, transcript: str, auto_confirm: bool = True,
                note_id: int | None = None, extraction: Extraction | None = None,
@@ -475,12 +726,7 @@ class Engine:
                    or self._resolve_or_create(f.person, transcript, note_vec=note_vec))
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = "yearly" if (f.recurrence == "yearly" and date) else None
-            fid = self.con.execute(
-                "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,event_time,"
-                "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (self.tenant_id, pid, f.text, f.category, date, time_, recur,
-                 int(f.is_loop), None, note_id, ts)).lastrowid
+            fid = self._insert_fact(pid, f, date, time_, recur, note_id, ts)
             vec = (fact_vecs[fi] if fact_vecs is not None
                    else embed.to_blob(self.embedder.embed(f.text)))
             self.con.execute(
@@ -540,19 +786,15 @@ class Engine:
                     (self.tenant_id, pa, pb, rel))
 
         for c in ext.contacts:
-            if is_self_mention(c.person) or not c.value.strip():
+            if is_self_mention(c.person):
                 continue
             pid = (bindings.get(self._reference_key(c.person))
                    or pid_of.get(c.person)
                    or self._resolve_or_create(c.person, transcript, note_vec=note_vec))
-            self.con.execute(
-                "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
-                "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
-                (self.tenant_id, pid, c.channel if c.channel in CHANNELS else "other",
-                 c.value.strip(), note_id, ts))
+            self._write_contact(pid, c.channel, c.value, note_id, ts)
 
         for g in ext.gifts:
-            if is_self_mention(g.person) or not g.item.strip():
+            if is_self_mention(g.person):
                 continue
             pid = (bindings.get(self._reference_key(g.person))
                    or pid_of.get(g.person)
@@ -568,6 +810,24 @@ class Engine:
         self.con.commit()
         return pending
 
+    def _write_contact(self, entity_id: int, channel: str, value: str,
+                       note_id: int, ts: float) -> None:
+        """The one contact write of ingest and contact import. A channel the
+        entity already holds is not duplicated (UNIQUE); one retired since (an
+        edited message took it back) is revived by status flip — the edge
+        rule: first sighting keeps its provenance."""
+        channel = channel if channel in CHANNELS else "other"
+        value = value.strip()
+        cur = self.con.execute(
+            "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
+            "source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, entity_id, channel, value, note_id, ts))
+        if cur.rowcount == 0:
+            self.con.execute(
+                "UPDATE contact SET status='active' WHERE tenant_id=? "
+                "AND entity_id=? AND channel=? AND value=? AND status='stale'",
+                (self.tenant_id, entity_id, channel, value))
+
     def _edge_endpoint(self, mention: str, pid_of: dict[str, int],
                        transcript: str, bindings: dict[str, int] | None = None,
                        note_vec: list[float] | None = None) -> int:
@@ -582,6 +842,17 @@ class Engine:
         if mention in pid_of:
             return pid_of[mention]
         return self._resolve_or_create(mention, transcript, note_vec=note_vec)
+
+    def _insert_fact(self, pid: int, f: FactOut, date: str | None,
+                     time_: str | None, recur: str | None, note_id: int,
+                     ts: float) -> int:
+        """Ingest's fact row: an extracted claim, already normalized."""
+        return self.con.execute(
+            "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,event_time,"
+            "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at,"
+            "interaction) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (self.tenant_id, pid, f.text, f.category, date, time_, recur,
+             int(f.is_loop), None, note_id, ts, f.interaction)).lastrowid
 
     def _fact_participant_endpoint(self, mention: str, pid_of: dict[str, int],
                                    transcript: str,
@@ -613,10 +884,13 @@ class Engine:
         A same-name collision has no safe score-based winner: the user must
         choose which canonical entity the utterance refers to.
         """
+        # Driven from alias so the (tenant_id, lower(name)) index answers it;
+        # entity-first scans every entity of the tenant per mention.
         return [r["id"] for r in self.con.execute(
-            "SELECT DISTINCT p.id FROM entity p JOIN alias a ON a.entity_id=p.id "
-            "WHERE p.tenant_id=? AND p.kind=? AND lower(a.name)=lower(?) ORDER BY p.id",
-            (self.tenant_id, kind, mention.strip()))]
+            "SELECT DISTINCT p.id FROM alias a JOIN entity p ON p.id=a.entity_id "
+            "WHERE a.tenant_id=? AND lower(a.name)=lower(?) "
+            "AND p.tenant_id=? AND p.kind=? ORDER BY p.id",
+            (self.tenant_id, mention.strip(), self.tenant_id, kind))]
 
     def _alias_names(self, entity_id: int) -> list[str]:
         """Every spelling this entity is known by."""
@@ -848,7 +1122,7 @@ class Engine:
 
     def _resolve_mention(self, mention: str, kind: str, transcript: str,
                          note_vec: list[float] | None,
-                         evidence: "er.Evidence",
+                         corpus: "er.Corpus",
                          is_new: bool = False
                          ) -> tuple[str, int | None, list[int]]:
         """Decide what one mention refers to: (decision, entity_id, candidates).
@@ -873,7 +1147,7 @@ class Engine:
         exact = self._exact_candidates(mention, kind)
         r = er.resolve(self.con, mention, transcript, kind, self.tenant_id,
                        embedder=self.embedder, note_vec=note_vec,
-                       evidence=evidence)
+                       corpus=corpus)
         rivals = (r.rivals if r.decision == "confirm"
                   else [r.entity_id] if r.decision == "match" else [])
         contested = [pid for pid in rivals if pid not in set(exact)]
@@ -1094,7 +1368,7 @@ class Engine:
         # One corpus snapshot per kind, not per mention: token frequencies must
         # not shift between two mentions of the same note, and re-deriving them
         # per mention rescans every alias for nothing.
-        evidence: dict[str, er.Evidence] = {}
+        corpora: dict[str, er.Corpus] = {}
         fresh: set[str] = set()          # keys bound by THIS pass, not the caller
         for mention, kind, is_new in self._extraction_references(ext):
             key = self._reference_key(mention)
@@ -1124,10 +1398,10 @@ class Engine:
                                      allow_new=False)
                 continue
             kind = kind if kind in KINDS else "person"
-            if kind not in evidence:
-                evidence[kind] = er.Evidence.for_tenant(self.con, self.tenant_id, kind)
+            if kind not in corpora:
+                corpora[kind] = er.Corpus.load(self.con, self.tenant_id, kind)
             decision, pid, candidates = self._resolve_mention(
-                mention, kind, transcript, note_vec, evidence[kind], is_new=is_new)
+                mention, kind, transcript, note_vec, corpora[kind], is_new=is_new)
             if decision == self.ASK:
                 return _Analysis(ext, bindings, mention, kind, candidates,
                                  suspected_new=is_new)
@@ -1163,20 +1437,45 @@ class Engine:
                                 conflict=a.conflict, pronoun=a.pronoun)
 
     def defer_or_ingest(self, transcript: str,
-                        prepared: PreparedNote | None = None) -> dict:
+                        prepared: PreparedNote | None = None,
+                        request: ClientRequest | None = None,
+                        revises: str | None = None) -> dict:
         """Hold a note only when an existing-reference choice is required.
 
         `prepared` (from prepare_note, computed outside the lock) supplies the
-        extraction + fact vectors so this method does zero network I/O."""
+        extraction + fact vectors so this method does zero network I/O.
+
+        `request` (the request's Idempotency-Key + fingerprint) makes the write
+        happen at most once: when a note already carries the key — an earlier
+        attempt that finished while this one was extracting — this returns that
+        note's replay and writes nothing.
+
+        `revises` is the idempotency key of the request this one EDITS (a
+        corrected message): the note it wrote is retired (`_retire_revised`)
+        and this one recorded as its revision. A key naming no note (the
+        original was a question, or never arrived) revises nothing."""
+        replay = self.replay_note(request)
+        if replay is not None:
+            return replay
         prepared = prepared if prepared is not None else self.prepare_note(transcript)
+        for pid in prepared.bindings.values():
+            # Resolved outside the lock: a merge or erase since then may have
+            # removed the entity. Refused before the note is written.
+            if not self._owns_entity(pid):
+                raise ValueError(f"unknown entity: {pid}")
         ts = prepared.ts
-        a = self._analyze_references(transcript, {}, ts, ext=prepared.extraction,
+        revised = self.note_for_key(revises)
+        revised_id = None if revised is None else revised["id"]
+        note_id = self._new_note(transcript, ts, request, revised_id)
+        if revised_id is not None:
+            self._retire_revised(revised_id, note_id)
+        a = self._analyze_references(transcript, prepared.bindings, ts,
+                                     ext=prepared.extraction,
                                      note_vec=prepared.note_vec)
-        note_id = self._new_note(transcript, ts)
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
                     "pending_reference": self._park(note_id, a, ts),
-                    "applied_aliases": []}
+                    "applied_aliases": [], "revises_note_id": revised_id}
         # Analysis bound every mention it could resolve — a possessive phrase
         # such as "Disha's father", and every name that matched one entity
         # outright — so ingest attaches to Abdul rather than creating a literal
@@ -1186,7 +1485,8 @@ class Engine:
                               prepared=prepared, bindings=a.bindings,
                               applied_aliases=applied_aliases)
         return {"note_id": note_id, "pending_confirms": pending,
-                "pending_reference": None, "applied_aliases": applied_aliases}
+                "pending_reference": None, "applied_aliases": applied_aliases,
+                "revises_note_id": revised_id}
 
     def reference_transcript(self, reference_id: int) -> str:
         """Validate a still-pending reference and return its note transcript, so
@@ -1285,7 +1585,7 @@ class Engine:
         tid = self.tenant_id
         facts = [dict(r) for r in self.con.execute(
             "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
-            "f.event_time, p.canonical_name "
+            "f.event_time, f.interaction, p.canonical_name "
             "FROM fact f JOIN entity p ON p.id=f.entity_id "
             "WHERE f.tenant_id=? AND f.source_note_id=?", (tid, note_id))]
         gifts = [dict(r) for r in self.con.execute(
@@ -1494,7 +1794,7 @@ class Engine:
         kind = kind if kind in KINDS else "person"
         return self._resolve_mention(
             name, kind, name, note_vec,
-            er.Evidence.for_tenant(self.con, self.tenant_id, kind))
+            er.Corpus.load(self.con, self.tenant_id, kind))
 
     def describe_entity(self, pid: int) -> dict:
         """Identify an entity well enough for a human to recognise it in a
@@ -1547,6 +1847,11 @@ class Engine:
             raise ValueError("merge targets must belong to this tenant")
         if dup_id == self.self_id or target_id == self.self_id:
             raise ValueError("cannot merge SELF")
+        # Every statement below moves rows from dup to target and then DELETEs
+        # what is left on dup. With dup == target nothing moves and the deletes
+        # erase the entity's aliases, contacts, edges and finally the row itself.
+        if dup_id == target_id:
+            raise ValueError(f"cannot merge #{dup_id} into itself")
         c = self.con
         tid = self.tenant_id
         c.execute("UPDATE fact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
@@ -1556,6 +1861,15 @@ class Engine:
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM fact_participant WHERE entity_id=? AND tenant_id=?",
                   (dup_id, tid))
+        # A channel both hold collides on UNIQUE and the dup's copy is dropped
+        # below — so when the dup's copy is believed and the target's retired,
+        # the target's is revived first, or merging would lose a live number.
+        c.execute("UPDATE contact SET status='active' WHERE tenant_id=? "
+                  "AND entity_id=? AND status='stale' AND EXISTS ("
+                  "SELECT 1 FROM contact d WHERE d.tenant_id=contact.tenant_id "
+                  "AND d.entity_id=? AND d.channel=contact.channel "
+                  "AND d.value=contact.value AND d.status='active')",
+                  (tid, target_id, dup_id))
         c.execute("UPDATE OR IGNORE contact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM contact WHERE entity_id=? AND tenant_id=?", (dup_id, tid))
@@ -1580,6 +1894,44 @@ class Engine:
                   (tid, dup_id, dup_id))
         c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
+
+    def _supersede_copy(self, old: sqlite3.Row,
+                        remap: dict[int, int] | None = None, **changes) -> int:
+        """Supersede `old` (a `SELECT * FROM fact` row) with a copy carrying
+        `changes` — the ONE way a fact is re-filed (invariant 1: the original
+        flips stale, the copy records supersedes_fact_id). Columns are copied
+        from the row itself, never from a hand-kept list, so a column a later
+        migration adds (interaction) cannot be silently dropped by a copy.
+        Same text, same embedder space: the vector transfers by blob (no
+        network — safe under the lock). Participants follow, their entity ids
+        through `remap`. Caller owns the transaction."""
+        own = ("id", "status", "supersedes_fact_id")
+        cols = [k for k in old.keys() if k not in own]
+        unknown = set(changes) - set(cols)
+        if unknown:
+            raise ValueError(f"not a fact column: {sorted(unknown)}")
+        values = {**{k: old[k] for k in cols}, **changes,
+                  "status": "active", "supersedes_fact_id": old["id"]}
+        c, tid, remap = self.con, old["tenant_id"], remap or {}
+        nid = c.execute(
+            f"INSERT INTO fact({','.join(values)}) "
+            f"VALUES({','.join('?' * len(values))})",
+            list(values.values())).lastrowid
+        c.execute(
+            "INSERT INTO fact_vec(fact_id, tenant_id, embedding) "
+            "SELECT ?, tenant_id, embedding FROM fact_vec WHERE fact_id=? "
+            "AND tenant_id=?", (nid, old["id"], tid))
+        for fp in c.execute(
+                "SELECT * FROM fact_participant WHERE tenant_id=? AND fact_id=?",
+                (tid, old["id"])).fetchall():
+            c.execute(
+                "INSERT OR IGNORE INTO fact_participant(tenant_id,fact_id,"
+                "entity_id,role,source_note_id,created_at) VALUES(?,?,?,?,?,?)",
+                (tid, nid, remap.get(fp["entity_id"], fp["entity_id"]),
+                 fp["role"], fp["source_note_id"], fp["created_at"]))
+        c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
+                  (old["id"], tid))
+        return nid
 
     def split_fact(self, fact_id: int, target_id: int | None = None,
                    new_name: str | None = None,
@@ -1643,28 +1995,8 @@ class Engine:
                 "SELECT * FROM fact WHERE tenant_id=? AND source_note_id=? "
                 "AND entity_id=? AND status='active'",
                 (tid, note_id, wrong)).fetchall():
-            nid = c.execute(
-                "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,"
-                "event_time,recurrence,is_loop,status,supersedes_fact_id,"
-                "source_note_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (tid, new_pid, old["text"], old["category"], old["event_date"],
-                 old["event_time"], old["recurrence"], old["is_loop"], "active",
-                 old["id"], note_id, old["created_at"])).lastrowid
-            c.execute(   # same text, same embedder space: the vector transfers
-                "INSERT INTO fact_vec(fact_id, tenant_id, embedding) "
-                "SELECT ?, tenant_id, embedding FROM fact_vec WHERE fact_id=? "
-                "AND tenant_id=?", (nid, old["id"], tid))
             # Participants follow; the wrongly-bound subject becomes the new one.
-            for fp in c.execute(
-                    "SELECT * FROM fact_participant WHERE tenant_id=? AND fact_id=?",
-                    (tid, old["id"])).fetchall():
-                c.execute(
-                    "INSERT OR IGNORE INTO fact_participant(tenant_id,fact_id,"
-                    "entity_id,role,source_note_id,created_at) VALUES(?,?,?,?,?,?)",
-                    (tid, nid, new_pid if fp["entity_id"] == wrong else fp["entity_id"],
-                     fp["role"], fp["source_note_id"], fp["created_at"]))
-            c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
-                      (old["id"], tid))
+            self._supersede_copy(old, remap={wrong: new_pid}, entity_id=new_pid)
             moved_facts += 1
         # A shared fact owned by someone else may still list the wrong person as
         # a participant — repoint those rows (they carry no status column).
@@ -1692,11 +2024,27 @@ class Engine:
                  e["relation"], e["attrs"], note_id, e["created_at"]))
             moved_edges += 1
 
-        for table in ("contact", "gift"):
+        # Gifts and contacts follow like edges: retired on the wrong person,
+        # recreated on the right one (the misattribution stays auditable).
+        for g in c.execute(
+                "SELECT * FROM gift WHERE tenant_id=? AND source_note_id=? "
+                "AND entity_id=? AND status='active'",
+                (tid, note_id, wrong)).fetchall():
+            c.execute("UPDATE gift SET status='stale' WHERE id=? AND tenant_id=?",
+                      (g["id"], tid))
             c.execute(
-                f"UPDATE OR IGNORE {table} SET entity_id=? WHERE tenant_id=? "
-                f"AND source_note_id=? AND entity_id=?",
-                (new_pid, tid, note_id, wrong))
+                "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion,"
+                "event_date, source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (tid, new_pid, g["item"], g["direction"], g["occasion"],
+                 g["event_date"], note_id, g["created_at"]))
+        for ct in c.execute(
+                "SELECT * FROM contact WHERE tenant_id=? AND source_note_id=? "
+                "AND entity_id=? AND status='active'",
+                (tid, note_id, wrong)).fetchall():
+            c.execute("UPDATE contact SET status='stale' WHERE id=? AND tenant_id=?",
+                      (ct["id"], tid))
+            self._write_contact(new_pid, ct["channel"], ct["value"], note_id,
+                                ct["created_at"])
         c.commit()
         return {"new_entity_id": new_pid, "name": new_name_out,
                 "moved_facts": moved_facts, "moved_edges": moved_edges,
@@ -1930,6 +2278,35 @@ class Engine:
         return out
 
     # ---------------- briefing (§7) ----------------
+    def last_touch(self, entity_ids) -> dict[int, tuple[str, str]]:
+        """{entity_id: (date, channel)} — the latest live interaction each
+        entity took part in, as a fact's subject or participant ("dinner with
+        Arjun and Meera" touched both). One query per batch of ids, never one
+        per entity, and index seeks only (fact_tenant_entity for subjects —
+        kept beside the participant arm for a restored dump whose subject row
+        is missing — fact_participant_entity + the fact primary key for
+        participants). Latest = the latest date; same-day ties go to the later
+        fact. An entity never touched is absent."""
+        ids = list(dict.fromkeys(entity_ids))
+        tid, best = self.tenant_id, {}
+        for i in range(0, len(ids), 400):          # stay under SQLite's bind cap
+            chunk = ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            for r in self.con.execute(
+                    "SELECT f.entity_id AS eid, f.id, f.event_date, f.interaction "
+                    f"FROM fact f WHERE f.tenant_id=? AND f.entity_id IN ({marks}) "
+                    "AND f.interaction IS NOT NULL AND f.status='active' "
+                    "UNION SELECT fp.entity_id, f.id, f.event_date, f.interaction "
+                    "FROM fact_participant fp JOIN fact f ON f.id=fp.fact_id "
+                    f"WHERE fp.tenant_id=? AND fp.entity_id IN ({marks}) "
+                    "AND f.tenant_id=? AND f.interaction IS NOT NULL "
+                    "AND f.status='active'",
+                    (tid, *chunk, tid, *chunk, tid)):
+                rank = (r["event_date"] or "", r["id"])
+                if r["eid"] not in best or rank > best[r["eid"]][0]:
+                    best[r["eid"]] = (rank, (r["event_date"], r["interaction"]))
+        return {eid: touch for eid, (_, touch) in best.items()}
+
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
         r = er.resolve(self.con, person, person, tenant_id=self.tenant_id,
@@ -2012,6 +2389,7 @@ class Engine:
         (source_note_id + the notes themselves) must survive a round trip
         (invariant 2). Media is metadata only; blobs stay on disk."""
         return {
+            "format_version": EXPORT_FORMAT_VERSION,
             "tenant_id": self.tenant_id,
             "exported_at": now(),
             "entities": self._dump(
@@ -2021,7 +2399,7 @@ class Engine:
                 "SELECT entity_id, name FROM alias "
                 "WHERE tenant_id=? ORDER BY entity_id, name"),
             "notes": self._dump(
-                "SELECT id, raw_transcript, created_at FROM note "
+                "SELECT id, raw_transcript, created_at, revises_note_id FROM note "
                 "WHERE tenant_id=? ORDER BY id"),
             "facts": self._dump(                     # every status, including stale
                 "SELECT * FROM fact WHERE tenant_id=? ORDER BY id"),
@@ -2033,11 +2411,12 @@ class Engine:
                 "source_note_id, retracted_note_id, created_at FROM edge "
                 "WHERE tenant_id=? ORDER BY rowid"),
             "contacts": self._dump(
-                "SELECT id, entity_id, channel, value, source_note_id, created_at "
-                "FROM contact WHERE tenant_id=? ORDER BY id"),
-            "gifts": self._dump(
+                "SELECT id, entity_id, channel, value, status, source_note_id, "
+                "created_at FROM contact WHERE tenant_id=? ORDER BY id"),
+            "gifts": self._dump(                     # every status, including stale
                 "SELECT id, entity_id, item, direction, occasion, event_date, "
-                "source_note_id, created_at FROM gift WHERE tenant_id=? ORDER BY id"),
+                "status, source_note_id, created_at FROM gift WHERE tenant_id=? "
+                "ORDER BY id"),
             "media": self._dump(
                 "SELECT id, entity_id, kind, local_path, tg_file_id, caption, "
                 "created_at FROM media WHERE tenant_id=? ORDER BY id"),
@@ -2056,7 +2435,7 @@ class Engine:
         The caller owns the transaction and must have deferred FK checks — this
         is one half of a destructive operation, never a complete one: it leaves
         the tenant without the SELF node invariant 10 requires, and the FTS index
-        stale. Use `clear()` or `import_graph()`, which finish the job.
+        stale. Only `_rewrite_tenant` calls it, which finishes the job.
         """
         removed = {t: self.con.execute(
             f"SELECT COUNT(*) FROM {t} WHERE tenant_id=?",
@@ -2084,19 +2463,66 @@ class Engine:
         data) and its reserved SELF node, re-seeded empty. The user keeps talking
         to the same bot; it just no longer remembers anything.
         """
+        removed, _ = self._rewrite_tenant(self._ensure_self)
+        self.self_id = tenant_self_id(self.con, self.tenant_id)  # SELF was re-seeded
+        return {"removed": removed}
+
+    def delete_account(self) -> dict:
+        """Erase this tenant entirely — the right to be forgotten, where `clear`
+        only forgets the graph: every graph row, the tenant itself (with its
+        timezone) and every identity that reached it, then its photo files.
+        Irreversible, so every caller confirms first.
+
+        Nothing can be left pointing at the deleted tenant: foreign keys are
+        checked at COMMIT, so a tenant-scoped table missing from `_WIPE_ORDER`
+        fails the whole erasure (rolled back, nothing deleted) rather than
+        orphaning rows. The next request from the same identity provisions a
+        brand-new, empty tenant. This Engine is unusable afterwards."""
+        removed, _ = self._rewrite_tenant(
+            lambda: delete_tenant(self.con, self.tenant_id))
+        self.self_id = None
+        return {"removed": removed}
+
+    def _rewrite_tenant(self, then):
+        """THE wholesale-rewrite path (clear, restore, account deletion): wipe
+        every graph row, run `then` (re-seed SELF / restore a dump / delete the
+        tenant) in the same transaction, rebuild the FTS index, commit — then
+        delete the photo files no row names any more. Returns (removed counts
+        incl. files, then's result).
+
+        Deferring FK checks to COMMIT is what makes a whole-tenant wipe legal:
+        fact.supersedes_fact_id and every source_note_id point inside the set
+        being deleted, so row-at-a-time enforcement would reject the deletes.
+        SQLite resets this pragma at COMMIT/ROLLBACK. The FTS index is
+        external-content with an insert trigger only, so a delete leaves it
+        stale and SQLite reuses the freed rowids — a stale entry would then
+        match a brand-new fact; hence the rebuild."""
         con = self.con
         con.commit()                    # start from a clean transaction boundary
         con.execute("PRAGMA defer_foreign_keys=ON")
         try:
             removed = self._wipe_tenant()
-            self._ensure_self()
+            # Every engine built before this point is now stale (is_current).
+            con.execute("UPDATE tenant SET generation=generation+1 WHERE id=?",
+                        (self.tenant_id,))
+            result = then()
             con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
             con.commit()
         except Exception:
             con.rollback()
             raise
-        self.self_id = tenant_self_id(con, self.tenant_id)   # SELF was re-seeded
-        return {"removed": removed}
+        self.generation = self._read_generation()    # None once deleted
+        # Files go only after the rows are committed (see media.py).
+        removed["files"] = self._sweep_media()
+        return removed, result
+
+    def _sweep_media(self) -> int:
+        """Delete this tenant's photo files that no media row names any more."""
+        if self.media is None:
+            return 0
+        keep = [r[0] for r in self.con.execute(
+            "SELECT local_path FROM media WHERE tenant_id=?", (self.tenant_id,))]
+        return self.media.sweep(self.tenant_id, keep)
 
     def prepare_import(self, payload: dict) -> PreparedImport:
         """Validate an export dump and embed every fact — NO DB access, so the
@@ -2111,6 +2537,13 @@ class Engine:
                 for k in ("entities", "notes", "facts")):
             raise ValueError(
                 "not a relation_os export: expected entities, notes and facts lists")
+        version = payload.get("format_version", 1)
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise ValueError(f"not a relation_os export: format_version {version!r}")
+        if version > EXPORT_FORMAT_VERSION:
+            raise ValueError(
+                f"this export is format v{version}, newer than this relation-os "
+                f"reads (v{EXPORT_FORMAT_VERSION}) — upgrade relation-os to restore it")
         vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
             [str(f.get("text") or "") for f in payload["facts"]])]
         return PreparedImport(payload, vecs)
@@ -2135,25 +2568,13 @@ class Engine:
         payload, vecs = prepared.payload, prepared.fact_vecs
         if len(vecs) != len(payload["facts"]):
             raise ValueError("prepared vectors do not match the dump's facts")
-        con, ts = self.con, now()
-        con.commit()                    # start from a clean transaction boundary
-        # Deferring FK checks to COMMIT is what makes a whole-tenant wipe legal:
-        # fact.supersedes_fact_id and every source_note_id point inside the set
-        # being deleted, so row-at-a-time enforcement would reject the deletes.
-        # SQLite resets this pragma at COMMIT/ROLLBACK.
-        con.execute("PRAGMA defer_foreign_keys=ON")
-        try:
-            removed = self._wipe_tenant()
-            counts = self._restore(payload, vecs, ts)
-            # The FTS index is external-content with an insert trigger only, so a
-            # delete leaves it stale and SQLite reuses the freed rowids — a stale
-            # entry would then match a brand-new fact. Rebuild from the fact table.
-            con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
-        self.self_id = tenant_self_id(con, self.tenant_id)   # SELF was re-inserted
+        ts = now()
+        # A restored media row keeps its photo only when it names one of this
+        # tenant's own files (restoring your own export); every other file of
+        # the tenant's is swept with the rows it belonged to.
+        removed, counts = self._rewrite_tenant(
+            lambda: self._restore(payload, vecs, ts))
+        self.self_id = tenant_self_id(self.con, self.tenant_id)  # SELF re-inserted
         return {"restored": counts, "removed": removed,
                 "source_tenant": payload.get("tenant_id"),
                 "exported_at": payload.get("exported_at")}
@@ -2175,14 +2596,53 @@ class Engine:
                     f"export references unknown {table} id {old}")
             return new
 
+        # A dump is input: each field the readers depend on is coerced or
+        # refused here, never stored as-is for a reader to trip over later. A
+        # refusal is a ValueError, which rolls the whole restore back.
+        def _choice(row: dict, field: str, allowed, table: str, default=None):
+            """A value outside its vocabulary is refused like an unknown kind —
+            an unknown status, for one, is a row every read path filters out."""
+            value = row.get(field) or default
+            if value not in allowed:
+                raise ValueError(f"export has an unknown {table} {field}: {value!r}")
+            return value
+
+        def _stamp(row: dict) -> float:
+            """created_at must be a time the readers can render: a string or an
+            out-of-range number used to break every later slice and briefing."""
+            raw = row.get("created_at")
+            if raw is None:
+                return ts
+            try:
+                stamp = float(raw)
+                _dt.datetime.fromtimestamp(stamp, _dt.timezone.utc)
+            except (TypeError, ValueError, OverflowError, OSError):
+                raise ValueError(
+                    f"export has an unreadable created_at: {raw!r}") from None
+            return stamp
+
         notes: dict = {}
         for n in payload["notes"]:
             notes[n.get("id")] = con.execute(
                 "INSERT INTO note(tenant_id, raw_transcript, created_at)"
                 " VALUES(?,?,?)",
                 (self.tenant_id, str(n.get("raw_transcript") or ""),
-                 n.get("created_at") or ts)).lastrowid
+                 _stamp(n))).lastrowid
+        # An edit's link to the note it revised is provenance (why its rows
+        # went stale): remapped like every other id, once all notes exist.
+        for n in payload["notes"]:
+            revised = _ref(notes, n.get("revises_note_id"), "note")
+            if revised is None:
+                continue
+            if revised == notes[n.get("id")]:
+                raise ValueError("export has a note that revises itself")
+            con.execute("UPDATE note SET revises_note_id=? WHERE id=?",
+                        (revised, notes[n.get("id")]))
 
+        # Invariant 10: one SELF per tenant. Said as a ValueError, not left to
+        # the UNIQUE index to raise an IntegrityError (a 500 over HTTP).
+        if sum(1 for p in payload["entities"] if p.get("kind") == "self") > 1:
+            raise ValueError("export has more than one self entity")
         entities: dict = {}
         for p in payload["entities"]:
             kind = p.get("kind") or "person"
@@ -2193,7 +2653,7 @@ class Engine:
                 " created_at) VALUES(?,?,?,?,?)",
                 (self.tenant_id, str(p.get("canonical_name") or "?"), kind,
                  float(p.get("importance") or 1.0),
-                 p.get("created_at") or ts)).lastrowid
+                 _stamp(p))).lastrowid
         # A dump with no SELF (hand-rolled, or from an older schema) gets a fresh
         # one rather than a tenant that can never answer "how do I know X".
         self._ensure_self()
@@ -2214,16 +2674,29 @@ class Engine:
 
         facts: dict = {}
         for f, vec in zip(payload["facts"], vecs):
+            # Invariant 11 holds on the restore path too: a dump is input, and an
+            # unparseable date is stored as NULL, never as text the scorer and
+            # the synthesis prompt would later have to interpret.
+            date, time_ = normalize_event(f.get("event_date"), f.get("event_time"))
+            stamp, is_loop = _stamp(f), bool(f.get("is_loop"))
+            # The interaction rule is the extraction boundary's (B13), applied
+            # to the dump as it is to a note: an unknown channel is refused, a
+            # loop or future date is no touch, an undated touch is its day.
+            interaction, date = normalize_interaction(
+                _choice(f, "interaction", (*INTERACTIONS, None), "fact"),
+                date, is_loop, stamp, self._tzinfo())
             fid = con.execute(
                 "INSERT INTO fact(tenant_id, entity_id, text, category, event_date,"
                 " event_time, recurrence, is_loop, status, source_note_id,"
-                " created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                " created_at, interaction) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, f.get("entity_id"), "entity"),
-                 str(f.get("text") or ""), f.get("category"), f.get("event_date"),
-                 f.get("event_time"), f.get("recurrence"),
-                 1 if f.get("is_loop") else 0, f.get("status") or "active",
+                 str(f.get("text") or ""),
+                 _choice(f, "category", CATEGORIES, "fact"), date, time_,
+                 f.get("recurrence"),
+                 int(is_loop),
+                 _choice(f, "status", FACT_STATUSES, "fact", "active"),
                  _ref(notes, f.get("source_note_id"), "note"),
-                 f.get("created_at") or ts)).lastrowid
+                 stamp, interaction)).lastrowid
             facts[f.get("id")] = fid
             con.execute(
                 "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",
@@ -2244,7 +2717,7 @@ class Engine:
                 (self.tenant_id, _ref(facts, fp.get("fact_id"), "fact"),
                  _ref(entities, fp.get("entity_id"), "entity"), fp.get("role"),
                  _ref(notes, fp.get("source_note_id"), "note"),
-                 fp.get("created_at") or ts))
+                 _stamp(fp)))
 
         edges = 0
         for e in payload.get("edges", []):
@@ -2260,31 +2733,35 @@ class Engine:
                  _ref(entities, e.get("entity_b"), "entity"),
                  normalize_relation(str(e.get("relation") or "")),
                  json.dumps(attrs, sort_keys=True) if attrs else None,
-                 e.get("status") or "active",
+                 _choice(e, "status", EDGE_STATUSES, "edge", "active"),
                  _ref(notes, e.get("source_note_id"), "note", optional=True),
                  _ref(notes, e.get("retracted_note_id"), "note", optional=True),
-                 e.get("created_at") or ts)).rowcount
+                 _stamp(e))).rowcount
 
         contacts = 0
         for c in payload.get("contacts", []):
             channel = c.get("channel") or "other"
             contacts += con.execute(
                 "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel, value,"
-                " source_note_id, created_at) VALUES(?,?,?,?,?,?)",
+                " status, source_note_id, created_at) VALUES(?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, c.get("entity_id"), "entity"),
                  channel if channel in CHANNELS else "other",
-                 str(c.get("value") or ""), _ref(notes, c.get("source_note_id"), "note"),
-                 c.get("created_at") or ts)).rowcount
+                 str(c.get("value") or ""),
+                 _choice(c, "status", CONTACT_STATUSES, "contact", "active"),
+                 _ref(notes, c.get("source_note_id"), "note"),
+                 _stamp(c))).rowcount
 
         for g in payload.get("gifts", []):
             con.execute(
                 "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion,"
-                " event_date, source_note_id, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                " event_date, status, source_note_id, created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, g.get("entity_id"), "entity"),
                  str(g.get("item") or ""), g.get("direction") or "given",
-                 g.get("occasion"), g.get("event_date"),
+                 g.get("occasion"), normalize_event(g.get("event_date"))[0],
+                 _choice(g, "status", GIFT_STATUSES, "gift", "active"),
                  _ref(notes, g.get("source_note_id"), "note"),
-                 g.get("created_at") or ts))
+                 _stamp(g)))
 
         for m in payload.get("media", []):
             # Metadata only, exactly as exported: blobs live on disk and are not in
@@ -2294,35 +2771,40 @@ class Engine:
                 " tg_file_id, caption, created_at) VALUES(?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, m.get("entity_id"), "entity"),
                  m.get("kind") or "photo", str(m.get("local_path") or ""),
-                 m.get("tg_file_id"), m.get("caption"), m.get("created_at") or ts))
+                 m.get("tg_file_id"), m.get("caption"), _stamp(m)))
 
         return {"entities": len(entities), "notes": len(notes), "facts": len(facts),
                 "edges": edges, "contacts": contacts,
                 "gifts": len(payload.get("gifts", [])),
                 "media": len(payload.get("media", []))}
 
-    def _idents_disjoint(self, idents: list[tuple[str, str]],
-                         entity_id: int) -> bool:
-        """True when this entry and `entity_id` BOTH carry identifiers on some
-        shared channel and none match. Disjoint phones/emails mean different
-        people, so a name-only resemblance is not worth a review line."""
+    @staticmethod
+    def _idents_disjoint(idents: list[tuple[str, str]],
+                         theirs: dict[str, set[str]]) -> bool:
+        """True when this entry and an entity (`theirs`: channel -> normalized
+        identifiers) BOTH carry identifiers on some shared channel and none
+        match. Disjoint phones/emails mean different people, so a name-only
+        resemblance is not worth a review line. Pure: import_contacts holds every
+        identifier in memory already, so this costs no query per row."""
         mine: dict[str, set[str]] = {}
         for ch, key in idents:
             mine.setdefault(ch, set()).add(key)
         if not mine:
             return False
-        theirs: dict[str, set[str]] = {}
-        for row in self.con.execute(
-                "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=?",
-                (self.tenant_id, entity_id)):
-            key = _norm_ident(row["channel"], row["value"])
-            if key:
-                theirs.setdefault(row["channel"], set()).add(key)
         shared = [ch for ch in mine if theirs.get(ch)]
         return bool(shared) and all(mine[ch].isdisjoint(theirs[ch])
                                     for ch in shared)
 
-    def import_contacts(self, entries: list[dict], source: str = "import") -> dict:
+    def prepare_contacts(self, entries: list[dict]) -> PreparedContacts:
+        """Embed each distinct contact name — NO DB access, so a semantic
+        embedder's calls never run under the lock. `import_contacts(prepared=)`
+        then resolves every row against these vectors."""
+        names = list(dict.fromkeys(
+            n for n in ((e.get("name") or "").strip() for e in entries) if n))
+        return PreparedContacts(dict(zip(names, self.embedder.embed_batch(names))))
+
+    def import_contacts(self, entries: list[dict], source: str = "import",
+                        prepared: PreparedContacts | None = None) -> dict:
         """Bulk-import contacts (CSV/vCard already parsed to entries).
 
         Provenance: every row anchors to ONE synthetic note for the whole file
@@ -2339,21 +2821,39 @@ class Engine:
         evidence is listed in `needs_review` for a later /merge. A 200-row
         import must never fire 200 confirm chips (invariant 3 is about
         interactive resolution).
+
+        Resolution reads ONE `er.Corpus` for the whole file and writes every new
+        name through it, so each row costs its own block, not a rescan of the
+        tenant — and row 400 still sees row 10. `prepared` (from
+        prepare_contacts, computed outside the lock) supplies the name vectors;
+        without it they are embedded here, the offline default.
         """
+        prepared = prepared if prepared is not None else self.prepare_contacts(entries)
+        corpus = er.Corpus.load(self.con, self.tenant_id, "person")
         ts = now()
         note_id = self._new_note(
             f"(contact import: {source}; {len(entries)} entries)", ts)
         created, merged, review = [], [], []
         # (channel, normalized value) -> holders, over rows already stored AND
         # rows added earlier in this same file (dups travel together).
+        # ...and its inverse, entity -> channel -> identifiers, for the
+        # disjointness veto. Both come from this ONE scan and are kept current as
+        # rows are written, so no row of the file re-queries the contact table.
         ident_index: dict[tuple[str, str], set[int]] = {}
-        for row in self.con.execute(
-                "SELECT entity_id, channel, value FROM contact WHERE tenant_id=?",
-                (self.tenant_id,)):
-            key = _norm_ident(row["channel"], row["value"])
+        idents_of: dict[int, dict[str, set[str]]] = {}
+
+        def _index(entity_id: int, channel: str, value: str) -> None:
+            key = _norm_ident(channel, value)
             if key:
-                ident_index.setdefault((row["channel"], key), set()).add(
-                    row["entity_id"])
+                ident_index.setdefault((channel, key), set()).add(entity_id)
+                idents_of.setdefault(entity_id, {}).setdefault(
+                    channel, set()).add(key)
+
+        for row in self.con.execute(
+                "SELECT entity_id, channel, value FROM contact WHERE tenant_id=? "
+                "AND status='active'",       # a retired number identifies nobody
+                (self.tenant_id,)):
+            _index(row["entity_id"], row["channel"], row["value"])
         for entry in entries:
             name = (entry.get("name") or "").strip()
             if not name:
@@ -2368,12 +2868,20 @@ class Engine:
             for ident in idents:
                 holders |= ident_index.get(ident, set())
             exact = self._exact_candidates(name)
-            if len(exact) == 1:                       # unambiguous existing person
+            # One exact-name holder is a free merge ONLY when the identifiers do
+            # not contradict it: two cards both called "Arjun Rao" with disjoint
+            # numbers are two people until the user says otherwise (invariant 3),
+            # so the collision is created and listed for review, never folded.
+            clash = (exact[0] if len(exact) == 1 and self._idents_disjoint(
+                idents, idents_of.get(exact[0], {})) else None)
+            if len(exact) == 1 and clash is None:     # unambiguous existing person
                 pid = exact[0]
                 merged.append({"entity_id": pid, "name": name})
             else:
                 r = er.resolve(self.con, name, name, "person", self.tenant_id,
-                               embedder=self.embedder)
+                               embedder=self.embedder,
+                               note_vec=prepared.name_vecs.get(name),
+                               corpus=corpus)
                 holder = next(iter(holders)) if len(holders) == 1 else None
                 # A shared phone/email is worth far more than any name score, so
                 # the identifier decides and the name only vetoes the absurd. The
@@ -2387,17 +2895,19 @@ class Engine:
                     # Same identifier AND a compatible name: merge, keeping this
                     # file's spelling as an alias.
                     pid = holder
-                    er.add_alias(self.con, pid, name, self.tenant_id)
+                    corpus.add_alias(pid, name)
                     merged.append({"entity_id": pid, "name": name})
                 else:
-                    pid = er.create_entity(self.con, name, "person",
-                                           self.tenant_id)
+                    pid = corpus.create_entity(name)
                     created.append({"entity_id": pid, "name": name})
                     if len(holders) == 1:             # shared identifier, unlike name
                         target = next(iter(holders))
+                    elif clash is not None:           # same name, other numbers
+                        target = clash
                     elif (r.entity_id is not None
                           and r.decision in ("match", "confirm")
-                          and not self._idents_disjoint(idents, r.entity_id)):
+                          and not self._idents_disjoint(
+                              idents, idents_of.get(r.entity_id, {}))):
                         target = r.entity_id
                     else:
                         target = None
@@ -2414,15 +2924,8 @@ class Engine:
                 if not value:
                     continue
                 channel = c.get("channel", "other")
-                self.con.execute(
-                    "INSERT OR IGNORE INTO contact(tenant_id, entity_id, channel,"
-                    " value, source_note_id, created_at) VALUES(?,?,?,?,?,?)",
-                    (self.tenant_id, pid,
-                     channel if channel in CHANNELS else "other",
-                     value, note_id, ts))
-                key = _norm_ident(channel, value)
-                if key:
-                    ident_index.setdefault((channel, key), set()).add(pid)
+                self._write_contact(pid, channel, value, note_id, ts)
+                _index(pid, channel, value)
         self.con.commit()
         return {"note_id": note_id, "created": created, "merged": merged,
                 "needs_review": review}

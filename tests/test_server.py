@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from relation_os.config import Config, ServerConfig
@@ -14,7 +15,7 @@ def client(tmp_path, internal_token: str = ""):
 
 def test_note_ask_brief_flow(tmp_path):
     c, h = client(tmp_path)
-    r = c.post("/notes", json={"text":
+    r = c.post("/v1/notes", json={"text":
         "person: Arjun; int: fountain pens; loop: ask about surgery @2026-08-15"},
                headers=h)
     assert r.status_code == 200 and len(r.json()["facts"]) == 2
@@ -22,25 +23,25 @@ def test_note_ask_brief_flow(tmp_path):
     assert note_facts["ask about surgery"]["event_date"] == "2026-08-15"
     assert note_facts["ask about surgery"]["event_time"] is None
 
-    r = c.get("/ask", params={"q": "pens"}, headers=h)
+    r = c.get("/v1/ask", params={"q": "pens"}, headers=h)
     pens = next(x for x in r.json()["results"] if "pens" in x["text"])
     assert "event_date" in pens and "event_time" in pens
 
-    r = c.get("/brief/Arjun", headers=h)
+    r = c.get("/v1/brief/Arjun", headers=h)
     b = r.json()["briefing"]
     assert b[0]["is_loop"] is True and len(b) <= 3
     assert b[0]["event_date"] == "2026-08-15"
 
-    listed = c.get("/facts", headers=h).json()["facts"]
+    listed = c.get("/v1/facts", headers=h).json()["facts"]
     surgery = next(f for f in listed if "surgery" in f["text"])
     assert surgery["event_date"] == "2026-08-15"
     pens_fact = next(f for f in listed if "pens" in f["text"])
     assert pens_fact["event_date"] is None
 
     fid = b[0]["fact_id"]
-    assert c.post(f"/loops/{fid}/resolve", headers=h).status_code == 200
+    assert c.post(f"/v1/loops/{fid}/resolve", headers=h).status_code == 200
     assert all(x["fact_id"] != fid
-               for x in c.get("/brief/Arjun", headers=h).json()["briefing"])
+               for x in c.get("/v1/brief/Arjun", headers=h).json()["briefing"])
 
 
 def test_gray_zone_asks_before_writing_anything(tmp_path):
@@ -49,8 +50,8 @@ def test_gray_zone_asks_before_writing_anything(tmp_path):
     that node behind for good, and the next 'Arjoon' note would then be asked
     about the junk node instead of about Arjun."""
     c, h = client(tmp_path)
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    r = c.post("/notes", json={"text": "person: Arjoon; hea: knee surgery"},
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: Arjoon; hea: knee surgery"},
                headers=h).json()
 
     assert r["pending_confirms"] == []
@@ -60,13 +61,13 @@ def test_gray_zone_asks_before_writing_anything(tmp_path):
     assert ref["allow_new"] is True            # "no, a different Arjoon"
     # Nothing was written while the question was open.
     assert [p["canonical_name"] for p in
-            c.get("/entities", headers=h).json()["entities"]] == ["Arjun"]
+            c.get("/v1/entities", headers=h).json()["entities"]] == ["Arjun"]
 
     # Answering "yes, that Arjun" reaches the same end state the merge used to,
     # without a duplicate ever existing.
-    c.post(f"/references/{ref['id']}/select",
+    c.post(f"/v1/references/{ref['id']}/select",
            json={"candidate_id": ref["candidates"][0]["id"]}, headers=h)
-    people = c.get("/entities", headers=h).json()["entities"]
+    people = c.get("/v1/entities", headers=h).json()["entities"]
     assert len(people) == 1 and people[0]["facts"] == 2
 
 
@@ -74,16 +75,16 @@ def test_gray_zone_someone_else_creates_the_new_entity(tmp_path):
     """The other answer: it really is a different person. The node is created
     now, on the answer — never speculatively at ask time."""
     c, h = client(tmp_path)
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    r = c.post("/notes", json={"text": "person: Arjoon; hea: knee surgery"},
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: Arjoon; hea: knee surgery"},
                headers=h).json()
     ref = r["pending_references"][0]
 
-    out = c.post(f"/references/{ref['id']}/select",
+    out = c.post(f"/v1/references/{ref['id']}/select",
                  json={"candidate_id": None}, headers=h).json()
     assert out["pending_references"] == []
     people = {p["canonical_name"]: p["facts"]
-              for p in c.get("/entities", headers=h).json()["entities"]}
+              for p in c.get("/v1/entities", headers=h).json()["entities"]}
     assert people == {"Arjun": 1, "Arjoon": 1}
 
 
@@ -100,7 +101,7 @@ def _seed_people(c, h, n: int) -> list[str]:
     """
     names = [f"Erin{i:03d}" for i in range(n)]
     for name in names:
-        c.post("/notes", json={"text": f"person: {name}; int: cricket"},
+        c.post("/v1/notes", json={"text": f"person: {name}; int: cricket"},
                headers=h)
     return names
 
@@ -111,18 +112,18 @@ def test_entities_paginates_and_caps_the_page_size(tmp_path):
     c, h = client(tmp_path)
     names = _seed_people(c, h, 120)
 
-    first = c.get("/entities", headers=h).json()
+    first = c.get("/v1/entities", headers=h).json()
     assert len(first["entities"]) == 50          # default page
     assert first["total"] == len(names) == 120  # ...of a known whole
     assert first["limit"] == 50 and first["offset"] == 0
 
-    capped = c.get("/entities", params={"limit": 500}, headers=h).json()
+    capped = c.get("/v1/entities", params={"limit": 500}, headers=h).json()
     assert len(capped["entities"]) == 100 and capped["limit"] == 100
 
     # Junk bounds land on the page, not on a 500 or an empty list.
-    assert len(c.get("/entities", params={"limit": 0}, headers=h)
+    assert len(c.get("/v1/entities", params={"limit": 0}, headers=h)
                .json()["entities"]) == 1
-    assert c.get("/entities", params={"offset": -5}, headers=h
+    assert c.get("/v1/entities", params={"offset": -5}, headers=h
                  ).json()["offset"] == 0
 
 
@@ -134,25 +135,25 @@ def test_entities_pages_tile_the_graph_exactly_once(tmp_path):
 
     walked = []
     for offset in range(0, 120, 25):
-        page = c.get("/entities", params={"limit": 25, "offset": offset},
+        page = c.get("/v1/entities", params={"limit": 25, "offset": offset},
                      headers=h).json()
         walked += [p["id"] for p in page["entities"]]
     assert len(walked) == len(set(walked)) == len(names)
 
-    beyond = c.get("/entities", params={"offset": 500}, headers=h).json()
+    beyond = c.get("/v1/entities", params={"offset": 500}, headers=h).json()
     assert beyond["entities"] == [] and beyond["total"] == 120
 
 
 def test_graph_endpoint(tmp_path):
     c, h = client(tmp_path)
-    empty = c.get("/graph", headers=h).json()
+    empty = c.get("/v1/graph", headers=h).json()
     assert any(n["kind"] == "self" for n in empty["nodes"])
     assert empty["edges"] == []
 
-    c.post("/notes", json={
+    c.post("/v1/notes", json={
         "text": "person: Rashid; fam: my flatmate; edge: Rashid flatmate user"},
            headers=h)
-    g = c.get("/graph", headers=h).json()
+    g = c.get("/v1/graph", headers=h).json()
     names = {n["name"] for n in g["nodes"]}
     assert {"me", "Rashid"} <= names
     edge = next(e for e in g["edges"]
@@ -160,12 +161,12 @@ def test_graph_endpoint(tmp_path):
                 and e["b_name"] == "me")
     assert "edge_id" in edge
 
-    r = c.post(f"/forget-edge/{edge['edge_id']}", headers=h)
+    r = c.post(f"/v1/forget-edge/{edge['edge_id']}", headers=h)
     assert r.status_code == 200
     assert r.json()["text"] == "Rashid -flatmate-> me"
-    assert c.get("/graph", headers=h).json()["edges"] == []
-    assert c.post(f"/forget-edge/{edge['edge_id']}", headers=h).status_code == 404
-    assert c.post("/forget-edge/9999", headers=h).status_code == 404
+    assert c.get("/v1/graph", headers=h).json()["edges"] == []
+    assert c.post(f"/v1/forget-edge/{edge['edge_id']}", headers=h).status_code == 404
+    assert c.post("/v1/forget-edge/9999", headers=h).status_code == 404
 
 
 def test_graph_person_filter_scopes_to_that_persons_neighborhood(tmp_path):
@@ -174,24 +175,24 @@ def test_graph_person_filter_scopes_to_that_persons_neighborhood(tmp_path):
     entity and edge in the graph came back regardless of who was asked
     about."""
     c, h = client(tmp_path)
-    c.post("/notes", json={
+    c.post("/v1/notes", json={
         "text": "person: Arjun; person: Rashid; edge: Arjun colleague Rashid"},
         headers=h)
-    c.post("/notes", json={
+    c.post("/v1/notes", json={
         "text": "person: Meera; edge: Meera flatmate Rashid"}, headers=h)
 
-    whole = c.get("/graph", headers=h).json()
+    whole = c.get("/v1/graph", headers=h).json()
     assert {"me", "Arjun", "Rashid", "Meera"} <= {n["name"] for n in whole["nodes"]}
     assert len(whole["edges"]) == 2
 
-    scoped = c.get("/graph", params={"person": "Arjun"}, headers=h).json()
+    scoped = c.get("/v1/graph", params={"person": "Arjun"}, headers=h).json()
     assert {n["name"] for n in scoped["nodes"]} == {"Arjun", "Rashid"}
     assert [e["relation"] for e in scoped["edges"]] == ["colleague"]
     assert "ambiguous" not in scoped
 
-    assert c.get("/graph", params={"person": "Nobody"},
+    assert c.get("/v1/graph", params={"person": "Nobody"},
                  headers=h).status_code == 404
-    assert c.get("/graph", params={"entity_id": 99999},
+    assert c.get("/v1/graph", params={"entity_id": 99999},
                  headers=h).status_code == 404
 
 
@@ -203,14 +204,14 @@ def test_graph_ambiguous_name_asks_instead_of_drawing_one(tmp_path):
     c, h = client(tmp_path)
     ids = _two_arjuns(c, h)
 
-    r = c.get("/graph", params={"person": "Arjun"}, headers=h).json()
+    r = c.get("/v1/graph", params={"person": "Arjun"}, headers=h).json()
     assert r["nodes"] == [] and r["edges"] == []
     amb = r["ambiguous"]
     assert amb["reference"] == "Arjun"
     assert {x["id"] for x in amb["candidates"]} == set(ids)
 
     # The answer is the id itself — no server-side pending row to reconcile.
-    picked = c.get("/graph", params={"entity_id": ids[1]}, headers=h).json()
+    picked = c.get("/v1/graph", params={"entity_id": ids[1]}, headers=h).json()
     assert "ambiguous" not in picked
     assert any(n["id"] == ids[1] for n in picked["nodes"])
 
@@ -260,21 +261,21 @@ def test_bot_graph_passes_the_person_argument(tmp_path, monkeypatch):
 
 def test_brief_unknown_404(tmp_path):
     c, h = client(tmp_path)
-    assert c.get("/brief/Nobody", headers=h).status_code == 404
+    assert c.get("/v1/brief/Nobody", headers=h).status_code == 404
 
 
 def test_missing_tenant_header_rejected(tmp_path):
     c, _ = client(tmp_path)
-    assert c.post("/notes", json={"text": "person: X; int: y"}).status_code == 401
+    assert c.post("/v1/notes", json={"text": "person: X; int: y"}).status_code == 401
 
 
 def test_internal_token_required_when_configured(tmp_path):
     c, _ = client(tmp_path, internal_token="secret")
     # header without token
-    r = c.post("/notes", json={"text": "person: X; int: y"},
-               headers={"X-User-Id": "cli"})
+    r = c.post("/v1/notes", json={"text": "person: X; int: y"},
+               headers={"X-User-Id": "cli:local"})
     assert r.status_code == 401
-    r = c.post("/notes", json={"text": "person: X; int: y"},
+    r = c.post("/v1/notes", json={"text": "person: X; int: y"},
                headers=tenant_headers(internal_token="secret"))
     assert r.status_code == 200
 
@@ -282,25 +283,25 @@ def test_internal_token_required_when_configured(tmp_path):
 def test_tenants_are_isolated(tmp_path):
     c, _ = client(tmp_path)
     ha, hb = tenant_headers(111), tenant_headers(222)
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=ha)
-    c.post("/notes", json={"text": "person: Meera; int: classical dance"}, headers=hb)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=ha)
+    c.post("/v1/notes", json={"text": "person: Meera; int: classical dance"}, headers=hb)
 
-    people_a = c.get("/entities", headers=ha).json()["entities"]
-    people_b = c.get("/entities", headers=hb).json()["entities"]
+    people_a = c.get("/v1/entities", headers=ha).json()["entities"]
+    people_b = c.get("/v1/entities", headers=hb).json()["entities"]
     assert [p["canonical_name"] for p in people_a] == ["Arjun"]
     assert [p["canonical_name"] for p in people_b] == ["Meera"]
 
-    assert c.get("/brief/Arjun", headers=hb).status_code == 404
-    ask_b = c.get("/ask", params={"q": "fountain pens"}, headers=hb).json()["results"]
+    assert c.get("/v1/brief/Arjun", headers=hb).status_code == 404
+    ask_b = c.get("/v1/ask", params={"q": "fountain pens"}, headers=hb).json()["results"]
     assert not any(x["entity"] == "Arjun" or "pens" in x["text"] for x in ask_b)
-    ask_a = c.get("/ask", params={"q": "pens"}, headers=ha).json()["results"]
+    ask_a = c.get("/v1/ask", params={"q": "pens"}, headers=ha).json()["results"]
     assert any("pens" in x["text"] for x in ask_a)
 
     # Cross-tenant merge / forget must fail closed
     pid_a = people_a[0]["id"]
-    people_b_again = c.get("/entities", headers=hb).json()["entities"]
+    people_b_again = c.get("/v1/entities", headers=hb).json()["entities"]
     pid_b = people_b_again[0]["id"]
-    assert c.post("/confirm",
+    assert c.post("/v1/confirm",
                   json={"dup_id": pid_b, "target_id": pid_a},
                   headers=ha).status_code == 404
 
@@ -407,7 +408,7 @@ def test_bot_entities_omits_footer_on_a_small_graph(tmp_path, monkeypatch):
     _wire_bot(c, cfg, monkeypatch)
 
     assert bot.handle(1, "/entities", 42) == "graph is empty"
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"},
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"},
            headers=tenant_headers(42))
     listed = bot.handle(1, "/entities", 42)
     assert "1 - Arjun — 1 facts" in listed
@@ -597,23 +598,23 @@ def test_facts_person_filter_scopes_to_that_person(tmp_path):
     dropped on the floor by both the bot and the endpoint, so every fact in the
     graph came back under a person's name."""
     c, h = client(tmp_path)
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    c.post("/notes", json={"text": "person: Rashid; int: cycling"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Rashid; int: cycling"}, headers=h)
 
-    every = c.get("/facts", headers=h).json()["facts"]
+    every = c.get("/v1/facts", headers=h).json()["facts"]
     assert {f["text"] for f in every} == {"fountain pens", "cycling"}
 
-    mine = c.get("/facts", params={"person": "Arjun"}, headers=h).json()["facts"]
+    mine = c.get("/v1/facts", params={"person": "Arjun"}, headers=h).json()["facts"]
     assert [f["text"] for f in mine] == ["fountain pens"]
 
     # Ownership follows briefing_by_id: a fact you merely participate in is yours.
-    c.post("/notes", json={"text": "person: Rashid; evt: dinner | with: Arjun"},
+    c.post("/v1/notes", json={"text": "person: Rashid; evt: dinner | with: Arjun"},
            headers=h)
     texts = {f["text"] for f in
-             c.get("/facts", params={"person": "Arjun"}, headers=h).json()["facts"]}
+             c.get("/v1/facts", params={"person": "Arjun"}, headers=h).json()["facts"]}
     assert "dinner" in texts
 
-    assert c.get("/facts", params={"person": "Nobody"},
+    assert c.get("/v1/facts", params={"person": "Nobody"},
                  headers=h).status_code == 404
 
 
@@ -642,7 +643,7 @@ def test_bot_facts_passes_the_person_argument(tmp_path, monkeypatch):
     bot.handle(1, "person: Arjun; int: fountain pens", uid)
     bot.handle(1, "person: Rashid; int: cycling", uid)
 
-    out = bot.handle(1, "/facts Arjun", uid)
+    out = bot.handle(1, "/facts Arjun", uid).text   # one person: a card
     assert "fountain pens" in out and "cycling" not in out
     assert "cycling" in bot.handle(1, "/facts", uid)
     assert "don't know anyone called Nobody" in bot.handle(1, "/facts Nobody", uid)
@@ -652,13 +653,13 @@ def _two_arjuns(c, h) -> list[int]:
     """Two entities literally called 'Arjun', via the path a user really takes:
     'another Arjun' parks (L1), and answering 'someone else' creates the
     namesake. Returns both ids."""
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    r = c.post("/notes", json={"text": "person: another Arjun; hea: knee surgery"},
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: another Arjun; hea: knee surgery"},
                headers=h).json()
     ref = r["pending_references"][0]
-    c.post(f"/references/{ref['id']}/select", json={"candidate_id": None},
+    c.post(f"/v1/references/{ref['id']}/select", json={"candidate_id": None},
            headers=h)
-    ids = [p["id"] for p in c.get("/entities", headers=h).json()["entities"]
+    ids = [p["id"] for p in c.get("/v1/entities", headers=h).json()["entities"]
            if p["canonical_name"] == "Arjun"]
     assert len(ids) == 2
     return ids
@@ -671,7 +672,7 @@ def test_facts_ambiguous_name_asks_instead_of_picking_one(tmp_path):
     c, h = client(tmp_path)
     ids = _two_arjuns(c, h)
 
-    r = c.get("/facts", params={"person": "Arjun"}, headers=h).json()
+    r = c.get("/v1/facts", params={"person": "Arjun"}, headers=h).json()
     assert r["facts"] == []                      # nothing guessed at
     amb = r["ambiguous"]
     assert amb["reference"] == "Arjun"
@@ -680,11 +681,11 @@ def test_facts_ambiguous_name_asks_instead_of_picking_one(tmp_path):
     assert all(x["hint"] for x in amb["candidates"])
 
     # The answer is the id itself — no server-side pending row to reconcile.
-    picked = c.get("/facts", params={"entity_id": ids[1]}, headers=h).json()
+    picked = c.get("/v1/facts", params={"entity_id": ids[1]}, headers=h).json()
     assert [f["text"] for f in picked["facts"]] == ["knee surgery"]
     assert "ambiguous" not in picked
 
-    assert c.get("/facts", params={"entity_id": 99999},
+    assert c.get("/v1/facts", params={"entity_id": 99999},
                  headers=h).status_code == 404
 
 
@@ -694,16 +695,16 @@ def test_facts_lookup_parks_nothing(tmp_path):
     cost the graph nothing — otherwise idle lookups breed pending rows."""
     c, h = client(tmp_path)
     _two_arjuns(c, h)
-    before = c.get("/export", headers=h).json()
+    before = c.get("/v1/export", headers=h).json()
     before.pop("exported_at")
 
-    c.get("/facts", params={"person": "Arjun"}, headers=h)   # asked, never answered
+    c.get("/v1/facts", params={"person": "Arjun"}, headers=h)   # asked, never answered
 
-    after = c.get("/export", headers=h).json()
+    after = c.get("/v1/export", headers=h).json()
     after.pop("exported_at")
     assert after == before
     # And the next note is still asked the same question, not a decayed one.
-    r = c.post("/notes", json={"text": "person: Arjun; wrk: joined Zoho"},
+    r = c.post("/v1/notes", json={"text": "person: Arjun; wrk: joined Zoho"},
                headers=h).json()
     assert len(r["pending_references"][0]["candidates"]) == 2
 
@@ -742,5 +743,72 @@ def test_bot_facts_asks_which_arjun_then_lists_the_tapped_one(tmp_path, monkeypa
     assert set(taps) == {f"f:{i}" for i in ids}
 
     out = bot.handle_callback(
-        {"id": "1", "data": f"f:{ids[1]}", "from": {"id": uid}})
+        {"id": "1", "data": f"f:{ids[1]}", "from": {"id": uid}}).text
     assert "knee surgery" in out and "fountain pens" not in out
+
+
+# --- hosted deployment: the API must fail closed -------------------------------
+# A hosted server binds 127.0.0.1 behind its reverse proxy, so "loopback" never
+# meant "only the bot can reach me". With no token, anyone could send
+# X-User-Id: <your telegram id> and read or erase your graph.
+
+GOOD_TOKEN = "x" * 32
+
+
+@pytest.mark.parametrize("server, starts", [
+    ({}, False),                                            # the old default
+    ({"host": "0.0.0.0"}, False),
+    ({"internal_token": "secret"}, False),                  # guessable
+    ({"allow_unauthenticated": True, "host": "0.0.0.0"}, False),
+    ({"allow_unauthenticated": True, "host": "api.example.com"}, False),
+    ({"allow_unauthenticated": True}, True),                # explicit dev opt-in
+    ({"allow_unauthenticated": True, "host": "::1"}, True),
+    ({"internal_token": GOOD_TOKEN, "host": "0.0.0.0"}, True),
+])
+def test_server_refuses_to_launch_with_an_open_api(tmp_path, monkeypatch,
+                                                   server, starts):
+    import sys
+
+    import uvicorn
+    import yaml
+
+    from relation_os import server as server_mod
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"db": {"path": str(tmp_path / "t.db")},
+                                    "server": server}))
+    launched = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: launched.append(kw))
+    monkeypatch.setattr(sys, "argv", ["server", str(path)])
+    if starts:
+        server_mod.main()
+        assert launched
+    else:
+        with pytest.raises(SystemExit, match="refusing to start"):
+            server_mod.main()
+        assert not launched
+
+
+def test_a_wrong_token_of_the_right_length_is_rejected(tmp_path):
+    c, _ = client(tmp_path, internal_token=GOOD_TOKEN)
+    near = GOOD_TOKEN[:-1] + "y"
+    r = c.post("/v1/notes", json={"text": "person: X; int: y"},
+               headers=tenant_headers(internal_token=near))
+    assert r.status_code == 401
+
+
+def test_push_roster_lists_every_chat_tenant_for_the_bot_only(tmp_path):
+    """Open signups leave the bot no allow-list to push to; the tenant table is
+    the roster. It lists other users, so it takes the bot's token — never a
+    tenant identity — and the CLI's non-chat tenant is not a recipient."""
+    c, _ = client(tmp_path, internal_token=GOOD_TOKEN)
+    for uid in (111, 222):
+        c.post("/v1/notes", json={"text": "person: X; int: y"},
+               headers=tenant_headers(uid, internal_token=GOOD_TOKEN))
+    c.post("/v1/notes", json={"text": "person: X; int: y"},
+           headers=tenant_headers("cli", internal_token=GOOD_TOKEN))
+    roster = "/v1/tenants/push-roster?provider=telegram"
+    assert c.get(roster).status_code == 401
+    assert c.get(roster, headers={"X-User-Id": "telegram:111"}).status_code == 401
+    r = c.get(roster, headers={"X-Internal-Token": GOOD_TOKEN})
+    assert r.status_code == 200
+    assert r.json() == {"provider": "telegram", "subjects": ["111", "222"]}

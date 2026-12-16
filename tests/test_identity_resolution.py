@@ -389,10 +389,10 @@ def test_llm_prompt_teaches_new_and_alias_rules():
 def test_server_carries_ask_context_and_split_and_alias(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Sahal; wrk: photographer; "
+    c.post("/v1/notes", json={"text": "person: Sahal; wrk: photographer; "
                                    "org: StudioKochi; "
                                    "edge: Sahal works_at StudioKochi"}, headers=h)
-    r = c.post("/notes", json={"text": "person: Sahal; org: CultGym; "
+    r = c.post("/v1/notes", json={"text": "person: Sahal; org: CultGym; "
                                        "edge: Sahal works_at CultGym"},
                headers=h).json()
     ref = r["pending_references"][0]
@@ -401,21 +401,21 @@ def test_server_carries_ask_context_and_split_and_alias(tmp_path):
     assert ref["conflict"]["claimed"] == "CultGym"
     assert ref["suspected_new"] is False
 
-    r = c.post("/notes", json={"text": "person: another Sahal; wrk: barber"},
+    r = c.post("/v1/notes", json={"text": "person: another Sahal; wrk: barber"},
                headers=h).json()
     ref = r["pending_references"][0]
     assert ref["suspected_new"] is True and ref["conflict"] is None
 
     # alias round-trip
-    r = c.post("/alias", json={"name": "Sahal", "alias": "Sahalu"}, headers=h)
+    r = c.post("/v1/alias", json={"name": "Sahal", "alias": "Sahalu"}, headers=h)
     assert r.status_code == 200 and r.json()["added"] is True
-    r = c.post("/alias", json={"name": "Nobody", "alias": "X"}, headers=h)
+    r = c.post("/v1/alias", json={"name": "Nobody", "alias": "X"}, headers=h)
     assert r.status_code == 422
 
     # split round-trip: 404 on junk, 200 on a real fact
-    assert c.post("/split/999999", headers=h).status_code == 404
-    fid = c.get("/facts", headers=h).json()["facts"][0]["fact_id"]
-    r = c.post(f"/split/{fid}", headers=h)
+    assert c.post("/v1/split/999999", headers=h).status_code == 404
+    fid = c.get("/v1/facts", headers=h).json()["facts"][0]["fact_id"]
+    r = c.post(f"/v1/split/{fid}", headers=h)
     assert r.status_code == 200 and r.json()["new_entity_id"]
 
 
@@ -470,7 +470,7 @@ def test_bot_split_and_alias_commands(monkeypatch):
     assert "moved 2 fact(s)" in out and "new 'Sahal'" in out
     out = bot.handle(1, "/alias Dishana = Disha", user_id=1)
     assert "'Disha' now also means" in out
-    assert ("http://127.0.0.1:8321/alias",
+    assert ("http://127.0.0.1:8321/v1/alias",
             {"name": "Dishana", "alias": "Disha"}) in calls
     # malformed: usage help, no HTTP call
     n = len(calls)

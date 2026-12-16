@@ -11,6 +11,7 @@ import json
 
 from fastapi.testclient import TestClient
 
+from relation_os import db
 from relation_os import config as cfg_mod
 from relation_os import embed as embed_mod
 from relation_os.config import Config, LLMConfig
@@ -60,19 +61,19 @@ def test_extraction_never_runs_under_the_lock(tmp_path, monkeypatch):
     h = tenant_headers()
 
     # Seed two spouses directly (explicit extraction bypasses the extractor).
-    eng = app.state.make_engine("cli")
+    eng = app.state.make_engine(str(db.CLI_IDENTITY))
     eng.ingest("seed", extraction=Extraction(
         entities=[EntityOut("Abhijith"), EntityOut("Archana"), EntityOut("Riya")],
         edges=[EdgeOut("Abhijith", "spouse", "Archana"),
                EdgeOut("Abhijith", "spouse", "Riya")]))
 
     # 1. /notes (plain grammar note) — extractor must run outside the lock.
-    r = c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+    r = c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
                headers=h)
     assert r.status_code == 200
 
     # 2. /notes (marriage sentence) -> a held reference; extractor outside lock.
-    r = c.post("/notes", json={"text": "Abhijith married on June 23, 2025"},
+    r = c.post("/v1/notes", json={"text": "Abhijith married on June 23, 2025"},
                headers=h).json()
     refs = r["pending_references"]
     assert refs, "expected an ambiguous-spouse pending reference"
@@ -81,12 +82,12 @@ def test_extraction_never_runs_under_the_lock(tmp_path, monkeypatch):
                    if cand["name"] == "Archana")
 
     # 3. /references/{id}/select re-extracts — also outside the lock.
-    r = c.post(f"/references/{ref_id}/select", json={"candidate_id": archana},
+    r = c.post(f"/v1/references/{ref_id}/select", json={"candidate_id": archana},
                headers=h)
     assert r.status_code == 200 and r.json()["pending_references"] == []
 
     # 4. /correct (provider=rule -> RuleCorrector) prepares the note outside lock.
-    r = c.post("/message", json={
+    r = c.post("/v1/message", json={
         "text": "person: Arjun; wrk: works at Voicestack, not Infosys"}, headers=h)
     assert r.status_code == 200 and r.json()["intent"] == "correction"
 
@@ -125,12 +126,35 @@ def test_graph_import_embeds_outside_the_lock(tmp_path, monkeypatch):
     c = TestClient(app)
     h = tenant_headers()
 
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
-    dump = c.get("/export", headers=h).json()
-    r = c.post("/import/graph",
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
+    dump = c.get("/v1/export", headers=h).json()
+    r = c.post("/v1/import/graph",
                files={"file": ("dump.json", json.dumps(dump), "application/json")},
                headers=tenant_headers(777))
     assert r.status_code == 200 and r.json()["restored"]["facts"] == len(dump["facts"])
+
+
+def test_contact_import_embeds_outside_the_lock(tmp_path, monkeypatch):
+    """Every imported name is scored by ER, whose s_ctx needs the name's vector.
+    Embedded row by row inside the import, a 2k-row book on a semantic embedder
+    was 2k network calls with every tenant frozen behind them; prepare_contacts
+    embeds the whole file before the lock is taken."""
+    holder: dict = {}
+    monkeypatch.setattr(
+        cfg_mod, "build_embedder",
+        lambda c: LockAwareEmbedder(embed_mod.HashEmbedder(), holder))
+    app = create_app(Config(db_path=str(tmp_path / "t.db")))
+    holder["lock"] = app.state.lock
+    c = TestClient(app)
+    h = tenant_headers()
+
+    c.post("/v1/notes", json={"text": "person: Arjun Rao; wrk: works at Infosys"},
+           headers=h)
+    csv = "Name,Phone\nArjun R,+91 98765 43210\nMa Clg Meenu,+91 91234 56789\n"
+    r = c.post("/v1/import/contacts", files={"file": ("c.csv", csv, "text/csv")},
+               headers=h)
+    assert r.status_code == 200, r.text
+    assert len(r.json()["created"]) == 2
 
 
 class LockAwareLLM:
@@ -161,12 +185,12 @@ def test_synthesis_llm_call_runs_outside_the_lock(tmp_path, monkeypatch):
     c = TestClient(app)
     h = tenant_headers()
 
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
            headers=h)
-    assert c.get("/answer", params={"q": "what does Arjun do?"},
+    assert c.get("/v1/answer", params={"q": "what does Arjun do?"},
                  headers=h).status_code == 200
     # The follow-up exercises recent_turns + the history block as well.
-    assert c.get("/answer", params={"q": "how do you know?"},
+    assert c.get("/v1/answer", params={"q": "how do you know?"},
                  headers=h).status_code == 200
 
 
@@ -183,10 +207,10 @@ def test_correction_llm_call_runs_outside_the_lock(tmp_path, monkeypatch):
     c = TestClient(app)
     h = tenant_headers()
 
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
     # LLMCorrector: phase_b runs the target-selection LLM + extraction, both
     # outside the lock; the assertions inside the fakes would fire otherwise.
-    r = c.post("/correct", json={
+    r = c.post("/v1/correct", json={
         "text": "person: Arjun; wrk: works at Voicestack, not Infosys"}, headers=h)
     assert r.status_code == 200
 
@@ -204,6 +228,6 @@ def test_facts_person_lookup_embeds_outside_the_lock(tmp_path, monkeypatch):
     c = TestClient(app)
     h = tenant_headers()
 
-    c.post("/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
-    r = c.get("/facts", params={"person": "Arjun"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
+    r = c.get("/v1/facts", params={"person": "Arjun"}, headers=h)
     assert r.status_code == 200 and len(r.json()["facts"]) == 1

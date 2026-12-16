@@ -1,23 +1,40 @@
-"""CLI: the whole product loop from a terminal.
+"""relation-os: one command for the whole package.
 
-  python -m relation_os.cli note  "person: Arjun; int: fountain pens"
-  python -m relation_os.cli ask   "what does arjun like"
-  python -m relation_os.cli brief Arjun
-  python -m relation_os.cli slice Arjun     # token-lean LLM context (§11 format)
-  python -m relation_os.cli export [out.json]            # full tenant JSON backup
-  python -m relation_os.cli import-contacts contacts.csv # CSV/vCard: ADDS people
-  python -m relation_os.cli import-graph dump.json --replace  # REPLACES the graph
+  relation-os init-config [PATH|-] [--docker] [--force]  # write a config.yaml
+  relation-os serve       [--config PATH]   # HTTP API (needs relation-os[server])
+  relation-os bot         [--config PATH]   # Telegram bot (talks to the API)
+  relation-os calibrate   [--config PATH]   # propose correction thresholds
+  relation-os migrate     [--check]         # back up, then upgrade the schema
+  relation-os backup      [DEST]            # consistent copy, safe while serving
+
+  relation-os note  "person: Arjun; int: fountain pens"   # grammar-mode ingest
+  relation-os ask   "what does arjun like"
+  relation-os brief Arjun
+  relation-os confirm <dup_id> <target_id>  # merge a gray-zone duplicate
+  relation-os slice Arjun                   # token-lean LLM context (§11 format)
+  relation-os export [out.json]             # the 'cli' graph as JSON
+  relation-os import-contacts contacts.csv  # CSV/vCard: ADDS people
+  relation-os import-graph dump.json --replace   # REPLACES the 'cli' graph
+
+Every command takes --config PATH (default ./config.yaml, else built-in
+defaults). The graph commands work on their own 'cli' tenant in the configured
+database; Telegram users' graphs are reached through the API, never here — the
+server is the sole writer of a database it serves (invariant 5).
+`migrate` and `backup` work on the whole file: `migrate` while the server is
+stopped (or just restart the server — it upgrades at startup, after a backup),
+`backup` at any time. `python -m relation_os ...` is the same command.
 """
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import sys
 
+from . import config as cfg_mod
 from . import db, importer
 from .engine import Engine
 from .extract import RuleExtractor, date_label
-
-DB_PATH = "relation_os.db"
 
 
 def render_path(con, path: list[tuple[str, bool, int]],
@@ -129,10 +146,15 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     aliases = ",".join(r["name"] for r in con.execute(
         "SELECT name FROM alias WHERE tenant_id=? AND entity_id=? AND name<>?",
         (eng.tenant_id, pid, p["canonical_name"])))
+    # Last touch: the channel and a precomputed distance (invariant 11), so
+    # "when did I last see Arjun?" is copied from the line, never subtracted.
+    touch = eng.last_touch([pid]).get(pid)
     lines = [f"P{pid} {p['canonical_name']}"
              + (f" | k:{p['kind']}" if p["kind"] != "person" else "")
              + (f" | a:{aliases}" if aliases else "")
-             + f" | i:{p['importance']:.1f}"]
+             + f" | i:{p['importance']:.1f}"
+             + (f" | l:{touch[1]} {eng.day_delta_phrase(touch[0])}"
+                if touch and touch[0] else "")]
     for _, f in items:
         d = eng.local_stamp(f["created_at"])        # tenant-tz 'yymmdd HH:MM'
         line = (f"F{f['id']} P{f['entity_id']} {d} {f['category']} "
@@ -153,11 +175,13 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
                      f"P{e['entity_b']}({e['nb']}){edge_attr_suffix(e)}")
     for c in con.execute(
             "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=? "
-            "ORDER BY created_at DESC LIMIT 5", (eng.tenant_id, pid)):
+            "AND status='active' ORDER BY created_at DESC LIMIT 5",
+            (eng.tenant_id, pid)):
         lines.append(f"C P{pid} {c['channel']} {c['value']}")
     for g in con.execute(
             "SELECT item, direction, occasion, event_date FROM gift "
-            "WHERE tenant_id=? AND entity_id=? ORDER BY created_at DESC LIMIT 8",
+            "WHERE tenant_id=? AND entity_id=? AND status='active' "
+            "ORDER BY created_at DESC LIMIT 8",
             (eng.tenant_id, pid)):
         lines.append(f"G P{pid} {g['direction']} {g['item']}"
                      + (f" ({g['occasion']})" if g["occasion"] else "")
@@ -165,14 +189,120 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) < 2:
-        print(__doc__)
+def _init_config(args: list[str]) -> int:
+    """Write a config.yaml from the packaged template with a fresh token.
+    Refuses to overwrite: an existing file holds keys and the token."""
+    docker, force = "--docker" in args, "--force" in args
+    paths = [a for a in args if not a.startswith("--")]
+    path = paths[0] if paths else cfg_mod.DEFAULT_PATH
+    text = cfg_mod.render_config(docker=docker)
+    if path == "-":
+        sys.stdout.write(text)
+        return 0
+    if os.path.exists(path) and not force:
+        print(f"{path} exists — not overwriting (pass --force to replace it)")
         return 1
-    con = db.connect(DB_PATH)
-    tid = db.ensure_tenant(con, "cli")
-    eng = Engine(con, RuleExtractor(), tid)
-    cmd, arg = argv[1], " ".join(argv[2:])
+    with open(path, "w") as fh:
+        fh.write(text)
+    os.chmod(path, 0o600)                 # it holds API keys and the token
+    print(f"wrote {path} with a fresh server.internal_token; "
+          f"add your API keys and telegram.bot_token")
+    return 0
+
+
+def _migrate(cfg: cfg_mod.Config, args: list[str]) -> int:
+    """`migrate --check`: report, exit 1 if steps are pending (for deploy
+    scripts). `migrate`: back up, then apply them (db.upgrade_file — the same
+    path the server takes at startup)."""
+    st = db.inspect(cfg.db_path)
+    print(f"database: {cfg.db_path}")
+    if not st.exists:
+        print(f"no database yet — it is created at schema v{db.SCHEMA_VERSION} "
+              f"on first use")
+        return 0
+    print(f"schema:   v{st.version} (this relation-os: v{db.SCHEMA_VERSION})")
+    if st.current:
+        print("up to date")
+        return 0
+    for m in st.pending:
+        print(f"  pending v{m.version}: {m.name}")
+    if "--check" in args:
+        return 1
+    up = db.upgrade_file(cfg.db_path)
+    print(f"backup:   {up.backup_path}")
+    print(f"migrated: v{up.from_version} -> v{up.to_version}")
+    return 0
+
+
+def _backup(cfg: cfg_mod.Config, args: list[str]) -> int:
+    """`backup [DEST]`: DEST a file, or a directory to write a stamped file
+    into; default <db dir>/backups/. The photos in db.media_dir are files, not
+    part of the database: copy that directory too."""
+    dest = args[0] if args else db.backup_path(cfg.db_path)
+    if os.path.isdir(dest):
+        dest = db.backup_path(cfg.db_path, backup_dir=dest)
+    b = db.backup(cfg.db_path, dest)
+    print(f"backed up {cfg.db_path} -> {b.path} "
+          f"(schema v{b.version}, {b.size} bytes, integrity ok)")
+    print(f"photos are files, not in the database: also copy {cfg.media_dir}/")
+    return 0
+
+
+# Whole-file storage commands: no tenant, no embedder, and they must work on a
+# file of ANY schema version — so they never go through open_store.
+_STORE_COMMANDS = {"migrate": _migrate, "backup": _backup}
+
+# Commands that run a whole program (module, the pip extra its third-party
+# imports come from or None); each program owns its own config handling.
+_PROGRAMS = {"serve": ("server", "server"), "bot": ("telegram_bot", None),
+             "calibrate": ("calibrate", None)}
+_GRAPH_COMMANDS = {"note", "ask", "brief", "confirm", "slice", "export",
+                   "import-contacts", "import-graph"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv if argv is None else argv
+    path, args = cfg_mod.split_config_arg(argv[1:])
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0 if args else 1
+    cmd, rest = args[0], args[1:]
+    if cmd == "init-config":
+        return _init_config(rest)
+    if cmd in _PROGRAMS:
+        module, extra = _PROGRAMS[cmd]
+        try:
+            program = importlib.import_module(f".{module}", __package__)
+        except ModuleNotFoundError as e:
+            # Only a missing third-party module is an install problem; a
+            # missing module of our own is a real bug and must surface.
+            if extra is None or (e.name or "").partition(".")[0] == __package__:
+                raise
+            raise SystemExit(f"relation-os {cmd} needs the [{extra}] extra "
+                             f"(missing module {e.name!r}): "
+                             f"pip install 'relation-os[{extra}]'") from None
+        return program.main(["--config", path] if path else [])
+    if cmd not in _GRAPH_COMMANDS and cmd not in _STORE_COMMANDS:
+        print(f"unknown command: {cmd}\n{__doc__}")   # before opening (creating) a DB
+        return 1
+    cfg = cfg_mod.load_for_cli(path)
+    try:
+        if cmd in _STORE_COMMANDS:
+            return _STORE_COMMANDS[cmd](cfg, rest)
+        # Grammar-mode graph commands: the configured database and embedder
+        # (open_store reconciles the vector space), the deterministic extractor.
+        # An outdated schema is refused here, never migrated (only `migrate`
+        # and the server upgrade a file).
+        store = cfg_mod.open_store(cfg)
+    except (db.SchemaError, OSError, ValueError) as exc:
+        raise SystemExit(f"{cmd}: {exc}") from None
+    con, embedder = store.con, store.embedder
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
+    # The media store too: `import-graph --replace` sweeps the photo files its
+    # replaced rows named, exactly as the server's restore does.
+    eng = Engine(con, RuleExtractor(), tid, embedder=embedder,
+                 media=cfg_mod.build_media_store(cfg))
+    arg = " ".join(rest)
 
     if cmd == "note":
         pending = eng.ingest(arg, auto_confirm=False)
@@ -244,4 +374,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main())

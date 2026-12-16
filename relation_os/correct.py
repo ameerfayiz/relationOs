@@ -168,23 +168,25 @@ class RuleCorrector:
                               retract_ids=[], use_llm=False,
                               reattribute=detect_reattribution(text))
 
-    def phase_c(self, text: str, plan: CorrectionPlan) -> CorrectionResult:
+    def phase_c(self, text: str, plan: CorrectionPlan,
+                request=None) -> CorrectionResult:
         """DB writes (under lock): assert the new truth, then retract conflicts.
         A wrong-person correction short-circuits — facts MOVE (split_fact),
         nothing is asserted; unresolvable readings fall through to the normal
-        supersession path."""
+        supersession path. `request` (engine.ClientRequest) is stamped on the
+        correction's note, so a retry finds it instead of correcting twice."""
         if plan.reattribute is not None:
-            moved = self._apply_reattribution(text, plan.reattribute)
+            moved = self._apply_reattribution(text, plan.reattribute, request)
             if moved is not None:
                 return moved
-        note_id, new_rows, res = self._ingest_new(plan)
+        note_id, new_rows, res = self._ingest_new(plan, request)
         self._retract_by_conflict(plan, new_rows, res)
         res.retracted_edges = self._retract_conflicting_edges(note_id)
         return res
 
     # ---- wrong-person reattribution ----
-    def _apply_reattribution(self, text: str,
-                             reatt: dict) -> CorrectionResult | None:
+    def _apply_reattribution(self, text: str, reatt: dict,
+                             request=None) -> CorrectionResult | None:
         """Move the most recent note filed under `wrong_name` to the right
         person. Returns None to fall through: the reading was tentative, and
         only a person actually holding facts makes it real. Ingests NOTHING —
@@ -246,7 +248,7 @@ class RuleCorrector:
                     new_name = target_name       # named someone unknown: create
         # The correction utterance is provenance (invariant 2): "why did these
         # rows flip?" answers to this note.
-        correction_note = eng._new_note(text, now())
+        correction_note = eng._new_note(text, now(), request)
         moved = eng.split_fact(fact_id, target_id=target_id, new_name=new_name,
                                correction_note_id=correction_note)
         moved["from_entity_id"] = wrong_id
@@ -257,11 +259,12 @@ class RuleCorrector:
         return CorrectionResult(note_id=correction_note, reattributed=moved)
 
     # ---- shared commit helpers ----
-    def _ingest_new(self, plan: CorrectionPlan):
+    def _ingest_new(self, plan: CorrectionPlan, request=None):
         """Assert the new truth from the prepared note. Returns (note_id, new fact
         rows, seeded CorrectionResult). A correction still says something true."""
         con = self.eng.con
-        note_id = self.eng._new_note(plan.prepared.transcript, plan.prepared.ts)
+        note_id = self.eng._new_note(plan.prepared.transcript, plan.prepared.ts,
+                                     request)
         self.eng.ingest(plan.prepared.transcript, auto_confirm=True,
                         note_id=note_id, prepared=plan.prepared)
         new_rows = con.execute(
@@ -427,15 +430,18 @@ class LLMCorrector:
                               retract_ids=ids, use_llm=use_llm,
                               reattribute=reattribute)
 
-    def phase_c(self, text: str, plan: CorrectionPlan) -> CorrectionResult:
+    def phase_c(self, text: str, plan: CorrectionPlan,
+                request=None) -> CorrectionResult:
         """DB writes (under lock): assert the new truth, then supersede the
         model's targets — but only ids that were active in the pre-note snapshot
-        AND are still active now (guards the gap while the lock was released)."""
+        AND are still active now (guards the gap while the lock was released).
+        `request` is stamped on the correction's note (see RuleCorrector)."""
         if plan.reattribute is not None:
-            moved = self.fallback._apply_reattribution(text, plan.reattribute)
+            moved = self.fallback._apply_reattribution(text, plan.reattribute,
+                                                       request)
             if moved is not None:
                 return moved
-        note_id, new_rows, res = self.fallback._ingest_new(plan)
+        note_id, new_rows, res = self.fallback._ingest_new(plan, request)
         if not plan.use_llm:
             self.fallback._retract_by_conflict(plan, new_rows, res)
         else:

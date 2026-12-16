@@ -100,6 +100,9 @@ Rules:
   truly concerns that relationship; ordinary shared events need null.
 - recurrence: "yearly" on facts that repeat every year (birthday, anniversary,
   death anniversary) — the date still goes in event_date. Otherwise null.
+- interaction: "met"|"call"|"message"|"video"|"email" ONLY when the note-taker
+  personally met, called or messaged that person (put the others present in
+  participants); null for anything someone else reported, and for plans.
 - contacts: contact details SHARED ABOUT OTHERS (phone/email/handle).
   Never record the note-taker's own phone/email/handle.
 - gifts: things given or received, so the user never re-gifts.
@@ -119,7 +122,7 @@ Rules:
 - open_loops: things to ask/do later (follow-ups on future events, promises made).
 - Respond with ONLY this JSON, no markdown, no commentary:
 {{"entities":[{{"mention":"Name","kind":"person","aliases":[],"new":false}}],
- "facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null,"participants":[{{"person":"Other Name","role":"spouse"}}],"relation":null}}],
+ "facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null,"participants":[{{"person":"Other Name","role":"spouse"}}],"relation":null,"interaction":null}}],
 "open_loops":[{{"person":"Name","text":"ask about ...","event_date":null,"event_time":null}}],
 "edges":[{{"a":"Name","relation":"spouse","b":"Name","attrs":null}}],
 "contacts":[{{"person":"Name","channel":"phone","value":"..."}}],
@@ -247,6 +250,9 @@ class LLMExtractor:
         # spouse reference to be confirmed/resolved by the engine.
         if relation is None and category == "fam" and "married" in str(j.get("text", "")).lower():
             relation = "spouse"
+        # Raw: normalize_extraction (B13) owns the vocabulary and the date rule.
+        interaction = None if is_loop else j.get("interaction")
         return FactOut(j["person"], j["text"], category, date,
                        is_loop=is_loop, event_time=time_, recurrence=recur,
-                       participants=participants, relation=relation)
+                       participants=participants, relation=relation,
+                       interaction=interaction)

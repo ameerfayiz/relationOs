@@ -174,17 +174,17 @@ def test_export_includes_history_and_provenance():
 def test_export_endpoint_and_import_endpoint(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
 
-    dump = c.get("/export", headers=h).json()
+    dump = c.get("/v1/export", headers=h).json()
     assert any(p["canonical_name"] == "Arjun" for p in dump["entities"])
     assert len(dump["notes"]) == 1
 
-    r = c.post("/import/contacts",
+    r = c.post("/v1/import/contacts",
                files={"file": ("contacts.csv", CSV_TEXT, "text/csv")},
                headers=h).json()
     assert len(r["created"]) + len(r["merged"]) == 2
-    assert c.post("/import/contacts",
+    assert c.post("/v1/import/contacts",
                   files={"file": ("empty.csv", "Name,Email\n", "text/csv")},
                   headers=h).status_code == 422
 
@@ -421,25 +421,25 @@ def test_graph_import_seeds_self_when_the_dump_has_none():
 def test_graph_import_endpoint_replaces_the_callers_graph(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h, other = tenant_headers(), tenant_headers(777)
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
-    dump = c.get("/export", headers=h).json()
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    dump = c.get("/v1/export", headers=h).json()
 
-    c.post("/notes", json={"text": "person: Ghost; int: haunting"}, headers=other)
-    r = c.post("/import/graph",
+    c.post("/v1/notes", json={"text": "person: Ghost; int: haunting"}, headers=other)
+    r = c.post("/v1/import/graph",
                files={"file": ("dump.json", json.dumps(dump), "application/json")},
                headers=other)
     assert r.status_code == 200
-    people = [p["canonical_name"] for p in c.get("/export", headers=other).json()["entities"]]
+    people = [p["canonical_name"] for p in c.get("/v1/export", headers=other).json()["entities"]]
     assert "Arjun" in people and "Ghost" not in people
 
     # A .json that isn't an export says so, and changes nothing.
-    bad = c.post("/import/graph",
+    bad = c.post("/v1/import/graph",
                  files={"file": ("x.json", '{"nope": 1}', "application/json")},
                  headers=other)
     assert bad.status_code == 422 and "not a relation_os export" in bad.json()["detail"]
     assert "Arjun" in [p["canonical_name"]
-                       for p in c.get("/export", headers=other).json()["entities"]]
-    assert c.post("/import/graph",
+                       for p in c.get("/v1/export", headers=other).json()["entities"]]
+    assert c.post("/v1/import/graph",
                   files={"file": ("x.json", "not json at all", "application/json")},
                   headers=other).status_code == 422
 
@@ -477,7 +477,7 @@ def test_bot_restores_only_after_the_tap_and_reports_what_it_replaced(monkeypatc
 
     out = bot.handle_callback({"id": "cq1", "data": "gi", "from": {"id": 1}})
     assert posted["url"].endswith("/import/graph")
-    assert posted["headers"]["X-User-Id"] == "1"       # the tapper's own graph
+    assert posted["headers"]["X-User-Id"] == "telegram:1"  # the tapper's own graph
     assert "3 entities" in out and "9 facts" in out
     assert "5 entities" in out and "12 facts" in out   # what it replaced
     # The chip is consumed: a second tap must not wipe the graph they just restored.
@@ -510,7 +510,8 @@ def test_clear_erases_the_graph_but_keeps_the_tenant_usable():
 
     assert r["removed"] == {"entity": len(before["entities"]),
                             "fact": len(before["facts"]),
-                            "note": len(before["notes"])}
+                            "note": len(before["notes"]),
+                            "files": 0}        # no media store: rows only
     dump = e.export()
     assert dump["facts"] == [] and dump["notes"] == [] and dump["edges"] == []
     # SELF is re-seeded, not left deleted: the user keeps talking to the same bot.
@@ -540,27 +541,27 @@ def test_clear_keeps_the_timezone_and_other_tenants():
 def test_clear_endpoint_requires_the_confirm_token(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
 
     # An unconfirmed (or empty) call must never be enough to wipe a graph.
-    assert c.post("/clear", json={"confirm": "yes"}, headers=h).status_code == 422
-    assert c.post("/clear", json={}, headers=h).status_code == 422
-    assert len(c.get("/export", headers=h).json()["facts"]) == 1
+    assert c.post("/v1/clear", json={"confirm": "yes"}, headers=h).status_code == 422
+    assert c.post("/v1/clear", json={}, headers=h).status_code == 422
+    assert len(c.get("/v1/export", headers=h).json()["facts"]) == 1
 
-    r = c.post("/clear", json={"confirm": srv.CLEAR_CONFIRM}, headers=h)
+    r = c.post("/v1/clear", json={"confirm": srv.CLEAR_CONFIRM}, headers=h)
     assert r.status_code == 200 and r.json()["removed"]["fact"] == 1
-    assert c.get("/export", headers=h).json()["facts"] == []
+    assert c.get("/v1/export", headers=h).json()["facts"] == []
 
 
 def test_clear_endpoint_wipes_only_the_caller(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     mine, theirs = tenant_headers(), tenant_headers(777)
-    c.post("/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=mine)
-    c.post("/notes", json={"text": "person: Bala; int: philately"}, headers=theirs)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=mine)
+    c.post("/v1/notes", json={"text": "person: Bala; int: philately"}, headers=theirs)
 
-    c.post("/clear", json={"confirm": srv.CLEAR_CONFIRM}, headers=mine)
-    assert c.get("/export", headers=mine).json()["facts"] == []
-    assert len(c.get("/export", headers=theirs).json()["facts"]) == 1
+    c.post("/v1/clear", json={"confirm": srv.CLEAR_CONFIRM}, headers=mine)
+    assert c.get("/v1/export", headers=mine).json()["facts"] == []
+    assert len(c.get("/v1/export", headers=theirs).json()["facts"]) == 1
 
 
 def test_clear_confirm_token_matches_the_server():
@@ -594,8 +595,8 @@ def test_bot_clear_runs_on_the_tap_and_is_consumed(monkeypatch):
     bot.handle(555, "/clear", user_id=1)
     out = bot.handle_callback({"id": "cq1", "data": "ci", "from": {"id": 1}})
 
-    assert posted["payload"] == {"confirm": tb.CLEAR_CONFIRM}
-    assert posted["headers"]["X-User-Id"] == "1"    # the tapper's own graph
+    assert posted["payload"] == {"confirm": tb.CLEAR_CONFIRM, "scope": "graph"}
+    assert posted["headers"]["X-User-Id"] == "telegram:1"  # the tapper's own graph
     assert "4 entities" in out and "11 facts" in out
     assert "isn't open any more" in bot.handle_callback(
         {"id": "cq2", "data": "ci", "from": {"id": 1}})

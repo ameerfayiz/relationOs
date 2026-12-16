@@ -56,7 +56,7 @@ def test_mark_notified_is_idempotent_per_day():
 
 def _seed_due(c, h):
     due_date = (date.today() + timedelta(days=1)).isoformat()
-    c.post("/notes", json={"text": f"person: Arjun; hea: surgery @{due_date}"},
+    c.post("/v1/notes", json={"text": f"person: Arjun; hea: surgery @{due_date}"},
            headers=h)
 
 
@@ -65,25 +65,25 @@ def test_get_due_briefings_is_a_pure_read(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
     _seed_due(c, h)
-    first = c.get("/due-briefings", headers=h).json()["due"]
+    first = c.get("/v1/due-briefings", headers=h).json()["due"]
     assert first and first[0]["entity"] == "Arjun"
     assert first[0]["briefing"][0]["text"] == "surgery"
     # repeatable: no recording, so the same read returns the same thing
-    assert c.get("/due-briefings", headers=h).json()["due"] == first
+    assert c.get("/v1/due-briefings", headers=h).json()["due"] == first
     # and the push is still available afterwards
-    assert c.post("/due-briefings/claim", headers=h).json()["due"]
+    assert c.post("/v1/due-briefings/claim", headers=h).json()["due"]
 
 
 def test_claim_due_briefings_dedups_within_a_day(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
     _seed_due(c, h)
-    first = c.post("/due-briefings/claim", headers=h).json()["due"]
+    first = c.post("/v1/due-briefings/claim", headers=h).json()["due"]
     assert first and first[0]["entity"] == "Arjun"
     # a second claim the same day returns nothing (already notified)
-    assert c.post("/due-briefings/claim", headers=h).json()["due"] == []
+    assert c.post("/v1/due-briefings/claim", headers=h).json()["due"] == []
     # but the pure read still shows it
-    assert c.get("/due-briefings", headers=h).json()["due"]
+    assert c.get("/v1/due-briefings", headers=h).json()["due"]
 
 
 def test_bot_push_due_briefings_claims_and_sends(monkeypatch):
@@ -104,6 +104,7 @@ def test_bot_push_due_briefings_claims_and_sends(monkeypatch):
     assert calls[0][0] == "POST" and calls[0][1].endswith("/due-briefings/claim")
     chat, text = sent[0]
     assert chat == 999                        # chat_id == user_id for private chats
+    text = text.text                          # a Reply: the push carries chips
     assert "Arjun" in text and "knee surgery" in text and "in 1 day" in text
 
 
@@ -117,6 +118,50 @@ def test_bot_briefings_command_uses_the_pure_read(monkeypatch):
              "days_until": 0, "event_date": "2026-07-16", "event_time": None}]}]}
 
     monkeypatch.setattr(tb, "_http", fake_http)
-    out = tb.Bot(Config()).handle(1, "/briefings", user_id=1)
+    out = tb.Bot(Config()).handle(1, "/briefings", user_id=1).text
     assert calls[0][0] == "GET" and calls[0][1].endswith("/due-briefings")
     assert "Arjun" in out and "knee surgery" in out and "today" in out
+
+
+def test_open_signup_bot_pushes_to_every_tenant(monkeypatch):
+    """A hosted bot serves everyone (empty allow-list). It used to push to
+    nobody — the loop iterated the allow-list. The roster now comes from the
+    server, fetched with the bot's own credential, and one user's failure
+    (blocked the bot) never stops the others."""
+    calls = []
+
+    def fake_http(method, url, payload=None, headers=None):
+        calls.append((method, url, headers))
+        if "/tenants/push-roster" in url:
+            return {"provider": "telegram", "subjects": ["111", "222", "333"]}
+        if headers["X-User-Id"] == "telegram:222":
+            raise RuntimeError("Forbidden: bot was blocked by the user")
+        return {"due": [{"entity_id": 1, "entity": "Arjun", "briefing": [
+            {"fact_id": 5, "text": "knee surgery", "is_loop": False,
+             "days_until": 1, "event_date": "2026-07-17", "event_time": None}]}]}
+
+    sent = []
+    monkeypatch.setattr(tb, "_http", fake_http)
+    monkeypatch.setattr(tb.Bot, "send", lambda self, chat, text: sent.append(chat))
+    cfg = Config()
+    cfg.server.internal_token = "t" * 32
+    assert tb.Bot(cfg).push_all_due() == 2
+    assert sent == [111, 333]
+    roster_call = calls[0]
+    assert roster_call[1].endswith("/v1/tenants/push-roster?provider=telegram")
+    assert roster_call[2] == {"X-Internal-Token": "t" * 32}   # no tenant identity
+
+
+def test_allow_list_bot_never_asks_for_the_roster(monkeypatch):
+    calls = []
+
+    def fake_http(method, url, payload=None, headers=None):
+        calls.append(url)
+        return {"due": []}
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    cfg = Config()
+    cfg.telegram.allowed_user_ids = [42]
+    tb.Bot(cfg).push_all_due()
+    assert not any(u.endswith("/tenants/push-roster") for u in calls)
+    assert len(calls) == 1

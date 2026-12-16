@@ -19,7 +19,7 @@ from tests.conftest import tenant_headers
 
 def _engine(embedder=None):
     con = db.connect(":memory:")
-    tid = db.ensure_tenant(con, "cli")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
     return Engine(con, RuleExtractor(), tid, embedder=embedder)
 
 
@@ -147,9 +147,9 @@ def test_query_embedding_runs_outside_the_lock(tmp_path, monkeypatch):
     holder["lock"] = app.state.lock
     c = TestClient(app)
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Ravi; wrk: works at Goldman Sachs"},
+    c.post("/v1/notes", json={"text": "person: Ravi; wrk: works at Goldman Sachs"},
            headers=h)
-    r = c.get("/ask", params={"q": "finance"}, headers=h)
+    r = c.get("/v1/ask", params={"q": "finance"}, headers=h)
     assert r.status_code == 200
 
 

@@ -4,28 +4,41 @@ Design invariants:
 - Append-only: facts are never rewritten, only status-flipped.
 - Every fact carries provenance (source note id).
 - Embeddings stored as 256-dim float32 blobs; swap EMBED_DIM freely.
-- Multi-tenant: every graph row belongs to a tenant keyed by Telegram
-  sender id (or "cli" for local tooling). Each tenant has its own reserved
-  SELF node (kind='self').
+- Multi-tenant: every graph row belongs to a tenant. A tenant is reached
+  through an `Identity` — an identity provider's name plus that provider's
+  user id ("telegram:12345", "cli:local") — so no client's id scheme is baked
+  into the graph. Each tenant has its own reserved SELF node (kind='self').
 """
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
 
 EMBED_DIM = 256
+# Row status vocabularies (schema comments: fact active|resolved|stale, edge
+# active|stale). Every read path filters status='active', so a status outside
+# these is a row no reader will ever see.
+FACT_STATUSES = ("active", "resolved", "stale")
+EDGE_STATUSES = ("active", "stale")
+# Gifts and contacts retire like edges (migration 5): believed, or not any more.
+GIFT_STATUSES = CONTACT_STATUSES = EDGE_STATUSES
 
 # Reserved for the first tenant seeded in a fresh DB so existing tests and
 # slice formats that historically assumed SELF_ID==0 keep working for the
 # default "cli" (or first Telegram) namespace. Later tenants get an auto id.
 DEFAULT_SELF_ID = 0
 
+# The v1 BASELINE schema: what migration 1 creates. Released schema is never
+# edited in place — a change is a new numbered step at the end of `MIGRATIONS`
+# (below), so every database, whichever release created it, reaches the same
+# shape by the same path. Pinned by checksum in tests/test_migrations.py.
+# Connection settings (WAL, foreign keys) are not schema: `_open` applies them.
 SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-
 -- One row per Telegram sender (or 'cli'). Auto-provisioned on first use.
 CREATE TABLE IF NOT EXISTS tenant(
   id INTEGER PRIMARY KEY,
@@ -57,6 +70,9 @@ CREATE TABLE IF NOT EXISTS alias(
   UNIQUE(entity_id, name)
 );
 CREATE INDEX IF NOT EXISTS alias_tenant ON alias(tenant_id);
+-- Exact-name lookup (Engine._exact_candidates) runs per mention and per
+-- imported row: without this it scans every alias of the tenant.
+CREATE INDEX IF NOT EXISTS alias_tenant_lname ON alias(tenant_id, lower(name));
 
 -- One row per (alias, token). Keying a whole alias on its FIRST token is what
 -- this replaced: "Ma Clg Arun", "Ma Clg Sahala", ... all keyed to 'M', so the
@@ -103,6 +119,9 @@ CREATE TABLE IF NOT EXISTS fact(
 );
 CREATE INDEX IF NOT EXISTS fact_entity ON fact(entity_id, status);
 CREATE INDEX IF NOT EXISTS fact_tenant ON fact(tenant_id, status);
+-- One entity's active facts (er.Corpus.ctx, per ER candidate): the tenant
+-- equality would otherwise steer the planner onto fact_tenant, a tenant scan.
+CREATE INDEX IF NOT EXISTS fact_tenant_entity ON fact(tenant_id, entity_id, status);
 
 -- A fact may describe a shared event/claim: both spouses' wedding date, the
 -- people at a meeting, co-founders of a company, and so on. `fact.entity_id`
@@ -273,11 +292,14 @@ class Entity:
     importance: float
 
 
-# Additive column migrations for DBs created before the column existed.
-# CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so new columns
-# must be ALTERed in. Append-only: never drop or rewrite.
-# tenant_id is NOT migrated here — a pre-tenant DB must be deleted (reset_db).
-MIGRATIONS = [
+# ---- adopting databases created before schema versioning --------------------
+# Before versioning, every connect() inferred what to fix from the file's state:
+# a column ALTERed in when absent, one dropped while present, the person ->
+# entity rename. Those fixes are FROZEN here as part of migration 1, which is
+# how an unversioned (user_version 0) file reaches the baseline. Nothing new is
+# ever added to these lists — a schema change is a numbered migration.
+# tenant_id is NOT migrated — a pre-tenant DB must be deleted (reset_db).
+PREVERSION_ADD_COLUMNS = [
     ("fact", "event_time", "ALTER TABLE fact ADD COLUMN event_time TEXT"),
     ("entity", "kind",
      "ALTER TABLE entity ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'"),
@@ -321,7 +343,7 @@ MIGRATIONS = [
 # the blocking key it stopped being, which is how the label bug gets wired back
 # in. Phonetics live entirely in er.token_key now.
 # SQLite refuses DROP COLUMN while an index covers it, so order matters (>=3.35).
-DROP_MIGRATIONS = [
+PREVERSION_DROP_COLUMNS = [
     ("alias", "phonetic_key", (
         "DROP INDEX IF EXISTS alias_phon",
         "ALTER TABLE alias DROP COLUMN phonetic_key",
@@ -335,17 +357,16 @@ LEGACY_ERROR = (
 )
 
 
-def migrate(con: sqlite3.Connection) -> None:
-    for table, column, ddl in MIGRATIONS:
+def _adopt_preversion_columns(con: sqlite3.Connection) -> None:
+    for table, column, ddl in PREVERSION_ADD_COLUMNS:
         cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
         if column not in cols:
             con.execute(ddl)
-    for table, column, ddls in DROP_MIGRATIONS:
+    for table, column, ddls in PREVERSION_DROP_COLUMNS:
         cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
         if column in cols:
             for ddl in ddls:
                 con.execute(ddl)
-    con.commit()
 
 
 # Back-compat alias: the first tenant's SELF is usually id 0. Prefer
@@ -403,7 +424,6 @@ def _rename_person_to_entity(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
     for index in _ENTITY_INDEX_RENAMES:
         con.execute(f"DROP INDEX IF EXISTS {index}")
-    con.commit()
 
 
 def reset_db(path: str, media_dir: str | None = None) -> None:
@@ -425,34 +445,456 @@ def reset_db(path: str, media_dir: str | None = None) -> None:
                 os.rmdir(os.path.join(root, name))
 
 
-def connect(path: str = ":memory:", check_same_thread: bool = True) -> sqlite3.Connection:
+# ---- schema versioning --------------------------------------------------------
+# The file records its own schema version in SQLite's header (`PRAGMA
+# user_version`, the convention Android Room and browsers use). Migrations are
+# ordered, numbered and never edited once released; each runs in its own
+# transaction together with its version bump, so a failed step leaves the file
+# at the previous version, untouched. Opening a database never migrates it:
+# only `migrate` does — reached through `upgrade_file`, which backs up first
+# (the server at startup, `relation-os migrate` by hand). A brand-new file is
+# the exception: it has nothing to lose, so `connect` creates it at the latest
+# version.
+
+class SchemaError(RuntimeError):
+    """The file's schema does not match this code: opening it anyway would read
+    or write the wrong shape. The message says what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]     # runs inside a transaction
+    # Tables the step rebuilds (create new, copy, drop old, rename) — the
+    # standard way to change what ALTER TABLE cannot, e.g. drop a UNIQUE column.
+    # Foreign keys are switched off around such a step, as SQLite documents for
+    # a rebuild, and checked afterwards against the rebuilt tables.
+    rebuilds: tuple[str, ...] = ()
+
+
+def _statements(script: str) -> list[str]:
+    """Split a SQL script into statements (a trigger body's inner `;` included),
+    so a migration runs statement by statement inside ONE transaction —
+    executescript() would commit it first."""
+    out, buf = [], ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            out.append(buf.strip())
+            buf = ""
+    rest = [l for l in buf.splitlines() if l.strip() and not l.strip().startswith("--")]
+    if rest:
+        raise ValueError(f"incomplete SQL statement: {buf.strip()[:80]}")
+    return out
+
+
+def _v1_baseline(con: sqlite3.Connection) -> None:
+    """Create the baseline schema — or adopt a file created before versioning,
+    applying the state-detected fixes connect() used to run on every open."""
+    if _is_legacy_db(con):
+        raise SchemaError(LEGACY_ERROR)
+    _rename_person_to_entity(con)          # before SCHEMA: see its comment
+    for stmt in _statements(SCHEMA):       # IF NOT EXISTS: no-op on present tables
+        con.execute(stmt)
+    _adopt_preversion_columns(con)
+
+
+def _v2_tenant_identity(con: sqlite3.Connection) -> None:
+    """A tenant is reached through identities, not a Telegram column. Every
+    existing tenant keeps its id (so every graph row keeps its owner) and gets
+    the identity it was always addressed by: the CLI's literal 'cli' becomes
+    cli:local, every other tenant came through the Telegram bot."""
+    con.execute("""CREATE TABLE tenant_identity(
+      provider TEXT NOT NULL,             -- identity provider: telegram, cli, web, ...
+      subject TEXT NOT NULL,              -- that provider's user id
+      tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+      created_at REAL NOT NULL,
+      PRIMARY KEY(provider, subject)
+    ) WITHOUT ROWID""")
+    con.execute("CREATE INDEX tenant_identity_tenant ON tenant_identity(tenant_id)")
+    con.execute(
+        "INSERT INTO tenant_identity(provider, subject, tenant_id, created_at) "
+        "SELECT CASE telegram_user_id WHEN 'cli' THEN 'cli' ELSE 'telegram' END, "
+        "       CASE telegram_user_id WHEN 'cli' THEN 'local' ELSE telegram_user_id END, "
+        "       id, created_at FROM tenant")
+    con.execute("CREATE TABLE tenant_v2(id INTEGER PRIMARY KEY, "
+                "created_at REAL NOT NULL, tz TEXT)")
+    con.execute("INSERT INTO tenant_v2(id, created_at, tz) "
+                "SELECT id, created_at, tz FROM tenant")
+    con.execute("DROP TABLE tenant")
+    con.execute("ALTER TABLE tenant_v2 RENAME TO tenant")
+
+
+def _v3_note_client_key(con: sqlite3.Connection) -> None:
+    """A note remembers the client request that wrote it (the Idempotency-Key
+    header), so a retried request finds its note instead of writing a second
+    one. Unique per tenant; NULL for every note written without a key (the
+    partial index holds only keyed notes, and serves the lookup)."""
+    con.execute("ALTER TABLE note ADD COLUMN client_key TEXT")
+    con.execute("CREATE UNIQUE INDEX note_client_key ON note(tenant_id, client_key) "
+                "WHERE client_key IS NOT NULL")
+
+
+def _v4_request_records(con: sqlite3.Connection) -> None:
+    """What a keyed request asked, what it answered, and what it replaced.
+
+    client_fingerprint: a hash of the request a key was first used for — a key
+    reused for a DIFFERENT request is refused instead of replaying the first
+    one (an edited message used to be answered with its original's receipt and
+    silently dropped). NULL on v3 notes: their payload was never recorded.
+    client_receipt: the stored answer of a request whose outcome is not
+    provenance (a correction's retractions and asks are decided at that
+    moment); a note's receipt is still rebuilt from its rows.
+    revises_note_id: this note is an edit of that one — the provenance of every
+    row the edit retired ("why did it stop believing this?").
+    tenant.generation: bumped by every wholesale rewrite (clear, restore,
+    account deletion), so a request that planned against the graph and then
+    released the lock can tell its plan is void (a SELF id cannot: SQLite may
+    hand the re-seeded SELF the same rowid).
+    The source-note indexes serve the per-note reads every save makes (the
+    receipt, a revision's retirement): they used to scan the tenant's facts."""
+    con.execute("ALTER TABLE tenant ADD COLUMN generation INTEGER NOT NULL "
+                "DEFAULT 0")
+    con.execute("ALTER TABLE note ADD COLUMN client_fingerprint TEXT")
+    con.execute("ALTER TABLE note ADD COLUMN client_receipt TEXT")
+    con.execute("ALTER TABLE note ADD COLUMN revises_note_id INTEGER "
+                "REFERENCES note(id)")
+    con.execute("CREATE INDEX note_revises ON note(revises_note_id) "
+                "WHERE revises_note_id IS NOT NULL")
+    con.execute("CREATE INDEX fact_source_note ON fact(tenant_id, source_note_id)")
+    con.execute("CREATE INDEX edge_source_note ON edge(tenant_id, source_note_id)")
+
+
+def _v5_retire_gifts_and_contacts(con: sqlite3.Connection) -> None:
+    """Gifts and contacts gain a status, like edges: an edited message must be
+    able to retire the gift or phone number its earlier version logged
+    (append-only — they flip stale, never DELETE). The per-entity indexes serve
+    the slice's C/G lines (they scanned the tenant's contacts — thousands after
+    an import); the per-note ones serve the receipt and a revision's
+    retirement."""
+    for table in ("contact", "gift"):
+        con.execute(f"ALTER TABLE {table} ADD COLUMN status TEXT NOT NULL "
+                    "DEFAULT 'active'")
+        con.execute(f"CREATE INDEX {table}_entity ON "
+                    f"{table}(tenant_id, entity_id, status)")
+        con.execute(f"CREATE INDEX {table}_source_note ON "
+                    f"{table}(tenant_id, source_note_id)")
+
+
+def _v6_fact_interactions(con: sqlite3.Connection) -> None:
+    """fact.interaction: the note-taker met/called/messaged this fact's people
+    (vocabulary: extract.INTERACTIONS, validated at the extraction boundary and
+    on restore — no CHECK here, a released step cannot follow the vocabulary).
+    NULL on every existing fact: nothing told us those were interactions, and
+    guessing from text would invent history. No index of its own: a last-touch
+    read seeks a person's facts and participations through the existing
+    fact_tenant_entity / fact_participant_entity indexes (a partial
+    touch-only index was tried — the planner never chose it)."""
+    con.execute("ALTER TABLE fact ADD COLUMN interaction TEXT")
+
+
+# Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
+# a released step is never edited, renumbered or removed.
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, "baseline schema (adopts pre-versioning databases)", _v1_baseline),
+    Migration(2, "provider-neutral tenant identity", _v2_tenant_identity,
+              rebuilds=("tenant",)),
+    Migration(3, "idempotency key on notes", _v3_note_client_key),
+    Migration(4, "request fingerprints, receipts and note revisions",
+              _v4_request_records),
+    Migration(5, "gifts and contacts retire like edges",
+              _v5_retire_gifts_and_contacts),
+    Migration(6, "interactions on facts", _v6_fact_interactions),
+)
+SCHEMA_VERSION = MIGRATIONS[-1].version
+
+
+def schema_version(con: sqlite3.Connection) -> int:
+    return con.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _has_tables(con: sqlite3.Connection) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' "
+                       "LIMIT 1").fetchone() is not None
+
+
+def _newer_error(version: int) -> SchemaError:
+    return SchemaError(
+        f"the database is at schema v{version}, newer than this relation-os "
+        f"(v{SCHEMA_VERSION}); upgrade relation-os, or restore the backup taken "
+        f"before the upgrade")
+
+
+def pending_migrations(con: sqlite3.Connection) -> tuple[Migration, ...]:
+    """Steps this file still needs; refuses a file from a newer release."""
+    v = schema_version(con)
+    if v > SCHEMA_VERSION:
+        raise _newer_error(v)
+    return tuple(m for m in MIGRATIONS if m.version > v)
+
+
+def migrate(con: sqlite3.Connection) -> list[Migration]:
+    """Apply every pending step in order, each atomically with its version
+    bump. Re-reads the version under the write lock, so two processes racing
+    to create or upgrade one file apply each step once."""
+    applied = []
+    for m in MIGRATIONS:
+        # foreign_keys cannot change inside a transaction: switch it first.
+        fk_on = bool(m.rebuilds) and con.execute("PRAGMA foreign_keys").fetchone()[0]
+        if fk_on:
+            con.execute("PRAGMA foreign_keys=OFF")
+        try:
+            if _apply_step(con, m):
+                applied.append(m)
+        finally:
+            if fk_on:
+                con.execute("PRAGMA foreign_keys=ON")
+    return applied
+
+
+def _apply_step(con: sqlite3.Connection, m: Migration) -> bool:
+    """One step, atomically with its version bump; False if already applied."""
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        v = schema_version(con)
+        if v > SCHEMA_VERSION:
+            raise _newer_error(v)
+        if m.version <= v:
+            con.rollback()
+            return False
+        m.apply(con)
+        if m.rebuilds:
+            orphans = [r for r in con.execute("PRAGMA foreign_key_check")
+                       if r[2] in m.rebuilds]
+            if orphans:
+                raise SchemaError(f"migration v{m.version} left {len(orphans)} "
+                                  f"rows pointing at missing {m.rebuilds} rows")
+        con.execute(f"PRAGMA user_version={int(m.version)}")
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return True
+
+
+def _open(path: str, check_same_thread: bool = True) -> sqlite3.Connection:
+    """A connection with the per-connection settings and nothing else."""
     con = sqlite3.connect(path, check_same_thread=check_same_thread)
     con.row_factory = sqlite3.Row
-    if _is_legacy_db(con):
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA journal_mode=WAL")      # persistent; a no-op once set
+    return con
+
+
+def connect(path: str = ":memory:", check_same_thread: bool = True, *,
+            upgrade: bool = False) -> sqlite3.Connection:
+    """Open the graph. A new (empty) file is created at the latest schema; a
+    current one opens with NO DDL at all; an older one is refused unless
+    `upgrade` — prefer `upgrade_file`, which backs it up first."""
+    con = _open(path, check_same_thread)
+    try:
+        if _is_legacy_db(con):
+            raise SchemaError(LEGACY_ERROR)
+        pending = pending_migrations(con)
+        if pending:
+            if _has_tables(con) and not upgrade:
+                raise SchemaError(
+                    f"{path} is at schema v{schema_version(con)}; this relation-os "
+                    f"needs v{SCHEMA_VERSION}. Run `relation-os migrate` (it backs "
+                    f"the file up first), or start the server, which does the same")
+            migrate(con)
+    except BaseException:
         con.close()
-        raise RuntimeError(LEGACY_ERROR)
-    _rename_person_to_entity(con)
-    con.executescript(SCHEMA)
-    migrate(con)
+        raise
     # SELF is NOT seeded here — ensure_tenant() creates one SELF per tenant.
     return con
 
 
-def ensure_tenant(con: sqlite3.Connection, telegram_user_id: str | int) -> int:
-    """Return tenant id for this Telegram sender, creating + seeding SELF if new.
+@dataclass(frozen=True)
+class SchemaStatus:
+    path: str
+    exists: bool                 # the file holds a schema (any version)
+    version: int
+    pending: tuple[Migration, ...]
 
-    telegram_user_id is stored as text so CLI can use the literal 'cli'.
-    The first SELF row in a fresh DB is forced to id=0 (DEFAULT_SELF_ID) so
-    existing tests and docs stay coherent; later tenants get an auto id.
+    @property
+    def current(self) -> bool:
+        return not self.pending
+
+
+def _is_file_db(path: str) -> bool:
+    return bool(path) and path != ":memory:" and not path.startswith("file:")
+
+
+def _open_readonly(path: str) -> sqlite3.Connection:
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def inspect(path: str) -> SchemaStatus:
+    """Where a database file stands, read-only: nothing is created or changed."""
+    if not _is_file_db(path) or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return SchemaStatus(path, False, 0, MIGRATIONS)
+    con = _open_readonly(path)
+    try:
+        if _is_legacy_db(con):
+            raise SchemaError(LEGACY_ERROR)
+        exists = _has_tables(con)
+        version = schema_version(con)
+        pending = pending_migrations(con) if exists or version else MIGRATIONS
+    finally:
+        con.close()
+    return SchemaStatus(path, exists, version, pending)
+
+
+@dataclass(frozen=True)
+class Upgrade:
+    from_version: int
+    to_version: int
+    applied: tuple[str, ...]
+    backup_path: str | None
+
+
+def upgrade_file(path: str, backup_dir: str | None = None) -> Upgrade:
+    """THE upgrade path (server startup and `relation-os migrate`): back the
+    file up, then migrate it. A current file is untouched and gets no backup;
+    a new one has nothing to back up and is created by `connect`."""
+    st = inspect(path)
+    if st.current or not st.exists:
+        return Upgrade(st.version, st.version, (), None)
+    saved = backup(path, backup_path(path, f"pre-v{SCHEMA_VERSION}", backup_dir))
+    con = _open(path)
+    try:
+        applied = migrate(con)
+        to = schema_version(con)
+    finally:
+        con.close()
+    return Upgrade(st.version, to, tuple(f"v{m.version} {m.name}" for m in applied),
+                   saved.path)
+
+
+# ---- backup -------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Backup:
+    path: str
+    version: int
+    size: int
+
+
+def backup_path(db_path: str, tag: str = "", backup_dir: str | None = None) -> str:
+    """`<db dir>/backups/<db name>-<UTC stamp>[-tag].db` unless told otherwise."""
+    folder = backup_dir or os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                        "backups")
+    stem = Path(db_path).stem
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return os.path.join(folder, f"{stem}-{stamp}{'-' + tag if tag else ''}.db")
+
+
+def backup(src_path: str, dest_path: str) -> Backup:
+    """A consistent copy of a live database, safe while the server writes.
+
+    SQLite's online backup API copies every page in ONE step under a single
+    read transaction, so the copy is a snapshot of committed data — not the
+    torn file a plain `cp` of a WAL database can produce. The source is opened
+    read-only (a reader, never a second writer — invariant 5) and at any schema
+    version, which is the point: it runs before a migration. The copy is one
+    self-contained file (rollback journal, no -wal/-shm), private (0600),
+    integrity-checked, and written under a temporary name, so a failed backup
+    never looks like a good one."""
+    if not _is_file_db(src_path):
+        raise ValueError(f"cannot back up {src_path!r}: not a database file")
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"no database at {src_path}")
+    if os.path.exists(dest_path):
+        raise FileExistsError(f"{dest_path} exists — choose another destination")
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), mode=0o700, exist_ok=True)
+    partial = dest_path + ".partial"
+    os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        src = _open_readonly(src_path)
+        dst = sqlite3.connect(partial)
+        try:
+            src.backup(dst)                            # pages=-1: one step
+            dst.execute("PRAGMA journal_mode=DELETE")
+            check = dst.execute("PRAGMA quick_check").fetchone()[0]
+            version = schema_version(dst)
+        finally:
+            dst.close()
+            src.close()
+        if check != "ok":
+            raise SchemaError(f"backup failed its integrity check: {check}")
+        os.replace(partial, dest_path)
+    except BaseException:
+        if os.path.exists(partial):
+            os.remove(partial)
+        raise
+    return Backup(dest_path, version, os.path.getsize(dest_path))
+
+
+# ---- tenant identity -----------------------------------------------------------
+_PROVIDER = re.compile(r"[a-z][a-z0-9_.-]{0,31}")
+MAX_SUBJECT = 256
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Who a tenant is to the outside world: an identity provider and that
+    provider's user id — OIDC's issuer + subject. Written `provider:subject`
+    ("telegram:12345"), the form the API's X-User-Id header carries. The tenant
+    id itself is internal and never crosses the API."""
+    provider: str
+    subject: str
+
+    def __post_init__(self):
+        if not isinstance(self.provider, str) or not _PROVIDER.fullmatch(self.provider):
+            raise ValueError(f"identity provider {self.provider!r} must be lowercase "
+                             f"letters, digits, '_', '.' or '-' (max 32)")
+        if (not isinstance(self.subject, str) or not self.subject.strip()
+                or self.subject != self.subject.strip()
+                or not self.subject.isprintable()
+                or len(self.subject) > MAX_SUBJECT):
+            raise ValueError(f"identity subject must be 1-{MAX_SUBJECT} printable "
+                             f"characters without surrounding spaces")
+
+    @classmethod
+    def parse(cls, text: str) -> "Identity":
+        # Only the whole value is trimmed (HTTP's own optional whitespace): one
+        # identity has one spelling, so "telegram: 1" is refused, not aliased.
+        provider, sep, subject = (text or "").strip().partition(":")
+        if not sep:
+            raise ValueError("expected <provider>:<subject>, e.g. telegram:12345")
+        return cls(provider, subject)
+
+    def __str__(self) -> str:
+        return f"{self.provider}:{self.subject}"
+
+
+# The local CLI's own tenant ("cli" before identities existed).
+CLI_IDENTITY = Identity("cli", "local")
+
+
+def ensure_tenant(con: sqlite3.Connection, identity: Identity) -> int:
+    """The tenant this identity reaches, created (with its SELF) on first sight.
+
+    One primary-key lookup per call. The first SELF row in a fresh DB is
+    forced to id=0 (DEFAULT_SELF_ID) so existing tests and docs stay coherent;
+    later tenants get an auto id.
     """
-    uid = str(telegram_user_id)
+    if not isinstance(identity, Identity):
+        raise TypeError(f"ensure_tenant needs an Identity, not {identity!r}")
     row = con.execute(
-        "SELECT id FROM tenant WHERE telegram_user_id=?", (uid,)).fetchone()
+        "SELECT tenant_id FROM tenant_identity WHERE provider=? AND subject=?",
+        (identity.provider, identity.subject)).fetchone()
     if row:
-        return row["id"]
-    tid = con.execute(
-        "INSERT INTO tenant(telegram_user_id, created_at) VALUES(?,?)",
-        (uid, now())).lastrowid
+        return row["tenant_id"]
+    created = now()
+    tid = con.execute("INSERT INTO tenant(created_at) VALUES(?)", (created,)).lastrowid
+    con.execute(
+        "INSERT INTO tenant_identity(provider, subject, tenant_id, created_at) "
+        "VALUES(?,?,?,?)", (identity.provider, identity.subject, tid, created))
     # One reserved SELF node per tenant (invariant 10).
     taken = con.execute("SELECT 1 FROM entity WHERE id=?",
                         (DEFAULT_SELF_ID,)).fetchone()
@@ -489,6 +931,34 @@ def tenant_tz(con: sqlite3.Connection, tenant_id: int) -> str | None:
 def set_tenant_tz(con: sqlite3.Connection, tenant_id: int, tz: str | None) -> None:
     con.execute("UPDATE tenant SET tz=? WHERE id=?", (tz, tenant_id))
     con.commit()
+
+
+def delete_tenant(con: sqlite3.Connection, tenant_id: int) -> None:
+    """Remove a tenant and every identity that reaches it — ensure_tenant's
+    inverse. The caller owns the transaction and must already have wiped the
+    tenant's graph (Engine.delete_account): with foreign keys checked at COMMIT,
+    any row still pointing at this tenant fails the commit instead of being
+    orphaned."""
+    con.execute("DELETE FROM tenant_identity WHERE tenant_id=?", (tenant_id,))
+    con.execute("DELETE FROM tenant WHERE id=?", (tenant_id,))
+
+
+def push_roster(con: sqlite3.Connection, provider: str) -> list[str]:
+    """Every subject one provider knows a tenant by — who a client serving
+    everyone (the Telegram bot with open signups) pushes to. What a subject
+    means (a chat id) is the client's business, not the store's."""
+    Identity(provider, "-")                           # validates the name
+    return [r["subject"] for r in con.execute(
+        "SELECT subject FROM tenant_identity WHERE provider=? ORDER BY tenant_id",
+        (provider,))]
+
+
+def tenant_generation(con: sqlite3.Connection, tenant_id: int) -> int | None:
+    """How many wholesale rewrites (clear, restore) the tenant's graph has had;
+    None once the tenant is deleted. One primary-key read."""
+    row = con.execute("SELECT generation FROM tenant WHERE id=?",
+                      (tenant_id,)).fetchone()
+    return None if row is None else row[0]
 
 
 def tenant_self_id(con: sqlite3.Connection, tenant_id: int) -> int:

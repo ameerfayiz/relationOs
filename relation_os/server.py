@@ -2,20 +2,35 @@
 client (Telegram bot, future phone app, curl) goes through this.
 
   run the server:
-  python -m relation_os.server [config.yaml]
-  
+  relation-os serve [--config config.yaml]
+
   Answer context and question are logged at INFO with their size.
 
+Versioned: every endpoint lives under /v1 (API_PREFIX) except /health, the
+unversioned ops probe. A breaking change to a route's shape is a /v2, never an
+edit to /v1; FastAPI serves the contract at /openapi.json.
 
-Multi-tenant: every request must identify the caller via
-  X-User-Id: <tenant id|cli>
-and, when configured, prove bot identity via
+Idempotent writes: POST /notes, /notes/audio, /message and /correct accept
+  Idempotency-Key: <opaque request id, unique per user>
+A request whose key already wrote something writes nothing and answers the
+first answer with "replayed": true (a note's current receipt; a correction's
+stored outcome) — so a client may retry a timed-out or dropped write safely.
+Keys are kept on the note (forever, per tenant) with a fingerprint of the
+request: the same key for a DIFFERENT request is a 422, never a replay.
+Edits: /notes and /message take {"revises": "<key of the edited request>"};
+the note that request wrote is retired (facts and edges flip stale, an open
+question closes) and the new one records which note it revised.
+
+Multi-tenant: every request must identify the user via
+  X-User-Id: <provider>:<subject>        e.g. telegram:12345, cli:local, web:<uuid>
+and prove it is a trusted client via
   X-Internal-Token: <server.internal_token>
-The server auto-provisions a tenant (+ SELF node) on first sight and
-scopes every Engine to that tenant. Clients never share graphs.
+The provider is the client's identity namespace; the server auto-provisions a
+tenant (+ SELF node) on an identity's first sight and scopes every Engine to
+it. The internal tenant id never crosses the API. Clients never share graphs.
 
-Endpoints:
-  GET  /health
+Endpoints (all under /v1):
+  GET  /health                                   (unversioned)
   POST /message          {"text": "..."}        -> intent-classified + routed
   POST /notes            {"text": "..."}        -> saved facts + pending confirms
   POST /correct          {"text": "..."}        -> supersede wrong facts/edges
@@ -31,33 +46,43 @@ Endpoints:
                                                      scoped to one person's connected
                                                      neighborhood, same as /facts
   POST /loops/{fact_id}/resolve
+  POST /clear            {"confirm": "...", "scope": "graph"|"account"}
+                                                -> erase the graph, or the whole account
+  GET  /tenants/push-roster?provider=telegram    -> every subject of one provider (client token only)
 """
 from __future__ import annotations
 
+import contextlib
 import functools
+import hmac
 import json
 import logging
-import os
-import secrets
 import sys
 import threading
 import zoneinfo
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from . import __version__
 from . import config as cfg_mod
 from . import db
 from . import importer
 from . import intent as intent_mod
 from .answer import Synthesizer
 from .cli import slice_entity
-from .engine import Engine
+from .engine import (ClientRequest, Engine, IdempotencyConflict,
+                     check_client_key)
 from .extract import ExtractionError
 
-TENANT_HEADER = "X-User-Id"
+TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
+API_PREFIX = "/v1"
 TOKEN_HEADER = "X-Internal-Token"
+# A client's request id for a note-writing call: a retry with the same key
+# replays the note the first attempt wrote instead of writing another.
+IDEMPOTENCY_HEADER = "Idempotency-Key"
 ENTITIES_PAGE = 50        # GET /entities default page size
 ENTITIES_MAX_PAGE = 100   # ...and its hard ceiling, whatever the caller asks for
 logger = logging.getLogger(__name__)
@@ -80,18 +105,39 @@ def resolve_tz(raw: str) -> str | None:
     return _tz_index().get(raw.strip().lower())
 
 
+# Every integer the API accepts (ids, offsets, page sizes) ends up bound into a
+# SQLite INTEGER, which is 64-bit. A bare `int` admits more, and the overflow
+# then surfaced as a 500 from inside a handler. Typing the boundary makes FastAPI
+# answer 422 before any handler runs.
+SqlInt = Annotated[int, Field(ge=-2**63, le=2**63 - 1)]
+
+
 class NoteIn(BaseModel):
     text: str
 
 
+class MessageIn(NoteIn):
+    # The Idempotency-Key of an earlier request this one EDITS (a corrected
+    # chat message): the note that request wrote is replaced, not kept beside
+    # this one. Honored by /notes and /message; a key naming no note (the
+    # original was a question) revises nothing.
+    revises: str | None = None
+
+
+class TouchIn(BaseModel):
+    channel: str                       # extract.INTERACTIONS: met, call, message, ...
+    # The day it happened (YYYY-MM-DD, the tenant's calendar); omitted = today.
+    date: str | None = None
+
+
 class ConfirmIn(BaseModel):
-    dup_id: int
-    target_id: int
+    dup_id: SqlInt
+    target_id: SqlInt
 
 
 class ReferenceSelectionIn(BaseModel):
     # None = "none of these": the mention names someone new, created on select.
-    candidate_id: int | None = None
+    candidate_id: SqlInt | None = None
 
 
 class TzIn(BaseModel):
@@ -105,6 +151,9 @@ class AliasIn(BaseModel):
 
 class ClearIn(BaseModel):
     confirm: str
+    # graph: forget everything, keep the account (identity, timezone).
+    # account: forget the user too — identities, settings, photo files.
+    scope: Literal["graph", "account"] = "graph"
 
 
 # What POST /clear demands in its body. /import/graph at least has to be handed a
@@ -113,24 +162,60 @@ class ClearIn(BaseModel):
 # — it makes the destructive call impossible to make by accident.
 CLEAR_CONFIRM = "delete everything"
 
+# The 409 for a request that raced an erase or restore of the same graph.
+ERASED_IN_FLIGHT = ("your data was erased or restored while this request was "
+                    "being handled — nothing was saved; send it again if you "
+                    "still want it")
+
+
+class _TxLock:
+    """The DB lock, and the transaction boundary that goes with it.
+
+    Every request shares ONE connection, so a handler that wrote and then raised
+    used to leave its half-done write pending — and the NEXT request's commit,
+    for any tenant, made it permanent (a refused self-merge erased an entity's
+    aliases and edges exactly this way). Leaving the lock on an exception rolls
+    back whatever the block did not commit; a block that committed is untouched.
+    Same `locked()` surface as threading.Lock (tests/test_lock_hygiene.py).
+    """
+
+    def __init__(self, con):
+        self._lock = threading.Lock()
+        self._con = con
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is not None and self._con.in_transaction:
+                self._con.rollback()
+        finally:
+            self._lock.release()
+        return False
+
 
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     cfg = cfg or cfg_mod.load()
-    con = db.connect(cfg.db_path, check_same_thread=False)
-    con.execute("PRAGMA busy_timeout=5000")
-    extractor = cfg_mod.build_extractor(cfg)
-    embedder = cfg_mod.build_embedder(cfg)
     # Space identity: re-embed every fact if the configured embedder differs from
     # what produced the stored vectors. Runs once at startup, before serving — a
     # mismatched store must never be queried (Phase 2). No-op when tags match.
-    from . import embed as embed_mod
-    n_reembedded = embed_mod.reconcile_embedder(con, embedder)
+    # The server is the one process that upgrades the schema: at startup, after
+    # a backup, before serving anything (db.upgrade_file).
+    store = cfg_mod.open_store(cfg, check_same_thread=False, upgrade=True)
+    con, embedder, n_reembedded = store.con, store.embedder, store.reembedded
+    extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
     classifier = cfg_mod.build_intent_classifier(cfg)
-    os.makedirs(cfg.media_dir, exist_ok=True)
-    lock = threading.Lock()          # single SQLite conn, serialized access
-    app = FastAPI(title="relationOs", version="0.1")
+    media = cfg_mod.build_media_store(cfg)
+    lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
+    app = FastAPI(title="relationOs", version=__version__)
+    api = APIRouter(prefix=API_PREFIX)   # every route but the /health probe
 
     @app.exception_handler(ExtractionError)
     def _extraction_failed(request, exc: ExtractionError):
@@ -141,6 +226,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         sentence, never a 500."""
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.exception_handler(IdempotencyConflict)
+    def _key_reused(request, exc: IdempotencyConflict):
+        """One boundary for every keyed route: a key reused for a different
+        request is the client's error (422), never a replay of the first."""
+        return JSONResponse(status_code=422,
+                            content={"detail": f"{IDEMPOTENCY_HEADER}: {exc}"})
+
     # Uvicorn configures only its own loggers. Attach directly to this module's
     # logger so the answer context is always visible in the server terminal.
     if not logger.handlers:
@@ -148,6 +240,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         _h.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
         logger.addHandler(_h)
     logger.setLevel(logging.INFO)
+    if store.upgrade and store.upgrade.applied:
+        up = store.upgrade
+        logger.info("database schema v%d -> v%d (%s); backup before upgrade: %s",
+                    up.from_version, up.to_version, "; ".join(up.applied),
+                    up.backup_path)
     if n_reembedded:
         logger.info("re-embedded %d fact vectors into %s space",
                     n_reembedded, embedder.tag)
@@ -166,6 +263,17 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             len(question), question_bytes, max(1, question_bytes // 4),
             context, question)
 
+    def _require_internal(x_internal_token: str | None) -> None:
+        """The caller is the bot (the holder of server.internal_token). Compared
+        in constant time: `!=` leaks the matching prefix length through timing,
+        which a hosted server hands to anyone who can measure its replies. An
+        empty configured token is the dev opt-in `main()` allows only on a
+        loopback bind (ServerConfig.startup_error)."""
+        token = cfg.server.internal_token
+        if token and not hmac.compare_digest(
+                (x_internal_token or "").encode(), token.encode()):
+            raise HTTPException(401, "invalid or missing internal token")
+
     def _require_tenant(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -175,13 +283,28 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         Must be called under `lock` (or by a route that then acquires the lock
         before using the returned Engine) — Engine holds the shared connection.
         """
-        if cfg.server.internal_token:
-            if x_internal_token != cfg.server.internal_token:
-                raise HTTPException(401, "invalid or missing internal token")
+        _require_internal(x_internal_token)
         if not x_user_id or not str(x_user_id).strip():
             raise HTTPException(401, f"missing {TENANT_HEADER} header")
-        tid = db.ensure_tenant(con, str(x_user_id).strip())
-        return Engine(con, extractor, tid, embedder=embedder)
+        try:
+            identity = db.Identity.parse(x_user_id)
+        except ValueError as exc:
+            raise HTTPException(400, f"{TENANT_HEADER}: {exc}") from None
+        tid = db.ensure_tenant(con, identity)
+        return Engine(con, extractor, tid, embedder=embedder, media=media)
+
+    @contextlib.contextmanager
+    def _relock(eng: Engine):
+        """Re-enter the lock with an engine built in an EARLIER lock block. The
+        lock was released meanwhile (network work, invariant 16) and another
+        request may have rewritten this tenant wholesale — /clear, a restore,
+        account deletion — so what the engine read (its SELF id, the ids it
+        planned with, the tenant itself) may name nothing now. Writing then
+        used to fail on a foreign key as a 500; it is a 409, nothing written."""
+        with lock:
+            if not eng.is_current():
+                raise HTTPException(409, ERASED_IN_FLIGHT)
+            yield
 
     def _eng(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -234,25 +357,110 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             }),
         }])
         return {"note_id": nid, **writeset,
-                "pending_confirms": confirms, "pending_references": references}
+                "pending_confirms": confirms, "pending_references": references,
+                # an edited message: the earlier note this one replaced
+                "revises_note_id": result.get("revises_note_id"),
+                "replayed": result.get("replayed", False)}
 
-    @app.post("/notes")
-    def add_note(
-            body: NoteIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
-    ):
+    def _touch_body(eng: Engine, touch: tuple[str, str] | None) -> dict | None:
+        """A last touch as the API returns it, its distance precomputed in the
+        tenant's calendar (invariant 11: no client subtracts dates)."""
+        if touch is None or touch[0] is None:
+            return None
+        return {"date": touch[0], "channel": touch[1],
+                "ago": eng.day_delta_phrase(touch[0])}
+
+    def _replay(x_user_id, x_internal_token, idempotency_key, *request):
+        """(engine, request, earlier result or None): the idempotency check every
+        keyed route makes FIRST — before extraction, transcription or intent
+        classification, so a retry costs no provider call. `request` is what is
+        fingerprinted (route + payload): the same key for a different request is
+        an IdempotencyConflict (422). Checked again under the write lock for a
+        retry that raced the original."""
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-        # Extraction + embedding are (post-Phase-2) network calls: do them OUTSIDE
-        # the lock, then ingest the prepared note under it (CLAUDE.md invariant).
-        prepared = eng.prepare_note(body.text)
-        with lock:
-            return _note_response(eng, eng.defer_or_ingest(body.text, prepared=prepared))
+            try:
+                req = ClientRequest.of(idempotency_key, *request)
+            except ValueError as exc:
+                raise HTTPException(400, f"{IDEMPOTENCY_HEADER}: {exc}") from None
+            return eng, req, eng.replay_note(req)
 
-    @app.post("/references/{reference_id}/select")
+    def _revises(raw: str | None) -> str | None:
+        try:
+            return None if raw is None else check_client_key(raw)
+        except ValueError as exc:
+            raise HTTPException(422, f"revises: {exc}") from None
+
+    def _replayed(eng: Engine, replay: dict) -> tuple[str, dict]:
+        """(intent, body) of an earlier request's answer. A correction stored
+        its receipt; a note's is rebuilt from its rows. Caller holds the lock."""
+        if "receipt" in replay:
+            return intent_mod.CORRECTION, {**replay["receipt"], "replayed": True}
+        return intent_mod.NOTE, _note_response(eng, replay)
+
+    def _save_note(eng: Engine, text: str, req: ClientRequest | None,
+                   revises: str | None) -> tuple[str, dict]:
+        # Extraction + embedding are network calls: OUTSIDE the lock, then
+        # ingest the prepared note under it (invariant 16).
+        prepared = eng.prepare_note(text)
+        with _relock(eng):
+            result = eng.defer_or_ingest(text, prepared=prepared, request=req,
+                                         revises=revises)
+            if result.get("replayed"):         # a retry that raced this one
+                return _replayed(eng, result)
+            return intent_mod.NOTE, _note_response(eng, result)
+
+    @api.post("/notes")
+    def add_note(
+            body: MessageIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "notes", body.text, body.revises)
+        revises = _revises(body.revises)  # after auth; nothing replays a 422
+        if replay is not None:
+            with _relock(eng):
+                return _replayed(eng, replay)[1]
+        return _save_note(eng, body.text, req, revises)[1]
+
+    @api.post("/entities/{entity_id}/touch")
+    def touch(
+            entity_id: SqlInt, body: TouchIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """One tap — "I called / met / messaged them". Saved as the note that
+        says it (`Engine.prepare_touch`): same write path, receipt and replay as
+        /notes, with the person bound by id (no name resolution, no question)."""
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "touch", str(entity_id), body.channel, body.date)
+        with _relock(eng):
+            if replay is not None:
+                return _replayed(eng, replay)[1]
+            try:
+                name = eng.touch_subject(entity_id)
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from None
+        try:                                   # embedding: outside the lock
+            prepared = eng.prepare_touch(entity_id, name, body.channel, body.date)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with _relock(eng):
+            try:
+                result = eng.defer_or_ingest(prepared.transcript,
+                                             prepared=prepared, request=req)
+            except ValueError as exc:          # merged or erased meanwhile
+                raise HTTPException(404, str(exc)) from None
+            if result.get("replayed"):         # a retry that raced this one
+                return _replayed(eng, result)[1]
+            return _note_response(eng, result)
+
+    @api.post("/references/{reference_id}/select")
     def select_reference(
-            reference_id: int, body: ReferenceSelectionIn,
+            reference_id: SqlInt, body: ReferenceSelectionIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -267,25 +475,39 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # (b) no lock: re-extract (network).
         prepared = eng.prepare_note(transcript)
         # (c) lock: re-check status='pending' (inside select_reference), ingest.
-        with lock:
+        with _relock(eng):
             try:
                 return _note_response(eng, eng.select_reference(
                     reference_id, body.candidate_id, prepared=prepared))
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
-    @app.post("/message")
+    @api.post("/message")
     def message(
-            body: NoteIn,
+            body: MessageIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         """Free-form utterance -> classified intent -> routed result.
 
         The one place intent is decided. Clients (bot, phone) render the
         result; they never re-guess what the user meant. The classifier is an
         LLM call, so it runs OUTSIDE the db lock — same rule as synthesis.
+
+        The Idempotency-Key binds whatever the message WROTE: a retry of a
+        message saved as a note or applied as a correction replays that answer
+        without re-classifying. Questions write nothing, so they are answered
+        again. `revises` (an edited message) replaces the note its original
+        wrote when the edit is a note; a correction corrects on its own terms.
         """
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "message", body.text, body.revises)
+        revises = _revises(body.revises)  # after auth; nothing replays a 422
+        if replay is not None:
+            with _relock(eng):
+                kind, answer = _replayed(eng, replay)
+            return {"intent": kind, **answer}
         intent = classifier.classify(body.text)     # LLM call, outside the lock
         if intent.kind == intent_mod.PHOTO:
             return {"intent": intent.kind, "person": intent.person}
@@ -295,34 +517,30 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return {"intent": intent.kind,
                     **_synthesize(intent.text, x_user_id, x_internal_token)}
         if intent.kind == intent_mod.CORRECTION:
-            return {"intent": intent.kind,
-                    **correct(NoteIn(text=intent.text),
-                              x_user_id, x_internal_token)}
-        return {"intent": intent_mod.NOTE,
-                **add_note(NoteIn(text=intent.text),
-                           x_user_id, x_internal_token)}
+            kind, answer = _apply_correction(eng, intent.text, req)
+        else:
+            kind, answer = _save_note(eng, intent.text, req, revises)
+        return {"intent": kind, **answer}
 
-    @app.post("/correct")
-    def correct(
-            body: NoteIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
-    ):
-        """Retract what the correction contradicts, assert what it says.
-        Nothing is deleted — superseded facts flip to 'stale' and keep their
-        provenance. Uncertain targets come back as pending_retractions for the
-        user to confirm; never silently retract."""
+    def _apply_correction(eng: Engine, text: str,
+                          req: ClientRequest | None) -> tuple[str, dict]:
+        """Retract what the correction contradicts, assert what it says. The
+        answer is stored as the correction note's receipt: which facts it
+        retracted and which it asks about are decided now, against the graph
+        as it is now — not provenance a retry could rebuild."""
         # Phase A (lock): slice context + the pre-note active-fact snapshot.
-        with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+        with _relock(eng):
             synth = Synthesizer(eng, llm) if llm else None
             corrector = cfg_mod.build_corrector(cfg, eng, synth)
-            ctx = corrector.phase_a(body.text)
+            ctx = corrector.phase_a(text)
         # Phase B (no lock): the target-selection LLM call AND extraction.
-        plan = corrector.phase_b(body.text, ctx)
+        plan = corrector.phase_b(text, ctx)
         # Phase C (lock): assert the new truth + supersede still-valid targets.
-        with lock:
-            r = corrector.phase_c(body.text, plan)
+        with _relock(eng):
+            replay = eng.replay_note(req)          # a retry that raced this one
+            if replay is not None:
+                return _replayed(eng, replay)
+            r = corrector.phase_c(text, plan, req)
             facts = con.execute(
                 "SELECT f.id, f.text, f.event_date, f.event_time, "
                 "p.canonical_name FROM fact f "
@@ -333,24 +551,45 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "SELECT id, text FROM fact WHERE tenant_id=? AND id IN (%s)"
                 % (",".join("?" * len(r.retracted_facts)) or "NULL"),
                 (eng.tenant_id, *r.retracted_facts))] if r.retracted_facts else []
-        return {
-            "note_id": r.note_id,
-            "facts": [dict(f) for f in facts],
-            "retracted_facts": retracted,
-            "retracted_edges": [{"a": a, "relation": rel, "b": b}
-                                for a, rel, b in r.retracted_edges],
-            "pending_retractions": [
-                {"fact_id": p.fact_id, "text": p.text, "score": p.score,
-                 "new_fact_id": p.new_fact_id} for p in r.pending],
-            # wrong-person correction: facts MOVED (split_fact summary), none
-            # died. hint = understood but not safely applicable (ambiguity).
-            "reattributed": r.reattributed,
-            "hint": r.hint,
-        }
+            answer = {
+                "note_id": r.note_id,
+                "facts": [dict(f) for f in facts],
+                "retracted_facts": retracted,
+                "retracted_edges": [{"a": a, "relation": rel, "b": b}
+                                    for a, rel, b in r.retracted_edges],
+                "pending_retractions": [
+                    {"fact_id": p.fact_id, "text": p.text, "score": p.score,
+                     "new_fact_id": p.new_fact_id} for p in r.pending],
+                # wrong-person correction: facts MOVED (split_fact summary),
+                # none died. hint = understood but not safely applicable.
+                "reattributed": r.reattributed,
+                "hint": r.hint,
+            }
+            eng.record_receipt(r.note_id, answer)
+        return intent_mod.CORRECTION, {**answer, "replayed": False}
 
-    @app.post("/forget/{fact_id}")
+    @api.post("/correct")
+    def correct(
+            body: NoteIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """Retract what the correction contradicts, assert what it says.
+        Nothing is deleted — superseded facts flip to 'stale' and keep their
+        provenance. Uncertain targets come back as pending_retractions for the
+        user to confirm; never silently retract. Keyed like /notes: a retry
+        answers the stored outcome and corrects nothing twice."""
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "correct", body.text)
+        if replay is not None:
+            with _relock(eng):
+                return _replayed(eng, replay)[1]
+        return _apply_correction(eng, body.text, req)[1]
+
+    @api.post("/forget/{fact_id}")
     def forget(
-            fact_id: int,
+            fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -365,9 +604,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng.supersede_fact(fact_id)
         return {"forgotten": fact_id, "text": row["text"]}
 
-    @app.post("/forget-edge/{edge_id}")
+    @api.post("/forget-edge/{edge_id}")
     def forget_edge(
-            edge_id: int,
+            edge_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -390,20 +629,29 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "text": f"{names['na']} -{names['relation']}-> {names['nb']}",
         }
 
-    @app.post("/notes/audio")
+    @api.post("/notes/audio")
     async def add_audio_note(
             file: UploadFile = File(...),
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
+        # Checked before transcription: a retried voice note costs no STT call,
+        # and a second transcription of the same audio could differ anyway. The
+        # audio itself is the fingerprinted payload.
         data = await file.read()
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "notes/audio", data)
+        if replay is not None:
+            with _relock(eng):
+                return {"transcript": replay["transcript"],
+                        **_replayed(eng, replay)[1]}
         text = stt.transcribe(data, file.filename or "audio.ogg")
         if not text:
             raise HTTPException(422, "empty transcription")
-        return {"transcript": text,
-                **add_note(NoteIn(text=text), x_user_id, x_internal_token)}
+        return {"transcript": text, **_save_note(eng, text, req, None)[1]}
 
-    @app.post("/media")
+    @api.post("/media")
     async def add_media(
             person: str = Form(...), tg_file_id: str | None = Form(None),
             caption: str | None = Form(None),
@@ -413,10 +661,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            tenant_media = os.path.join(cfg.media_dir, str(eng.tenant_id))
-            os.makedirs(tenant_media, exist_ok=True)
-            ext = os.path.splitext(file.filename or "")[1] or ".jpg"
-            path = os.path.join(tenant_media, secrets.token_hex(8) + ext)
+            path = media.new_path(eng.tenant_id, file.filename)
             with open(path, "wb") as f:
                 f.write(await file.read())
             mid, pid = eng.attach_media(person, path, tg_file_id, caption)
@@ -425,7 +670,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 (pid, eng.tenant_id)).fetchone()[0]
         return {"media_id": mid, "entity_id": pid, "person": name}
 
-    @app.get("/media/{person}")
+    @api.get("/media/{person}")
     def list_media(
             person: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -438,12 +683,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             raise HTTPException(404, f"no photos for: {person}")
         return {"person": rows[0]["canonical_name"], "media": [
             {"media_id": r["id"], "tg_file_id": r["tg_file_id"],
-             "caption": r["caption"], "url": f"/media/file/{r['id']}"}
+             "caption": r["caption"], "url": f"{API_PREFIX}/media/file/{r['id']}"}
             for r in rows]}
 
-    @app.get("/media/file/{media_id}")
+    @api.get("/media/file/{media_id}")
     def media_file(
-            media_id: int,
+            media_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -452,11 +697,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             r = con.execute(
                 "SELECT local_path FROM media WHERE id=? AND tenant_id=?",
                 (media_id, eng.tenant_id)).fetchone()
-        if not r or not os.path.exists(r["local_path"]):
+        # A stored path is data (a restored dump carries it verbatim): serve it
+        # only if it is a file in this tenant's own media directory.
+        path = media.resolve(eng.tenant_id, r["local_path"]) if r else None
+        if path is None:
             raise HTTPException(404, "not found")
-        return FileResponse(r["local_path"])
+        return FileResponse(path)
 
-    @app.post("/confirm")
+    @api.post("/confirm")
     def confirm(
             body: ConfirmIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -470,9 +718,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 raise HTTPException(404, str(exc)) from exc
         return {"merged": body.dup_id, "into": body.target_id}
 
-    @app.post("/split/{fact_id}")
+    @api.post("/split/{fact_id}")
     def split(
-            fact_id: int,
+            fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -487,7 +735,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(404, str(exc)) from exc
 
-    @app.post("/alias")
+    @api.post("/alias")
     def add_alias(
             body: AliasIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -503,9 +751,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
-    @app.get("/ask")
+    @api.get("/ask")
     def ask(
-            q: str, person: str | None = None, top: int = 5,
+            q: str, person: str | None = None, top: SqlInt = 5,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -514,7 +762,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # Embed the query OUTSIDE the lock (a network call under a semantic
         # embedder — Phase 2 query path), then retrieve under it.
         query_vec = eng.embedder.embed(q)
-        with lock:
+        with _relock(eng):
             rows = eng.ask(q, person=person, top=top, query_vec=query_vec)
         return {"results": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
@@ -537,14 +785,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             prep = Synthesizer(eng, llm).prepare(q)
         _log_llm_input("question synthesis", prep.history + prep.context, q)
         text = llm.complete(prep.prompt, temperature=0.3)  # outside the db lock
-        with lock:                       # record_turn is a DB write
+        with _relock(eng):                       # record_turn is a DB write
             eng.record_turn(q, text, prep.scope.to_json())
         # scope makes a wrong answer diagnosable at a glance: which ids and
         # which date window the context was actually built from.
         return {"answer": text, "people": [name for _, name in prep.people],
                 "scope": prep.scope.as_dict()}
 
-    @app.get("/answer")
+    @api.get("/answer")
     def answer(
             q: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -552,7 +800,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         return _synthesize(q, x_user_id, x_internal_token)
 
-    @app.get("/brief/{person}")
+    @api.get("/brief/{person}")
     def brief(
             person: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -569,7 +817,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "event_time": f["event_time"]}
             for s, f in items]}
 
-    @app.get("/slice/{person}")
+    @api.get("/slice/{person}")
     def slc(
             person: str,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -579,10 +827,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return {"slice": slice_entity(eng, person)}
 
-    @app.get("/entities")
+    @api.get("/entities")
     def entities(
-            limit: int = ENTITIES_PAGE,
-            offset: int = 0,
+            limit: SqlInt = ENTITIES_PAGE,
+            offset: SqlInt = 0,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -618,10 +866,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"entities": [dict(r) for r in rows], "total": total,
                 "limit": limit, "offset": offset}
 
-    @app.get("/facts")
+    @api.get("/facts")
     def facts(
             person: str | None = None,
-            entity_id: int | None = None,
+            entity_id: SqlInt | None = None,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -642,7 +890,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # under a semantic embedder), then resolve + read under it.
         name_vec = (eng.embedder.embed(person)
                     if person is not None and entity_id is None else None)
-        with lock:
+        with _relock(eng):
             where, args = "", ()
             if entity_id is None and person is not None:
                 decision, pid, cands = eng.resolve_lookup(person,
@@ -669,17 +917,23 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "WHERE f.tenant_id=? AND f.status='active' " + where
                 + "ORDER BY f.id DESC",
                 (eng.tenant_id, *args)).fetchall()
+            # Scoped to one entity, the listing is that person's card: who it
+            # is (the id a one-tap touch names) and when you last talked.
+            card = {} if entity_id is None else {
+                "entity_id": entity_id,
+                "last_touch": _touch_body(eng, eng.last_touch([entity_id])
+                                          .get(entity_id))}
         return {"facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
              "event_date": r["event_date"], "event_time": r["event_time"]}
-            for r in rows]}
+            for r in rows], **card}
 
-    @app.get("/graph")
+    @api.get("/graph")
     def graph(
             person: str | None = None,
-            entity_id: int | None = None,
+            entity_id: SqlInt | None = None,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -767,7 +1021,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "edges": out_edges,
         }
 
-    @app.get("/export")
+    @api.get("/export")
     def export(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -778,7 +1032,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return eng.export()
 
-    @app.post("/import/contacts")
+    @api.post("/import/contacts")
     async def import_contacts(
             file: UploadFile = File(...),
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -786,17 +1040,20 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         """Bulk contact import (CSV/vCard): ADDS people to the existing graph.
         Nothing is removed — see /import/graph for the destructive restore.
-        Parsing is pure and happens outside the lock; only the write is
-        serialized."""
+        Parsing and the name embeddings are pure and happen outside the lock;
+        only the write is serialized (invariant 16)."""
         raw = (await file.read()).decode("utf-8", errors="replace")
         entries = importer.parse(raw, file.filename or "")
         if not entries:
             raise HTTPException(422, "no contacts found in file")
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return eng.import_contacts(entries, source=file.filename or "upload")
+        prepared = eng.prepare_contacts(entries)
+        with _relock(eng):
+            return eng.import_contacts(entries, source=file.filename or "upload",
+                                       prepared=prepared)
 
-    @app.post("/import/graph")
+    @api.post("/import/graph")
     async def import_graph(
             file: UploadFile = File(...),
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -822,13 +1079,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             prepared = eng.prepare_import(payload)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        with lock:
+        with _relock(eng):
             try:
                 return eng.import_graph(prepared)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
 
-    @app.post("/clear")
+    @api.post("/clear")
     def clear(
             body: ClearIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -839,7 +1096,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         first (the bot does; this endpoint does not ask). Scoped to the caller's
         tenant like every other route: one user's wipe never touches another's.
 
-        The tenant and its timezone survive; SELF is re-seeded empty.
+        scope=graph: the tenant and its timezone survive; SELF is re-seeded
+        empty. scope=account: nothing of the user survives — graph, tenant,
+        timezone, every identity, photo files; the next request from the same
+        identity starts a new, empty account. Both remove the photo files no
+        row names any more.
         """
         if body.confirm != CLEAR_CONFIRM:
             raise HTTPException(
@@ -847,9 +1108,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                      f"a graph on an unconfirmed request")
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return eng.clear()
+            done = eng.delete_account() if body.scope == "account" else eng.clear()
+        return {"scope": body.scope, **done}
 
-    @app.get("/due-briefings")
+    @api.get("/due-briefings")
     def due_briefings(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -860,7 +1122,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(x_user_id, x_internal_token)
             return {"due": eng.due_briefings(within_days=cfg.briefing.within_days)}
 
-    @app.post("/due-briefings/claim")
+    @api.post("/due-briefings/claim")
     def claim_due_briefings(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
@@ -881,7 +1143,25 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                    "entity": entity["entity"], "briefing": fresh})
         return {"due": result}
 
-    @app.post("/tenant/tz")
+    @api.get("/tenants/push-roster")
+    def push_roster(
+            provider: str,
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """Internal: every subject one identity provider reaches a tenant by —
+        who a client serving everyone pushes briefings to (the Telegram bot
+        with an empty telegram.allowed_user_ids). The client's credential only:
+        it carries no tenant and lists other users, so a tenant credential must
+        never reach it."""
+        _require_internal(x_internal_token)
+        try:
+            with lock:
+                return {"provider": provider,
+                        "subjects": db.push_roster(con, provider)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @api.post("/tenant/tz")
     def set_tz(
             body: TzIn,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
@@ -909,9 +1189,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             db.set_tenant_tz(con, eng.tenant_id, tz)
         return {"tz": tz}
 
-    @app.post("/loops/{fact_id}/resolve")
+    @api.post("/loops/{fact_id}/resolve")
     def resolve(
-            fact_id: int,
+            fact_id: SqlInt,
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -925,14 +1205,25 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     # Expose for tests that need to inject tenant without going through Depends.
     app.state.make_engine = _require_tenant  # type: ignore[attr-defined]
     app.state.lock = lock                    # type: ignore[attr-defined]
+    app.include_router(api)     # after every route is declared on it
     return app
 
 
-def main():
+def main(argv: list[str] | None = None) -> int:
+    """`relation-os serve [--config PATH]`. Needs the [server] extra."""
     import uvicorn
-    cfg = cfg_mod.load(sys.argv[1] if len(sys.argv) > 1 else None)
-    uvicorn.run(create_app(cfg), host=cfg.server.host, port=cfg.server.port)
+    args = sys.argv[1:] if argv is None else argv
+    cfg = cfg_mod.load_for_cli(cfg_mod.config_path(args))
+    problem = cfg.server.startup_error()
+    if problem:                  # fail closed: never serve an open API by default
+        raise SystemExit(f"refusing to start: {problem}")
+    try:
+        app = create_app(cfg)
+    except (db.SchemaError, OSError) as exc:  # newer/legacy schema, unreadable file
+        raise SystemExit(f"database error: {exc}") from None
+    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

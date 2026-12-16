@@ -73,8 +73,10 @@ def _erlog_summary(con) -> str:
             f"{ps[0]:.2f}/{ps[len(ps)//2]:.2f}/{ps[-1]:.2f}")
 
 
-def main() -> None:
-    cfg = cfg_mod.load(sys.argv[1] if len(sys.argv) > 1 else None)
+def main(argv: list[str] | None = None) -> int:
+    """`relation-os calibrate [--config PATH]`."""
+    args = sys.argv[1:] if argv is None else argv
+    cfg = cfg_mod.load_for_cli(cfg_mod.config_path(args))
     embedder = cfg_mod.build_embedder(cfg)
     t_retract, t_ask, stats = propose_thresholds(embedder)
     print(f"embedder: {embedder.tag}")
@@ -92,7 +94,8 @@ def main() -> None:
         print(_erlog_summary(con))
     except Exception as exc:                                    # noqa: BLE001
         print(f"er_log: unavailable ({exc})")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

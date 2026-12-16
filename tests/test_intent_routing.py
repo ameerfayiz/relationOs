@@ -55,14 +55,14 @@ def test_server_ask_is_actionable_without_reading_the_db(tmp_path):
     described entities, each answerable by its own id."""
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Rashid; wrk: works at Zoho"}, headers=h)
-    r = c.post("/notes", json={"text": "person: Rashed; fam: has a sister"},
+    c.post("/v1/notes", json={"text": "person: Rashid; wrk: works at Zoho"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: Rashed; fam: has a sister"},
                headers=h).json()
     ref = r["pending_references"][0]
     assert ref["reference"] == "Rashed"
     assert ref["candidates"][0]["name"] == "Rashid"
     assert ref["candidates"][0]["hint"]           # recognisable, not a bare id
-    assert c.post(f"/references/{ref['id']}/select",
+    assert c.post(f"/v1/references/{ref['id']}/select",
                   json={"candidate_id": ref["candidates"][0]["id"]},
                   headers=h).status_code == 200
 
@@ -174,16 +174,16 @@ def test_message_endpoint_routes_question_away_from_ingest(tmp_path):
     app = create_app(Config(db_path=str(tmp_path / "t.db")))   # provider=rule
     c = TestClient(app)
     h = tenant_headers()
-    c.post("/notes", json={"text": "person: Rashid; fam: flatmate of the user"},
+    c.post("/v1/notes", json={"text": "person: Rashid; fam: flatmate of the user"},
            headers=h)
-    before = c.get("/entities", headers=h).json()["entities"]
+    before = c.get("/v1/entities", headers=h).json()["entities"]
 
     # classified as a question, so it is routed to synthesis (501 here: the rule
     # provider has no LLM) — crucially it is NOT ingested.
-    assert c.post("/message", json={"text": "who is rashid"},
+    assert c.post("/v1/message", json={"text": "who is rashid"},
                   headers=h).status_code == 501
-    assert c.get("/entities", headers=h).json()["entities"] == before   # nothing was saved
-    assert not [f for p in c.get("/entities", headers=h).json()["entities"]
+    assert c.get("/v1/entities", headers=h).json()["entities"] == before   # nothing was saved
+    assert not [f for p in c.get("/v1/entities", headers=h).json()["entities"]
                 for f in [p] if p["open_loops"]], "no junk loop was invented"
 
 
@@ -192,16 +192,16 @@ def test_message_endpoint_routes_whats_without_qmark(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
     # synthesis needs an LLM provider — under rule this is 501, not an ingest
-    r = c.post("/message", json={"text": "Whats voicestavk"}, headers=h)
+    r = c.post("/v1/message", json={"text": "Whats voicestavk"}, headers=h)
     assert r.status_code == 501
     # If it had been misrouted to note, we'd get 200 + saved 0 facts
-    assert c.get("/entities", headers=h).json()["entities"] == []
+    assert c.get("/v1/entities", headers=h).json()["entities"] == []
 
 
 def test_message_endpoint_ingests_a_statement(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    r = c.post("/message", json={"text": "person: Rashid; fam: flatmate"},
+    r = c.post("/v1/message", json={"text": "person: Rashid; fam: flatmate"},
                headers=h).json()
     assert r["intent"] == NOTE and len(r["facts"]) == 1
 
@@ -209,9 +209,9 @@ def test_message_endpoint_ingests_a_statement(tmp_path):
 def test_message_endpoint_chitchat_stores_nothing(tmp_path):
     c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
     h = tenant_headers()
-    r = c.post("/message", json={"text": "Hi"}, headers=h).json()
+    r = c.post("/v1/message", json={"text": "Hi"}, headers=h).json()
     assert r["intent"] == CHITCHAT
-    assert c.get("/entities", headers=h).json()["entities"] == []
+    assert c.get("/v1/entities", headers=h).json()["entities"] == []
 
 
 # ---- relative dates: computed in Python, never by the model ----

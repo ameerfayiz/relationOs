@@ -302,7 +302,9 @@ def test_yearly_fact_never_shows_the_stored_years_weekday():
     win = DateWindow("2026-08-01", "2026-08-31")
     ctx = synth(e)._window_lines(win, [], "")
     line = next(l for l in ctx.splitlines() if "birthday" in l)
-    assert "(Wed 12 Aug, in " in line
+    # The weekday is the claim; "in …"/"… ago" depends on the real clock (this
+    # once asserted "in " and started failing the day Aug 2026 passed).
+    assert "(Wed 12 Aug, " in line
 
 
 def test_window_context_labels_the_two_clocks_separately():
