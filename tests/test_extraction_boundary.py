@@ -217,22 +217,33 @@ def test_b5_every_day_month_spelling_licenses_its_date(transcript):
 
 @pytest.mark.parametrize("transcript", [
     "she's moving to Pune in March", "moving to Pune mid-March",
-    "moving by march", "she moves to pune early march"])
+    "moving by march", "she moves to pune early march",
+    "uski shaadi March mein hai", "pune shift march il aanu",
+    "march wedding at pune"])
 def test_b5_a_month_with_no_day_licenses_a_date(transcript):
     """"in March" names a real span, the class of "next month": the day-15
-    date the prompt rule asks for is the user's, not an invention."""
+    date the prompt rule asks for is the user's, not an invention. However
+    the language places the month: live, "uski shaadi March mein hai" (a
+    Hindi postposition) lost Gemini's correct 2027-03-15 to an English
+    preposition list."""
     out = _b5(transcript, [{"text": "moving to Pune", "category": "evt",
                             "event_date": "2027-03-15"}], 2026, 12, 16)
     assert out[0].event_date == "2027-03-15"
 
 
-def test_b5_month_words_that_are_verbs_license_nothing():
-    """"may" and "march" are verbs too: only a preposition or part-of-month
-    makes one a date, so a bare modal cannot wave an invented date through."""
+def test_b5_a_month_word_licenses_only_its_own_month():
+    """A month word is evidence for THAT month: "may" and "march" are verbs
+    too, so they cannot wave an invented January date through — and naming
+    March licenses no date in April."""
     out = _b5("she may join us, they march on", [
         {"text": "joins", "category": "evt", "event_date": "2027-01-10"}],
         2026, 12, 16)
     assert out[0].event_date is None
+    out = _b5("uski shaadi March mein hai", [
+        {"text": "wedding", "category": "fam", "event_date": "2027-03-15"},
+        {"text": "honeymoon", "category": "evt", "event_date": "2027-04-02"}],
+        2026, 12, 16)
+    assert [f.event_date for f in out] == ["2027-03-15", None]
 
 
 def test_b5_repairs_a_misread_relative_day_instead_of_dropping_it():
@@ -275,6 +286,17 @@ def test_prompt_says_how_to_read_the_months_and_where_a_touch_goes():
     assert 'take its\n  year from "months"' in PROMPT
     assert "the past value for something that happened" in PROMPT
     assert "never on a fact about something said there" in PROMPT
+
+
+def test_prompt_keeps_who_made_an_introduction_and_reads_any_languages_days():
+    """Live findings: "Neha introduced me to Vikram" saved Vikram alone, so
+    "how do I know Vikram?" had no chain to walk; "Kal Rohit se mila" and
+    "Innale Anoop vilichu" were dated today. A `knows` edge from the
+    introducer is what the BFS from me follows."""
+    assert '{"a":"Neha","relation":"knows","b":"Vikram"}' in PROMPT.format(
+        anchors="", text="", relations="")
+    assert "a day word in any of them" in PROMPT
+    assert "the verb's tense decides" in PROMPT
 
 
 def test_date_anchors_list_both_readings_of_every_month():
@@ -406,3 +428,50 @@ def test_normalize_extraction_is_pure_and_idempotent():
 
 def test_b8_prompt_marks_present_tense_activity_as_savable():
     assert "heading into shopping now" in PROMPT
+
+
+# ---- B14: a bare role word names the note-taker's own ------------------------
+
+def _b14(entities, edges=()):
+    ext = Extraction(entities=[EntityOut(*e) if isinstance(e, tuple)
+                               else EntityOut(e) for e in entities],
+                     edges=[EdgeOut(*e) for e in edges])
+    return [(x.a, x.relation, x.b) for x in normalize_extraction(
+        ext, "note", 1_800_000_000.0, None).edges]
+
+
+def test_b14_a_bare_role_word_is_the_note_takers_own():
+    """Live finding: "Dad has a cardiology appointment with Dr. Menon" stored a
+    person "Dad" with no edge to the user — the one thing that name says. The
+    edge's direction is the role's own walk, the note-taker as its base."""
+    assert _b14(["Dad", "Amma", "Sis", "Wife", "Son", "Boss"]) == [
+        ("Dad", "parent", "user"), ("Amma", "parent", "user"),
+        ("Sis", "sibling", "user"), ("Wife", "spouse", "user"),
+        ("Son", "child", "user"), ("user", "reports_to", "Boss")]
+
+
+def test_b14_adds_nothing_the_extraction_already_says_or_cannot_mean():
+    # already related to the note-taker (any relation, either way): kept as is
+    assert _b14(["Dad"], [("user", "child", "Dad")]) == [("user", "child", "Dad")]
+    # a name, a role phrase (B1's), an org, a role with an org at one end
+    assert _b14(["Riya", "Riya's mom", ("Mom", "org"), "Employee", "Founder"]) == []
+    # idempotent: the boundary's second pass finds its own edge
+    ext = Extraction(entities=[EntityOut("Dad")])
+    for _ in range(2):
+        normalize_extraction(ext, "note", 1_800_000_000.0, None)
+    assert len(ext.edges) == 1
+
+
+def test_b14_dad_is_found_from_the_user():
+    """Through the real engine: the edge lands on SELF, so a later "Dad"
+    binds to the same person and the graph walks from me to him."""
+    e = make_engine()
+    e.ingest("person: Dad; hea: cardiology appointment on 12 Jan")
+    rows = e.con.execute(
+        "SELECT a.canonical_name, ed.relation, b.kind FROM edge ed "
+        "JOIN entity a ON a.id=ed.entity_a JOIN entity b ON b.id=ed.entity_b "
+        "WHERE ed.tenant_id=? AND ed.status='active'", (e.tenant_id,)).fetchall()
+    assert [tuple(r) for r in rows] == [("Dad", "parent", "self")]
+    e.ingest("person: Dad; hea: BP high this week")
+    assert e.con.execute("SELECT count(*) FROM entity WHERE tenant_id=? AND "
+                         "kind='person'", (e.tenant_id,)).fetchone()[0] == 1

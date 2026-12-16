@@ -375,6 +375,11 @@ _BY_STATUS = {
     401: "🔒 I don't recognise you — this bot is restricted.",
     429: "⏳ I'm being rate-limited right now. Give it a moment and try again.",
     501: "⚙️ I need an LLM provider for that — set llm.provider in config.yaml.",
+    # The server's model-provider boundary: the request wrote nothing.
+    502: "⚙️ My language model refused that request — the server's LLM "
+         "settings need a look. Nothing was saved.",
+    503: "⏳ My language model is busy right now — nothing was saved. "
+         "Send it again in a minute.",
 }
 
 

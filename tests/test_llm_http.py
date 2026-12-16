@@ -71,6 +71,48 @@ def test_groq_request_carries_no_gemini_fields(monkeypatch):
 
 
 @pytest.mark.parametrize("provider", ["gemini", "groq"])
+def test_json_mode_asks_the_provider_for_one_json_object(monkeypatch, provider):
+    """A structured call is constrained-decoded: live Gemini emitted a stray
+    "{" before "facts" on a three-sentence note, which no cleaning repairs."""
+    seen = capture(monkeypatch, {"choices": [{"message": {"content": "{}"}}]})
+    LLMClient(provider=provider, api_key="k").complete("x", json_mode=True)
+    assert json.loads(seen["req"].data)["response_format"] == {
+        "type": "json_object"}
+    LLMClient(provider=provider, api_key="k").complete("x")    # prose: free
+    assert "response_format" not in json.loads(seen["req"].data)
+
+
+def test_anthropic_has_no_json_switch_and_sends_none(monkeypatch):
+    seen = capture(monkeypatch, {"content": [{"text": "{}"}]})
+    LLMClient(provider="anthropic", api_key="k").complete("x", json_mode=True)
+    assert "response_format" not in json.loads(seen["req"].data)
+
+
+class _Recorder:
+    """An LLMClient double that records how each call was made."""
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2,
+                 json_mode=False):
+        self.calls.append(json_mode)
+        return self.answer
+
+
+def test_every_structured_caller_asks_for_json_mode():
+    """Extraction and intent parse the answer as JSON, so each asks for it
+    (the corrector's target call: test_correction's FakeLLM asserts it)."""
+    from relation_os.intent import LLMIntentClassifier
+    from relation_os.llm_extract import LLMExtractor
+    x = LLMExtractor("groq", api_key="k")
+    x.client = _Recorder('{"entities": [], "facts": []}')
+    x.extract("met Arjun", 1_700_000_000)
+    c = LLMIntentClassifier(_Recorder('{"kind": "note"}'))
+    c.classify("met Arjun at the cafe")
+    assert x.client.calls == [True] and c.client.calls == [True]
+
+
+@pytest.mark.parametrize("provider", ["gemini", "groq"])
 def test_an_unset_key_sends_no_authorization_header(monkeypatch, provider):
     """Like Anthropic's x-api-key: no key, no header — never `Bearer ` with
     nothing after it (a credential-injecting proxy supplies the real one)."""
@@ -189,3 +231,28 @@ def test_a_hint_beyond_the_cap_fails_at_once(monkeypatch):
 ])
 def test_retry_hint_parsing(headers, body, want):
     assert llm.retry_hint(headers, body) == want
+
+
+def test_an_unreachable_provider_is_a_provider_error(monkeypatch):
+    """A dropped connection or DNS failure used to escape as a raw URLError —
+    a 500 the server's provider boundary never saw."""
+    import urllib.error
+    from relation_os.llm import ProviderError
+    capture(monkeypatch, error=urllib.error.URLError("no route to host"))
+    with pytest.raises(ProviderError) as e:
+        LLMClient(provider="groq", api_key="k").complete("hi")
+    assert e.value.transient and not isinstance(e.value, ProviderHTTPError)
+
+
+def test_a_provider_http_error_says_whether_to_retry_and_when(monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    capture(monkeypatch, error=llm.urllib.error.HTTPError(
+        "u", 401, "x", {}, io.BytesIO(b"invalid key")))
+    with pytest.raises(ProviderHTTPError) as e:
+        LLMClient(provider="groq", api_key="k").complete("hi")
+    assert not e.value.transient and e.value.retry_after is None
+    capture(monkeypatch, error=llm.urllib.error.HTTPError(
+        "u", 429, "x", {"Retry-After": "90"}, io.BytesIO(b"quota")))
+    with pytest.raises(ProviderHTTPError) as e:      # 90s > the cap: at once
+        LLMClient(provider="groq", api_key="k").complete("hi")
+    assert e.value.transient and e.value.retry_after == 90.0

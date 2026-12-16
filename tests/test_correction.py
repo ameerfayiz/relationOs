@@ -186,7 +186,8 @@ def test_llm_corrector_grounds_targets_and_falls_back():
         def __init__(self, reply):
             self.reply = reply
 
-        def complete(self, prompt, max_tokens=1000, temperature=0.2):
+        def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+            assert json_mode, "target selection parses JSON: ask for it"
             return self.reply
 
     # id 1 exists -> retracted; id 999 never existed -> ignored, not invented

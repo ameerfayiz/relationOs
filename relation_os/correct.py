@@ -408,7 +408,7 @@ class LLMCorrector:
         try:
             j = json.loads(clean_json(self.client.complete(
                 PROMPT.format(context=context or "(nothing stored yet)", text=text),
-                max_tokens=200)))
+                max_tokens=200, json_mode=True)))
             ids = [int(i) for i in j.get("retract_fact_ids", [])]
             wp = j.get("wrong_person")
             if isinstance(wp, dict) and wp.get("name"):

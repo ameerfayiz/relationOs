@@ -88,6 +88,9 @@ Rules:
   date ("2026-07-14" for one-off meetings). Omit attrs when nothing is stated.
   Route connections matter: "Aravind is a BJP worker" = edge member_of;
   "his father knows MLA Krishnan" = entity for the father + edge knows.
+  An introduction names both people: "Neha introduced me to Vikram" =
+  entities Neha and Vikram + edge {{"a":"Neha","relation":"knows","b":"Vikram"}}
+  + a fact on Vikram "introduced by Neha" with Neha in participants.
 - One fact per atomic claim; fold sentiment into fact text. Facts attach to the
   entity they describe (including "user" for the note-taker). For a claim or
   event shared by multiple named entities, put every OTHER named entity in
@@ -117,7 +120,10 @@ Rules:
   not small talk.
 - category: fam(family) wrk(work) hea(health) int(interest) pre(preference) evt(event)
 - Resolve relative dates using the calendar above -> event_date "YYYY-MM-DD", else null.
-  Copy the listed value; do not do date arithmetic. For a month name take its
+  Copy the listed value; do not do date arithmetic. The note may mix
+  languages: a day word in any of them (Hindi kal/parso, Malayalam
+  innale/naale) maps to the same listed values; where one word means both
+  yesterday and tomorrow (kal), the verb's tense decides. For a month name take its
   year from "months": the past value for something that happened, the upcoming
   one for a plan. For a month with no day ("next month"), use day 15. If the
   note states no date at all, use null.
@@ -143,7 +149,8 @@ class LLMExtractor:
 
     # ---- provider call (delegated) ----
     def _call(self, prompt: str) -> str:
-        return self.client.complete(prompt, max_tokens=EXTRACT_MAX_TOKENS)
+        return self.client.complete(prompt, max_tokens=EXTRACT_MAX_TOKENS,
+                                    json_mode=True)
 
     # ---- shared parsing ----
     _clean = staticmethod(clean_json)

@@ -29,6 +29,11 @@ OPENAI_COMPAT = {
     "groq": ("https://api.groq.com/openai/v1", {}),
     "gemini": (GEMINI_OPENAI_BASE, {"reasoning_effort": "minimal"}),
 }
+# Constrained decoding for a call whose answer is a JSON object: every
+# OpenAI-compatible provider spells it this one way. Sampling alone produced
+# structurally broken JSON on short notes (a stray "{" before a key) — a
+# failure no prompt rule prevents and no amount of cleaning repairs.
+JSON_MODE = {"response_format": {"type": "json_object"}}
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 
@@ -40,16 +45,32 @@ def clean_json(raw: str) -> str:
     return raw[s:e + 1] if s != -1 and e != -1 else raw
 
 
-class ProviderHTTPError(RuntimeError):
+class ProviderError(RuntimeError):
+    """A model provider (LLM, embedder, STT) gave no usable answer — the one
+    type every `post` failure surfaces as, so the API has one boundary for
+    it (server: 503 + Retry-After, nothing written) instead of a 500.
+    `transient`: worth retrying (overload, rate limit, unreachable);
+    `retry_after`: seconds the provider asked for, when it said."""
+
+    transient = True
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        self.retry_after = retry_after
+        super().__init__(message)
+
+
+class ProviderHTTPError(ProviderError):
     """HTTP error from a provider, carrying the response body.
 
     urllib discards the body on raise; the body is where providers put the
     actual reason (invalid_api_key, model_decommissioned, rate limits).
     """
 
-    def __init__(self, url: str, code: int, body: str):
+    def __init__(self, url: str, code: int, body: str,
+                 retry_after: float | None = None):
         self.url, self.code, self.body = url, code, body
-        super().__init__(f"HTTP {code} from {url}: {body[:500]}")
+        self.transient = code in RETRY_CODES
+        super().__init__(f"HTTP {code} from {url}: {body[:500]}", retry_after)
 
 
 RETRY_CODES = {429, 500, 502, 503, 529}     # transient: rate limits, overload
@@ -77,7 +98,8 @@ def retry_hint(headers, body: str) -> float | None:
 
 
 def post(url: str, body: bytes, headers: dict) -> dict:
-    """POST bytes, return parsed JSON. Raises ProviderHTTPError with body.
+    """POST bytes, return parsed JSON. Raises ProviderHTTPError with body,
+    or ProviderError when the provider cannot be reached at all.
 
     Transient provider errors (rate limits, overload) are retried with backoff
     before surfacing — a 429 on Groq's free tier must not become a bot error
@@ -94,13 +116,16 @@ def post(url: str, body: bytes, headers: dict) -> dict:
             with urllib.request.urlopen(req, timeout=120) as r:
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
-            err = ProviderHTTPError(url, e.code, e.read().decode(errors="replace"))
-            if e.code not in RETRY_CODES or delay is None:
+            text = e.read().decode(errors="replace")
+            err = ProviderHTTPError(url, e.code, text, retry_hint(e.headers, text))
+            if not err.transient or delay is None:
                 raise err from None
-            wait = max(delay, retry_hint(e.headers, err.body) or 0.0)
+            wait = max(delay, err.retry_after or 0.0)
             if wait > MAX_RETRY_WAIT_S:
                 raise err from None
             time.sleep(wait)
+        except (urllib.error.URLError, TimeoutError) as e:   # after HTTPError
+            raise ProviderError(f"{url} unreachable: {e}") from e
     raise AssertionError("unreachable")
 
 
@@ -124,7 +149,12 @@ class LLMClient:
                     {"Content-Type": "application/json", **headers})
 
     def complete(self, prompt: str, max_tokens: int = 1000,
-                 temperature: float = 0.2) -> str:
+                 temperature: float = 0.2, json_mode: bool = False) -> str:
+        """The model's text. `json_mode`: the answer must be one JSON object
+        (extraction, intent, correction targets) — the provider's constrained
+        decoding where it has one (OpenAI-compatible: JSON_MODE); Anthropic's
+        Messages API has no such switch, so there the prompt and clean_json
+        carry it as before."""
         if self.provider == "anthropic":
             data = self._post(
                 "https://api.anthropic.com/v1/messages",
@@ -139,6 +169,7 @@ class LLMClient:
                 f"{base}/chat/completions",
                 {"model": self.model, "max_completion_tokens": max_tokens,
                  "temperature": temperature, **extra,
+                 **(JSON_MODE if json_mode else {}),
                  "messages": [{"role": "user", "content": prompt}]},
                 bearer(self.api_key))
             text = data["choices"][0]["message"]["content"] or ""

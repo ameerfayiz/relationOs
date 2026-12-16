@@ -82,6 +82,7 @@ import functools
 import hmac
 import json
 import logging
+import math
 import sys
 import threading
 import zoneinfo
@@ -104,6 +105,7 @@ from .cli import slice_entity
 from .engine import (ClientRequest, Engine, IdempotencyConflict,
                      check_client_key)
 from .extract import KINDS, ExtractionError, tag_transcript
+from .llm import ProviderError
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
 API_PREFIX = "/v1"
@@ -290,6 +292,29 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         an over-long note, so answer 422 with the extractor's own user-facing
         sentence, never a 500."""
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(ProviderError)
+    def _provider_failed(request, exc: ProviderError):
+        """One boundary for every route that calls a model (extraction,
+        synthesis, embedding, transcription). Those calls run before any
+        write (invariant 16), so the request wrote nothing: a transient
+        failure — overload, a rate limit, an unreachable provider — is a 503
+        carrying the provider's own wait, which a client may retry with the
+        same Idempotency-Key; a refused one (bad key, retired model) is the
+        server's configuration, a 502. It used to escape as a 500, which the
+        bot never retries."""
+        logger.warning("model provider failed on %s: %s",
+                       request.url.path, str(exc)[:200])
+        if not exc.transient:
+            return JSONResponse(status_code=502, content={
+                "detail": "the language model refused the request — "
+                          "the server's llm settings need a look"})
+        wait = exc.retry_after
+        return JSONResponse(
+            status_code=503, content={
+                "detail": "the language model is busy right now — "
+                          "try again in a minute"},
+            headers={"Retry-After": str(math.ceil(wait))} if wait else None)
 
     @app.exception_handler(IdempotencyConflict)
     def _key_reused(request, exc: IdempotencyConflict):

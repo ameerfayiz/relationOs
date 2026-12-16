@@ -38,7 +38,9 @@ follow-up]; categories: fam=family wrk=work hea=health int=interest \
 pre=preference evt=event. A fact may end in "| shared with:P<id>(name)" \
 to name other participants in the same claim/event; it belongs equally to \
 those participants. k:org/place/event/group = the entity's kind when \
-not a person. E lines are relationships, read left to right ("A parent B" = \
+not a person. l:<channel> <when> on a P line = the last time the user was \
+in touch with them (precomputed) — answer "when did I last talk to/see X" \
+from it. E lines are relationships, read left to right ("A parent B" = \
 A is B's parent), with optional {{role=... since=... date=...}} attributes. \
 PATH lines are connection chains (starting at "me" when from the user, or \
 at a named person when answering how two people connect); use them as the \

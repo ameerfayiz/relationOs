@@ -1498,6 +1498,21 @@ def test_the_slice_says_when_you_last_talked():
     assert "| l:" not in slice_entity(e, "Meera").splitlines()[0]
 
 
+def test_the_synthesis_prompt_says_what_the_last_touch_field_means():
+    """Live finding: "when did I last speak to Grandma?" was answered "I don't
+    have a record" with `P1 Grandma | l:call today` in its context — the
+    legend explained every line but the P line's `l:`, so the model could
+    not read the one field that answers the question."""
+    from relation_os.answer import Synthesizer
+    e = make_engine()
+    e.ingest("person: Grandma; hea: recovering from her hip operation; call:")
+    prompt = Synthesizer(e, None).prepare(
+        "when did I last speak to Grandma?").prompt
+    assert "| l:call today" in prompt
+    assert "l:<channel> <when> on a P line = the last time the user was" \
+        in " ".join(prompt.split())
+
+
 def test_last_touch_is_one_indexed_read():
     from relation_os import db
     con = db.connect(":memory:")
@@ -2528,7 +2543,7 @@ class _FakeLLM:
     def __init__(self, holder, reply="How's the knee healing, Sahal?", fail=False):
         self.holder, self.reply, self.fail, self.prompts = holder, reply, fail, []
 
-    def complete(self, prompt, max_tokens=1000, temperature=0.2):
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
         assert not self.holder["lock"].locked(), "the opener ran under the lock"
         self.prompts.append(prompt)
         if self.fail:
@@ -3354,3 +3369,105 @@ def test_a_call_logged_today_is_not_announced_as_coming_up(tmp_path):
     due = c.get("/v1/due-briefings", headers=_tma()).json()["due"]
     assert [(d["reason"], [f["text"] for f in d["briefing"]]) for d in due] == [
         ("date", ["review"])]
+
+
+# ============ persona: the family caregiver and the code-switcher =============
+# Live Gemini findings (evals/live_eval.py): what real users type when they
+# talk about their own family, and when they mix languages.
+
+def test_a_caregiver_writing_dad_files_him_as_their_father(monkeypatch):
+    """"Dad has a cardiology appointment on 12 Jan" — the model named the
+    person "Dad" and related him to nobody. A bare role word is the
+    note-taker's own: the edge into SELF is written, so the next "Dad" is
+    the same man and the graph walks from me to him."""
+    monkeypatch.setattr("relation_os.engine.now", lambda: _ts(2026, 12, 16))
+
+    def sloppy():
+        return Extraction(
+            entities=[EntityOut("Dad", "person"), EntityOut("Dr. Menon", "person")],
+            facts=[FactOut("Dad", "cardiology appointment with Dr. Menon", "hea",
+                           event_date="2027-01-12", event_time="10:30")],
+            edges=[EdgeOut("Dad", "client_of", "Dr. Menon")])
+    e = make_engine("7", extractor=_Fixed(sloppy))
+    e.tz_name = "UTC"
+    e.defer_or_ingest("Dad has a cardiology appointment with Dr. Menon on "
+                      "12 Jan at 10:30am")
+    dad = e.con.execute("SELECT id FROM entity WHERE tenant_id=? AND "
+                        "canonical_name='Dad'", (e.tenant_id,)).fetchone()[0]
+    assert e.paths(e.self_id, dad)[0] == [("parent", False, dad)]
+    assert e.con.execute(
+        "SELECT relation FROM edge WHERE tenant_id=? AND entity_a=? AND "
+        "entity_b=? AND status='active'", (e.tenant_id, dad, e.self_id)
+    ).fetchone()[0] == "parent"
+
+
+def test_a_hinglish_month_keeps_its_date(monkeypatch):
+    """"Kal Rohit se mila, uski shaadi March mein hai": Gemini dated the
+    wedding 2027-03-15 — right — and the boundary threw it away, because only
+    an English preposition before a month counted as naming it."""
+    monkeypatch.setattr("relation_os.engine.now", lambda: _ts(2026, 12, 16))
+
+    def model():
+        return Extraction(
+            entities=[EntityOut("Rohit", "person")],
+            facts=[FactOut("Rohit", "wedding is in March", "fam",
+                           event_date="2027-03-15")])
+    e = make_engine("7", extractor=_Fixed(model))
+    e.tz_name = "UTC"
+    e.defer_or_ingest("Kal Rohit se mila, uski shaadi March mein hai")
+    assert e.con.execute("SELECT event_date FROM fact WHERE tenant_id=?",
+                         (e.tenant_id,)).fetchone()[0] == "2027-03-15"
+
+
+# ============ persona: the free-tier user on a busy model ======================
+# Live finding (evals/live_eval.py on Gemini's free tier): a 503 "high demand"
+# or 429 quota answer escaped the server as a 500 — which no client retries.
+
+class _Busy:
+    """An extractor double whose provider fails `times` times, then answers."""
+
+    def __init__(self, err, times=1):
+        self.err, self.times = err, times
+
+    def extract(self, transcript, note_ts, tz=None):
+        if self.times:
+            self.times -= 1
+            raise self.err
+        from relation_os.extract import RuleExtractor
+        return RuleExtractor().extract(transcript, note_ts)
+
+
+def _busy_client(tmp_path, monkeypatch, extractor):
+    from relation_os import config as cfg_mod
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: extractor)
+    return _client(tmp_path)
+
+
+def test_a_busy_model_is_a_retryable_503_that_wrote_nothing(tmp_path, monkeypatch):
+    from relation_os.llm import ProviderHTTPError
+    busy = ProviderHTTPError("https://x", 503, "high demand", retry_after=37.2)
+    c = _busy_client(tmp_path, monkeypatch, _Busy(busy))
+    h = {"X-User-Id": "telegram:7", "Idempotency-Key": "k1"}
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    assert r.status_code == 503 and r.headers["Retry-After"] == "38"
+    assert "busy" in r.json()["detail"]
+    assert _facts(c) == []
+    again = c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+                   headers=h)                           # the same key, retried
+    assert again.status_code == 200 and _facts(c) == [("chess", "active")]
+
+
+def test_a_refused_model_is_the_servers_502_not_a_retry(tmp_path, monkeypatch):
+    from relation_os.llm import ProviderHTTPError
+    c = _busy_client(tmp_path, monkeypatch, _Busy(ProviderHTTPError("https://x", 401, "bad key")))
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+               headers={"X-User-Id": "telegram:7"})
+    assert r.status_code == 502 and "Retry-After" not in r.headers
+    assert _facts(c) == []
+
+
+def test_the_bot_says_busy_not_broken():
+    from relation_os.telegram_bot import friendly_error
+    assert friendly_error(503, "the language model is busy right now — try "
+                          "again in a minute").startswith("⏳")
+    assert "settings" in friendly_error(502, "refused")

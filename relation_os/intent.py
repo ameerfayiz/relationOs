@@ -149,7 +149,8 @@ class LLMIntentClassifier:
             return Intent(PHOTO, s, "user")
         try:
             j = json.loads(clean_json(
-                self.client.complete(PROMPT.format(text=s), max_tokens=100)))
+                self.client.complete(PROMPT.format(text=s), max_tokens=100,
+                                     json_mode=True)))
             kind = j.get("kind")
             if kind not in KINDS:
                 raise ValueError(f"unknown kind: {kind!r}")

@@ -564,13 +564,15 @@ _ORD = r"\d{1,2}(?:st|nd|rd|th)?"
 _MONTH_DATE = re.compile(               # "august 3" / "aug 3rd" / "3 aug" / "3rd of august"
     r"\b(?:%(m)s)\.?\s+%(d)s\b|\b%(d)s\s+(?:of\s+)?(?:%(m)s)\b"
     % {"m": _MONTH_NAMES, "d": _ORD}, re.I)
-# A month with no day ("in March", "mid-March", "by June") names a real span —
-# the same class as "next month". A bare month word is not enough: "may" and
-# "march" are also verbs, so a preposition or a part-of-month must lead it.
-_MONTH_SPAN = re.compile(
-    r"\b(?:in|by|during|until|till|before|after|since|from|this|next|last|"
-    r"early|mid|late|end\s+of|start\s+of|beginning\s+of)[\s-]+(?:%s)\b"
-    % _MONTH_NAMES, re.I)
+# A month word licenses future dates IN THAT MONTH — "in March", "mid-March",
+# "by June", and just as much "shaadi March mein hai" (a postposition) or a
+# lowercase voice transcript. Evidence is per month rather than per phrase
+# shape: a preposition list is one language's grammar, and the harm B5 guards
+# against (a date the model invented) cannot hide behind a month the user
+# named, since the date must fall in it. "may"/"march" as verbs license only
+# May/March dates, which the model has no reason to invent from a verb.
+_MONTH_WORDS = tuple(re.compile(r"\b(?:%s)\b" % alt, re.I)
+                     for alt in _MONTH_NAMES.split("|"))     # January first
 _MONTH_FULL = ["January", "February", "March", "April", "May", "June", "July",
                "August", "September", "October", "November", "December"]
 
@@ -741,8 +743,10 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
                           tz=None) -> None:
     text = (transcript or "").lower()
     if (_EXPLICIT_DATE.search(text) or _MONTH_DATE.search(text)
-            or _MONTH_SPAN.search(text) or _FUZZY_DATE.search(text)):
+            or _FUZZY_DATE.search(text)):
         return                                     # explicit/fuzzy evidence: keep all
+    months = {f"-{m:02d}-" for m, rx in enumerate(_MONTH_WORDS, 1)
+              if rx.search(text)}
     licensed = {iso for phrase, iso in _relative_date_map(note_ts, tz).items()
                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
     # "in 3 hours" said at 22:00 names tomorrow.
@@ -761,7 +765,8 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
     dated = [(f, normalize_event(f.event_date, f.event_time)[0])
              for f in ext.facts]
     unlicensed = [(f, d) for f, d in dated
-                  if d and d > today_iso and d not in licensed]
+                  if d and d > today_iso and d not in licensed
+                  and d[4:8] not in months]
     # The transcript names exactly ONE future day that no fact carries, and
     # the facts carry exactly ONE future day it never names: the model misread
     # the phrase ("next Friday" -> this week's Friday, despite the listed
@@ -935,6 +940,9 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           open loop, or dated in the future -> no interaction; undated -> the
           note's day in the tenant calendar. Runs after B5, so a date B5
           refused is re-derived from the note, never from the model.
+      B14 Bare roles — a person named by a role word alone ("Dad", "Boss")
+          is the note-taker's: `_link_bare_roles` adds the edge that name
+          states when the extraction has none between them.
 
     `dates_licensed`: the dates came from structured data the ENGINE parsed
     (a calendar file, a chat export's timestamps, a tapped date), not from a
@@ -957,7 +965,41 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
         _license_future_times(ext, transcript, note_ts, tz)
     _normalize_interactions(ext, note_ts, tz)
     _recover_quoted_nicknames(ext, transcript)
+    _link_bare_roles(ext)
     return ext
+
+
+# Relations a bare role word can hold to the note-taker: person to person.
+# The org/place ones (works_at, leads, ...) have an organization at one end,
+# and "knows" is spelled by words ("met", "contact") that are not names.
+_SELF_ROLES = set(ROLE_WALK) - {"works_at", "studied_at", "member_of", "leads",
+                                "located_in", "knows"}
+
+
+def _casefold_name(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _link_bare_roles(ext: "Extraction") -> None:
+    """B14: a person NAMED by a bare role word ("Dad", "Amma", "Boss", "my
+    sister" said as "Sis") is the note-taker's — nobody calls someone else's
+    father "Dad" in their own notes; someone else's is a role phrase ("Riya's
+    mom", B1). The relationship is the whole content of such a name, so it
+    is written as the edge the name states, unless the extraction already
+    relates the two: live, "Dad has a cardiology appointment" stored a "Dad"
+    with no edge to the user, and "how is my father doing?" had nothing to
+    walk. The direction is role_walk's, with the note-taker as the base."""
+    linked = {frozenset((_casefold_name(e.a), _casefold_name(e.b)))
+              for e in ext.edges if is_self_mention(e.a) or is_self_mention(e.b)}
+    for ent in ext.entities:
+        rel = role_relation(ent.mention)
+        if ent.kind != "person" or rel not in _SELF_ROLES:
+            continue
+        if any(_casefold_name(ent.mention) in pair for pair in linked):
+            continue
+        a, b = (("user", ent.mention) if role_walk(ent.mention, rel) == "object"
+                else (ent.mention, "user"))
+        ext.edges.append(EdgeOut(a, rel, b))
 
 
 # ---- engine-authored notes --------------------------------------------------
