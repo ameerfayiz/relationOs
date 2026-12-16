@@ -146,10 +146,15 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     aliases = ",".join(r["name"] for r in con.execute(
         "SELECT name FROM alias WHERE tenant_id=? AND entity_id=? AND name<>?",
         (eng.tenant_id, pid, p["canonical_name"])))
+    # Last touch: the channel and a precomputed distance (invariant 11), so
+    # "when did I last see Arjun?" is copied from the line, never subtracted.
+    touch = eng.last_touch([pid]).get(pid)
     lines = [f"P{pid} {p['canonical_name']}"
              + (f" | k:{p['kind']}" if p["kind"] != "person" else "")
              + (f" | a:{aliases}" if aliases else "")
-             + f" | i:{p['importance']:.1f}"]
+             + f" | i:{p['importance']:.1f}"
+             + (f" | l:{touch[1]} {eng.day_delta_phrase(touch[0])}"
+                if touch and touch[0] else "")]
     for _, f in items:
         d = eng.local_stamp(f["created_at"])        # tenant-tz 'yymmdd HH:MM'
         line = (f"F{f['id']} P{f['entity_id']} {d} {f['category']} "

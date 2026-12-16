@@ -643,7 +643,7 @@ def test_bot_facts_passes_the_person_argument(tmp_path, monkeypatch):
     bot.handle(1, "person: Arjun; int: fountain pens", uid)
     bot.handle(1, "person: Rashid; int: cycling", uid)
 
-    out = bot.handle(1, "/facts Arjun", uid)
+    out = bot.handle(1, "/facts Arjun", uid).text   # one person: a card
     assert "fountain pens" in out and "cycling" not in out
     assert "cycling" in bot.handle(1, "/facts", uid)
     assert "don't know anyone called Nobody" in bot.handle(1, "/facts Nobody", uid)
@@ -743,7 +743,7 @@ def test_bot_facts_asks_which_arjun_then_lists_the_tapped_one(tmp_path, monkeypa
     assert set(taps) == {f"f:{i}" for i in ids}
 
     out = bot.handle_callback(
-        {"id": "1", "data": f"f:{ids[1]}", "from": {"id": uid}})
+        {"id": "1", "data": f"f:{ids[1]}", "from": {"id": uid}}).text
     assert "knee surgery" in out and "fountain pens" not in out
 
 

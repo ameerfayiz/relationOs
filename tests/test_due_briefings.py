@@ -104,6 +104,7 @@ def test_bot_push_due_briefings_claims_and_sends(monkeypatch):
     assert calls[0][0] == "POST" and calls[0][1].endswith("/due-briefings/claim")
     chat, text = sent[0]
     assert chat == 999                        # chat_id == user_id for private chats
+    text = text.text                          # a Reply: the push carries chips
     assert "Arjun" in text and "knee surgery" in text and "in 1 day" in text
 
 
@@ -117,7 +118,7 @@ def test_bot_briefings_command_uses_the_pure_read(monkeypatch):
              "days_until": 0, "event_date": "2026-07-16", "event_time": None}]}]}
 
     monkeypatch.setattr(tb, "_http", fake_http)
-    out = tb.Bot(Config()).handle(1, "/briefings", user_id=1)
+    out = tb.Bot(Config()).handle(1, "/briefings", user_id=1).text
     assert calls[0][0] == "GET" and calls[0][1].endswith("/due-briefings")
     assert "Arjun" in out and "knee surgery" in out and "today" in out
 

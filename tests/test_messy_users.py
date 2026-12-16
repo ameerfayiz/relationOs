@@ -771,6 +771,8 @@ def _bot_on(c, monkeypatch):
     from relation_os import telegram_bot as tb
 
     def http(method, url, payload=None, headers=None):
+        if ":8321" not in url:                 # Telegram itself: acknowledged
+            return {"ok": True}
         path = url.split(":8321", 1)[1]
         r = c.request(method, path, json=payload, headers=headers or {})
         if r.status_code >= 400:
@@ -1361,3 +1363,384 @@ def test_gift_and_contact_reads_are_index_searches():
                 f"EXPLAIN QUERY PLAN SELECT id FROM {table} WHERE {where}",
                 (1,) * where.count("?")))
             assert index in plan, (index, plan)
+
+
+# ============ persona 11: the keep-in-touch networker ==========================
+# Logs who they met, called and messaged — by dictation and by one tap on a
+# briefing — and asks "when did I last talk to Arjun?". Nothing in the graph
+# recorded that the user and X actually talked: a note NAMING Meera ("Arjun
+# told me Meera is pregnant") is hearsay, a contact import names 2,000 people.
+# An interaction is a fact (fact.interaction), so it inherits supersession,
+# provenance, split, export and the extraction boundary for free.
+
+def _day(delta: int = 0, tz=None) -> str:
+    return (dt.datetime.now(tz).date() + dt.timedelta(days=delta)).isoformat()
+
+
+def _touches(e, *names):
+    ids = {n: e.con.execute(
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name=?",
+        (e.tenant_id, n)).fetchone()[0] for n in names}
+    got = e.last_touch(ids.values())
+    return {n: got.get(i) for n, i in ids.items()}
+
+
+def test_met_called_and_messaged_are_interactions():
+    from relation_os.extract import RuleExtractor
+    ext = RuleExtractor().extract(
+        "person: Arjun; met: coffee at Blue Tokai; person: Meera; call:; "
+        "person: Ravi; msg: sent the deck", 0)
+    assert [(f.person, f.text, f.interaction) for f in ext.facts] == [
+        ("Arjun", "coffee at Blue Tokai", "met"), ("Meera", "called", "call"),
+        ("Ravi", "sent the deck", "message")]
+
+
+def test_a_reported_fact_is_no_interaction():
+    """"Arjun told me Meera is pregnant" names Meera; it is not a touch."""
+    e = make_engine()
+    e.ingest("person: Meera; fam: pregnant, Arjun told me")
+    assert _touches(e, "Meera") == {"Meera": None}
+
+
+def test_the_prompt_asks_for_interactions_only_firsthand():
+    from relation_os.llm_extract import PROMPT
+    assert '"interaction":null' in PROMPT
+    assert "personally met, called or messaged" in PROMPT
+    assert "someone else reported" in PROMPT
+
+
+def test_a_model_interaction_passes_the_boundary(monkeypatch):
+    import json
+    from relation_os.llm_extract import LLMExtractor
+    ex = LLMExtractor(provider="groq", api_key="x")
+    ex._call = lambda p: json.dumps({"entities": [
+        {"mention": "Arjun", "kind": "person"}], "facts": [
+        {"person": "Arjun", "text": "lunch", "category": "evt",
+         "interaction": "MET"},
+        {"person": "Arjun", "text": "hugged", "category": "evt",
+         "interaction": "hug"}],
+        "open_loops": [{"person": "Arjun", "text": "call him back",
+                        "interaction": "call"}]})
+    e = make_engine(extractor=ex)
+    e.ingest("had lunch with Arjun")
+    rows = [tuple(r) for r in e.con.execute(
+        "SELECT text, interaction, event_date, is_loop FROM fact ORDER BY id")]
+    # case-folded into the vocabulary; outside it -> none; a loop is a plan
+    assert rows == [("lunch", "met", _day(), 0), ("hugged", None, None, 0),
+                    ("call him back", None, None, 1)]
+
+
+def test_an_interaction_in_the_future_is_a_plan_not_a_touch():
+    e = make_engine()
+    future = _day(5)
+    e.ingest(f"person: Arjun; met: coffee @{future}")
+    (row,) = e.con.execute("SELECT interaction, event_date FROM fact").fetchall()
+    assert tuple(row) == (None, future)     # the fact and its date stand
+    assert _touches(e, "Arjun") == {"Arjun": None}
+
+
+def test_an_undated_touch_happened_on_the_tenants_today():
+    """23:30 UTC is already tomorrow in Kolkata: the touch is dated by the
+    user's calendar, computed — never asked of the model (invariant 11)."""
+    from relation_os.extract import RuleExtractor, normalize_extraction
+    tz = zoneinfo.ZoneInfo("Asia/Kolkata")
+    ts = dt.datetime(2026, 3, 9, 23, 30, tzinfo=dt.timezone.utc).timestamp()
+    ext = normalize_extraction(RuleExtractor().extract(
+        "person: Arjun; call:", ts), "person: Arjun; call:", ts, tz)
+    assert (ext.facts[0].interaction, ext.facts[0].event_date) == (
+        "call", "2026-03-10")
+    again = normalize_extraction(ext, "person: Arjun; call:", ts, tz)
+    assert again.facts[0].event_date == "2026-03-10"      # idempotent
+
+
+def test_a_shared_dinner_touches_everyone_at_the_table():
+    e = make_engine()
+    e.ingest("person: Arjun; met: dinner | with: Meera, Ravi")
+    assert _touches(e, "Arjun", "Meera", "Ravi") == {
+        n: (_day(), "met") for n in ("Arjun", "Meera", "Ravi")}
+
+
+def test_the_latest_touch_wins_and_old_backdated_ones_do_not():
+    e = make_engine()
+    e.ingest(f"person: Arjun; call: @{_day(-2)}")
+    e.ingest(f"person: Arjun; met: wedding @{_day(-40)}")   # told later, older
+    assert _touches(e, "Arjun") == {"Arjun": (_day(-2), "call")}
+
+
+def test_an_edit_that_drops_the_meeting_drops_the_touch(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; met: coffee"))
+    bot.route(70, _msg(1, "person: Arjun; int: coffee", edit_date=1001))
+    card = c.get("/v1/facts?person=Arjun",
+                 headers={"X-User-Id": "telegram:7"}).json()
+    assert card["last_touch"] is None
+    assert [f["text"] for f in card["facts"]] == ["coffee"]
+
+
+def test_the_slice_says_when_you_last_talked():
+    from relation_os.cli import slice_entity
+    e = make_engine()
+    e.ingest(f"person: Arjun; int: chess; call: @{_day(-3)}")
+    head = slice_entity(e, "Arjun").splitlines()[0]
+    assert head.endswith("| l:call 3d ago")
+    e.ingest("person: Meera; int: chess")
+    assert "| l:" not in slice_entity(e, "Meera").splitlines()[0]
+
+
+def test_last_touch_is_one_indexed_read():
+    from relation_os import db
+    con = db.connect(":memory:")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
+    e = Engine(con, None, tid)
+    traced = []
+    con.set_trace_callback(traced.append)
+    e.last_touch(range(1, 1000))
+    con.set_trace_callback(None)
+    assert len(traced) == 3                 # 999 ids: three 400-id batches
+    plan = " ".join(r[3] for r in con.execute(   # the SQL as executed
+        "EXPLAIN QUERY PLAN " + traced[0]))
+    assert "SCAN" not in plan, plan
+    assert "fact_participant_entity" in plan and "fact_tenant_entity" in plan
+
+
+def test_split_keeps_the_interaction():
+    e = make_engine()
+    e.ingest("person: Sahal; met: photo walk")
+    fid = e.con.execute("SELECT id FROM fact").fetchone()[0]
+    out = e.split_fact(fid)
+    rows = [tuple(r) for r in e.con.execute(
+        "SELECT entity_id, interaction, status, supersedes_fact_id FROM fact "
+        "ORDER BY id")]
+    first = rows[0][0]
+    assert rows == [(first, "met", "stale", None),
+                    (out["new_entity_id"], "met", "active", fid)]
+    # the touch moved with the fact: the namesake was met, the original not
+    assert e.last_touch([first, out["new_entity_id"]]) == {
+        out["new_entity_id"]: (_day(), "met")}
+
+
+def test_interactions_round_trip_and_a_bad_one_is_refused(tmp_path):
+    import json
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": f"person: Arjun; call: @{_day(-4)}; "
+                              "int: chess"}, headers=h)
+    dump = _export(c)
+    assert [f["interaction"] for f in dump["facts"]] == ["call", None]
+
+    def restore(d):
+        return c.post("/v1/import/graph", headers=h, files={
+            "file": ("d.json", json.dumps(d).encode(), "application/json")})
+    assert restore(dump).status_code == 200
+    assert [f["interaction"] for f in _export(c)["facts"]] == ["call", None]
+
+    bad = copy.deepcopy(dump)
+    bad["facts"][0]["interaction"] = "telepathy"
+    assert restore(bad).status_code == 422
+    # a dump is input: a future touch is a plan, an undated one its saved day
+    odd = copy.deepcopy(dump)
+    odd["facts"][0]["event_date"] = _day(9)
+    odd["facts"][1].update(interaction="met", event_date=None)
+    assert restore(odd).status_code == 200
+    got = [(f["interaction"], f["event_date"]) for f in _export(c)["facts"]]
+    saved_day = dt.datetime.fromtimestamp(
+        odd["facts"][1]["created_at"]).date().isoformat()
+    assert got == [(None, _day(9)), ("met", saved_day)]
+
+
+def test_an_upgraded_file_keeps_its_facts_and_learns_touches(tmp_path):
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine, v1_database
+    path = str(tmp_path / "v1.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest("person: Arjun; met: chai")
+    con.close()
+    db.upgrade_file(path)
+    c = TestClient(create_app(Config(db_path=path, server=ServerConfig())))
+    h = {"X-User-Id": "telegram:7"}
+    # the old fact is kept, and is not guessed into an interaction
+    assert [(f["text"], f["interaction"]) for f in _export(c)["facts"]] == [
+        ("chai", None)]
+    c.post("/v1/notes", json={"text": "person: Arjun; call:"}, headers=h)
+    card = c.get("/v1/facts?person=Arjun", headers=h).json()
+    assert card["last_touch"] == {"date": _day(), "channel": "call",
+                                  "ago": "today"}
+
+
+# ---- one tap: POST /v1/entities/{id}/touch ----
+
+def _person(c, name, uid=7):
+    return c.get(f"/v1/facts?person={name}",
+                 headers={"X-User-Id": f"telegram:{uid}"}).json()["entity_id"]
+
+
+def test_a_tap_is_a_note_with_provenance(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    r = c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"}, headers=h)
+    assert r.status_code == 200
+    body = r.json()
+    assert [(f["text"], f["interaction"], f["event_date"])
+            for f in body["facts"]] == [("called", "call", _day())]
+    dump = _export(c)
+    note = next(n for n in dump["notes"] if n["id"] == body["note_id"])
+    assert note["raw_transcript"] == "(logged: called Arjun)"
+    fact = next(f for f in dump["facts"] if f["interaction"])
+    assert (fact["source_note_id"], fact["entity_id"]) == (body["note_id"], pid)
+
+
+def test_a_tap_on_a_namesake_never_asks_which_one(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery"},
+           headers=h)
+    r = c.post("/v1/notes", json={"text": "person: another Arjun; int: pens"},
+               headers=h).json()
+    c.post(f"/v1/references/{r['pending_references'][0]['id']}/select",
+           json={"candidate_id": None}, headers=h)
+    ids = [x["id"] for x in c.get("/v1/facts?person=Arjun", headers=h)
+           .json()["ambiguous"]["candidates"]]
+    r = c.post(f"/v1/entities/{ids[1]}/touch", json={"channel": "met"},
+               headers=h).json()
+    assert r["pending_references"] == [] and len(r["facts"]) == 1
+    cards = {i: c.get(f"/v1/facts?entity_id={i}", headers=h).json()
+             for i in ids}
+    assert cards[ids[1]]["last_touch"]["channel"] == "met"
+    assert cards[ids[0]]["last_touch"] is None
+
+
+def test_a_retried_tap_logs_once_and_a_reused_key_is_refused(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    k = {**h, "Idempotency-Key": "70:5:t"}
+    first = c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"},
+                   headers=k).json()
+    again = c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"},
+                   headers=k).json()
+    assert again["replayed"] and again["note_id"] == first["note_id"]
+    assert sum(1 for f in _export(c)["facts"] if f["interaction"]) == 1
+    r = c.post(f"/v1/entities/{pid}/touch", json={"channel": "met"}, headers=k)
+    assert r.status_code == 422
+
+
+@pytest.mark.parametrize("payload,status", [
+    ({"channel": "telepathy"}, 422),
+    ({"channel": "call", "date": "next tuesday"}, 422),
+    ({"channel": "call", "date": "2999-01-01"}, 422),     # not yet happened
+])
+def test_a_bad_tap_writes_nothing(tmp_path, payload, status):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    notes = len(_export(c)["notes"])
+    r = c.post(f"/v1/entities/{pid}/touch", json=payload, headers=h)
+    assert r.status_code == status
+    assert len(_export(c)["notes"]) == notes
+
+
+def test_a_backdated_tap_keeps_its_day(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    c.post(f"/v1/entities/{pid}/touch",
+           json={"channel": "video", "date": _day(-6)}, headers=h)
+    assert c.get(f"/v1/facts?entity_id={pid}", headers=h).json()[
+        "last_touch"] == {"date": _day(-6), "channel": "video", "ago": "6d ago"}
+
+
+def test_you_cannot_touch_yourself_or_someone_elses_contact(tmp_path):
+    c = _client(tmp_path)
+    h7, h8 = {"X-User-Id": "telegram:7"}, {"X-User-Id": "telegram:8"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h7)
+    pid = _person(c, "Arjun")
+    me = next(n["id"] for n in c.get("/v1/graph", headers=h7).json()["nodes"]
+              if n["kind"] == "self")
+    assert c.post(f"/v1/entities/{me}/touch", json={"channel": "call"},
+                  headers=h7).status_code == 404
+    assert c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"},
+                  headers=h8).status_code == 404
+    assert c.post("/v1/entities/99999/touch", json={"channel": "call"},
+                  headers=h7).status_code == 404
+    assert _export(c, uid=8)["facts"] == []
+
+
+def test_a_person_merged_away_mid_tap_is_refused_not_orphaned():
+    """The tap names Arjun by id outside the lock; a merge lands before the
+    write. The write re-checks the id and writes nothing."""
+    e = make_engine()
+    e.ingest("person: Arjun; int: chess; person: AJ; int: pens")
+    arjun, aj = (e.con.execute(
+        "SELECT id FROM entity WHERE canonical_name=?", (n,)).fetchone()[0]
+        for n in ("Arjun", "AJ"))
+    prepared = e.prepare_touch(aj, e.touch_subject(aj), "call")
+    e.merge_entity(aj, arjun)
+    notes = e.con.execute("SELECT count(*) FROM note").fetchone()[0]
+    with pytest.raises(ValueError, match="unknown entity"):
+        e.defer_or_ingest(prepared.transcript, prepared=prepared)
+    assert e.con.execute("SELECT count(*) FROM note").fetchone()[0] == notes
+
+
+def test_the_tap_embeds_outside_the_lock():
+    """prepare_touch is the network half (embedding): it must not touch the
+    DB, so the server can run it with the lock released (invariant 16)."""
+    e = make_engine()
+    e.ingest("person: Arjun; int: chess")
+    pid = e.con.execute(
+        "SELECT id FROM entity WHERE canonical_name='Arjun'").fetchone()[0]
+    traced = []
+    e.con.set_trace_callback(traced.append)
+    e.prepare_touch(pid, "Arjun", "met")
+    e.con.set_trace_callback(None)
+    assert traced == []
+
+
+# ---- the bot: chips on every briefing and person card ----
+
+def test_a_briefing_push_carries_touch_chips_and_a_tap_logs_once(
+        tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, f"person: Arjun; loop: knee surgery @{_day(1)}"))
+    sent = []
+    monkeypatch.setattr(type(bot), "send",
+                        lambda self, chat, reply: sent.append(reply))
+    assert bot.push_due_briefings(7) == 1
+    chips = [b["callback_data"] for b in sent[0].buttons[0]]
+    pid = _person(c, "Arjun")
+    assert chips == [f"t:{pid}:call", f"t:{pid}:met", f"t:{pid}:message"]
+    tap = {"id": "q1", "data": chips[0], "from": {"id": 7},
+           "message": {"message_id": 55, "chat": {"id": 70}}}
+    assert _text(bot.handle_callback(tap)) == (
+        f"✓ logged — called Arjun @{_day()}" + _suffix_label(_day()))
+    again = bot.handle_callback({**tap, "id": "q2"})     # the double tap
+    assert again.startswith("✓ already logged")
+    assert sum(1 for f in _export(c)["facts"] if f["interaction"]) == 1
+
+
+def _suffix_label(iso):
+    from relation_os.extract import date_label
+    return f" ({date_label(iso)})"
+
+
+def test_a_persons_card_says_when_you_last_talked(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chess"))
+    card = bot.handle(70, "/facts Arjun", 7)
+    assert card.text.startswith("no conversation logged yet")
+    assert [b["callback_data"][:2] for b in card.buttons[0]] == ["t:"] * 3
+    bot.route(70, _msg(2, f"person: Arjun; msg: sent the deck @{_day(-2)}"))
+    assert bot.handle(70, "/facts Arjun", 7).text.startswith(
+        "last touch: message 2d ago")
+
+
+def test_briefings_label_each_persons_chips(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, f"person: Arjun; loop: surgery @{_day(1)}; "
+                          f"person: Meera; loop: exam @{_day(2)}"))
+    reply = bot.handle(70, "/briefings", 7)
+    assert [[b["text"] for b in row] for row in reply.buttons] == [
+        ["📞 Arjun", "☕ Arjun", "💬 Arjun"], ["📞 Meera", "☕ Meera", "💬 Meera"]]

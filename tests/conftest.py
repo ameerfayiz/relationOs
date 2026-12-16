@@ -59,7 +59,8 @@ class V1Engine(Engine):
     """Writes a graph the way the v1 release did, for seeding `v1_database`
     files: the current engine reads and writes columns later migrations added
     (note `client_key`, v3; note `client_fingerprint`/`revises_note_id` and
-    `tenant.generation`, v4), which a v1 file does not have. Each later
+    `tenant.generation`, v4; fact `interaction`, v6), which a v1 file does not
+    have. Each later
     migration that adds a column the engine touches extends this double, so the
     upgrade tests keep starting from data an old release could really have
     written."""
@@ -71,3 +72,11 @@ class V1Engine(Engine):
         return self.con.execute(
             "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
             (self.tenant_id, transcript, ts)).lastrowid
+
+    def _insert_fact(self, pid, f, date, time_, recur, note_id, ts):
+        return self.con.execute(             # fact.interaction is v6
+            "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,"
+            "event_time,recurrence,is_loop,source_note_id,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (self.tenant_id, pid, f.text, f.category, date, time_, recur,
+             int(f.is_loop), note_id, ts)).lastrowid

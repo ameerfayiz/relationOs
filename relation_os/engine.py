@@ -16,11 +16,13 @@ from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  delete_tenant, now,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
-from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, KINDS, ROLE_REF,
-                      Extraction,
+from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
+                      INTERACTIONS, KINDS, ROLE_REF,
+                      Extraction, FactOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
-                      normalize_relation, role_relation, role_walk)
+                      normalize_interaction, normalize_relation, role_relation,
+                      role_walk)
 
 RRF_K = 60
 # The shape of `Engine.export()` — the portable backup/restore format, which
@@ -151,6 +153,10 @@ class PreparedNote:
     extraction: Extraction
     fact_vecs: list[bytes]         # to_blob(embed(f.text)) per fact, in order
     note_vec: list[float]          # embed(transcript): the ER context vector (s_ctx)
+    # Mentions the caller already resolved to ids (a one-tap touch names its
+    # person by id): analysis starts from them and never re-scores them, and
+    # defer_or_ingest re-checks each id under the lock.
+    bindings: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -387,7 +393,8 @@ class Engine:
             (self.tenant_id, time.time() - max_age_s, limit)).fetchall()
         return rows[::-1]
 
-    def _extract(self, transcript: str, ts: float):
+    def _extract(self, transcript: str, ts: float,
+                 extraction: Extraction | None = None):
         """Extract, then funnel through the ONE normalization boundary so every
         extractor and every write path shares the same hygiene guards (B1/B5/B7/
         B11) — the read-path twin of invariant 11's date_anchors. tz is passed to
@@ -395,7 +402,9 @@ class Engine:
         compatible; normalize_extraction is pure, so it is safe outside the lock
         (invariant 16)."""
         tz = self._tzinfo()
-        if tz is not None:
+        if extraction is not None:      # built by the engine itself (a touch)
+            ext = extraction
+        elif tz is not None:
             ext = self.extractor.extract(transcript, ts, tz=tz)
         else:
             ext = self.extractor.extract(transcript, ts)
@@ -412,16 +421,59 @@ class Engine:
             (fact_id, self.tenant_id)).fetchone() is not None
 
     # ---------------- ingest ----------------
-    def prepare_note(self, transcript: str, ts: float | None = None) -> PreparedNote:
+    def prepare_note(self, transcript: str, ts: float | None = None,
+                     extraction: Extraction | None = None,
+                     bindings: dict[str, int] | None = None) -> PreparedNote:
         """Extract + embed with NO DB access, so the network work happens OUTSIDE
         the lock (CLAUDE.md invariant). `ingest(prepared=...)` then runs entirely
-        under the lock without any network I/O."""
+        under the lock without any network I/O. An `extraction` the engine built
+        itself skips the extractor but not the normalization boundary."""
         ts = now() if ts is None else ts
-        ext = self._extract(transcript, ts)
+        ext = self._extract(transcript, ts, extraction)
         vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
             [f.text for f in ext.facts])]
         note_vec = self.embedder.embed(transcript)
-        return PreparedNote(transcript, ts, ext, vecs, note_vec)
+        return PreparedNote(transcript, ts, ext, vecs, note_vec,
+                            dict(bindings or {}))
+
+    def touch_subject(self, entity_id: int) -> str:
+        """The name a one-tap touch is filed under: an entity of this tenant,
+        never SELF (the note-taker does not interact with themselves). Read
+        under the lock, before prepare_touch runs outside it."""
+        row = self.con.execute(
+            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+        if row is None or row["kind"] == "self":
+            raise ValueError(f"unknown entity: {entity_id}")
+        return row["canonical_name"]
+
+    def prepare_touch(self, entity_id: int, name: str, channel: str,
+                      date: str | None = None,
+                      ts: float | None = None) -> PreparedNote:
+        """One tap ("📞 called Arjun") as the note that says it: a synthetic
+        transcript and the interaction fact a note saying it would extract.
+        So a touch has provenance, supersedes, splits, exports and passes the
+        boundary (B13) like any note, through the one write path
+        (defer_or_ingest). The mention is bound to `entity_id`, so no ER runs
+        and a namesake is never asked about. NO DB access (`name` comes from
+        touch_subject); a refusal is a ValueError, before anything is written."""
+        if channel not in INTERACTIONS:
+            raise ValueError(f"unknown channel {channel!r} — one of: "
+                             + ", ".join(INTERACTIONS))
+        ts = now() if ts is None else ts
+        day = None
+        if date is not None:
+            day, _ = normalize_event(date, None)
+            if day is None:
+                raise ValueError(f"not a date: {date!r} (use YYYY-MM-DD)")
+            if day > self.today_date(ts).isoformat():
+                raise ValueError("a touch is something that happened — "
+                                 f"{day} is in the future")
+        text = INTERACTION_TEXT[channel]
+        ext = Extraction(facts=[FactOut(name, text, "evt", event_date=day,
+                                        interaction=channel)])
+        return self.prepare_note(f"(logged: {text} {name})", ts, extraction=ext,
+                                 bindings={self._reference_key(name): entity_id})
 
     def _new_note(self, transcript: str, ts: float,
                   request: ClientRequest | None = None,
@@ -674,12 +726,7 @@ class Engine:
                    or self._resolve_or_create(f.person, transcript, note_vec=note_vec))
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = "yearly" if (f.recurrence == "yearly" and date) else None
-            fid = self.con.execute(
-                "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,event_time,"
-                "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (self.tenant_id, pid, f.text, f.category, date, time_, recur,
-                 int(f.is_loop), None, note_id, ts)).lastrowid
+            fid = self._insert_fact(pid, f, date, time_, recur, note_id, ts)
             vec = (fact_vecs[fi] if fact_vecs is not None
                    else embed.to_blob(self.embedder.embed(f.text)))
             self.con.execute(
@@ -795,6 +842,17 @@ class Engine:
         if mention in pid_of:
             return pid_of[mention]
         return self._resolve_or_create(mention, transcript, note_vec=note_vec)
+
+    def _insert_fact(self, pid: int, f: FactOut, date: str | None,
+                     time_: str | None, recur: str | None, note_id: int,
+                     ts: float) -> int:
+        """Ingest's fact row: an extracted claim, already normalized."""
+        return self.con.execute(
+            "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,event_time,"
+            "recurrence,is_loop,supersedes_fact_id,source_note_id,created_at,"
+            "interaction) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (self.tenant_id, pid, f.text, f.category, date, time_, recur,
+             int(f.is_loop), None, note_id, ts, f.interaction)).lastrowid
 
     def _fact_participant_endpoint(self, mention: str, pid_of: dict[str, int],
                                    transcript: str,
@@ -1400,13 +1458,19 @@ class Engine:
         if replay is not None:
             return replay
         prepared = prepared if prepared is not None else self.prepare_note(transcript)
+        for pid in prepared.bindings.values():
+            # Resolved outside the lock: a merge or erase since then may have
+            # removed the entity. Refused before the note is written.
+            if not self._owns_entity(pid):
+                raise ValueError(f"unknown entity: {pid}")
         ts = prepared.ts
         revised = self.note_for_key(revises)
         revised_id = None if revised is None else revised["id"]
         note_id = self._new_note(transcript, ts, request, revised_id)
         if revised_id is not None:
             self._retire_revised(revised_id, note_id)
-        a = self._analyze_references(transcript, {}, ts, ext=prepared.extraction,
+        a = self._analyze_references(transcript, prepared.bindings, ts,
+                                     ext=prepared.extraction,
                                      note_vec=prepared.note_vec)
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
@@ -1521,7 +1585,7 @@ class Engine:
         tid = self.tenant_id
         facts = [dict(r) for r in self.con.execute(
             "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
-            "f.event_time, p.canonical_name "
+            "f.event_time, f.interaction, p.canonical_name "
             "FROM fact f JOIN entity p ON p.id=f.entity_id "
             "WHERE f.tenant_id=? AND f.source_note_id=?", (tid, note_id))]
         gifts = [dict(r) for r in self.con.execute(
@@ -1831,6 +1895,44 @@ class Engine:
         c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
 
+    def _supersede_copy(self, old: sqlite3.Row,
+                        remap: dict[int, int] | None = None, **changes) -> int:
+        """Supersede `old` (a `SELECT * FROM fact` row) with a copy carrying
+        `changes` — the ONE way a fact is re-filed (invariant 1: the original
+        flips stale, the copy records supersedes_fact_id). Columns are copied
+        from the row itself, never from a hand-kept list, so a column a later
+        migration adds (interaction) cannot be silently dropped by a copy.
+        Same text, same embedder space: the vector transfers by blob (no
+        network — safe under the lock). Participants follow, their entity ids
+        through `remap`. Caller owns the transaction."""
+        own = ("id", "status", "supersedes_fact_id")
+        cols = [k for k in old.keys() if k not in own]
+        unknown = set(changes) - set(cols)
+        if unknown:
+            raise ValueError(f"not a fact column: {sorted(unknown)}")
+        values = {**{k: old[k] for k in cols}, **changes,
+                  "status": "active", "supersedes_fact_id": old["id"]}
+        c, tid, remap = self.con, old["tenant_id"], remap or {}
+        nid = c.execute(
+            f"INSERT INTO fact({','.join(values)}) "
+            f"VALUES({','.join('?' * len(values))})",
+            list(values.values())).lastrowid
+        c.execute(
+            "INSERT INTO fact_vec(fact_id, tenant_id, embedding) "
+            "SELECT ?, tenant_id, embedding FROM fact_vec WHERE fact_id=? "
+            "AND tenant_id=?", (nid, old["id"], tid))
+        for fp in c.execute(
+                "SELECT * FROM fact_participant WHERE tenant_id=? AND fact_id=?",
+                (tid, old["id"])).fetchall():
+            c.execute(
+                "INSERT OR IGNORE INTO fact_participant(tenant_id,fact_id,"
+                "entity_id,role,source_note_id,created_at) VALUES(?,?,?,?,?,?)",
+                (tid, nid, remap.get(fp["entity_id"], fp["entity_id"]),
+                 fp["role"], fp["source_note_id"], fp["created_at"]))
+        c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
+                  (old["id"], tid))
+        return nid
+
     def split_fact(self, fact_id: int, target_id: int | None = None,
                    new_name: str | None = None,
                    correction_note_id: int | None = None) -> dict:
@@ -1893,28 +1995,8 @@ class Engine:
                 "SELECT * FROM fact WHERE tenant_id=? AND source_note_id=? "
                 "AND entity_id=? AND status='active'",
                 (tid, note_id, wrong)).fetchall():
-            nid = c.execute(
-                "INSERT INTO fact(tenant_id,entity_id,text,category,event_date,"
-                "event_time,recurrence,is_loop,status,supersedes_fact_id,"
-                "source_note_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                (tid, new_pid, old["text"], old["category"], old["event_date"],
-                 old["event_time"], old["recurrence"], old["is_loop"], "active",
-                 old["id"], note_id, old["created_at"])).lastrowid
-            c.execute(   # same text, same embedder space: the vector transfers
-                "INSERT INTO fact_vec(fact_id, tenant_id, embedding) "
-                "SELECT ?, tenant_id, embedding FROM fact_vec WHERE fact_id=? "
-                "AND tenant_id=?", (nid, old["id"], tid))
             # Participants follow; the wrongly-bound subject becomes the new one.
-            for fp in c.execute(
-                    "SELECT * FROM fact_participant WHERE tenant_id=? AND fact_id=?",
-                    (tid, old["id"])).fetchall():
-                c.execute(
-                    "INSERT OR IGNORE INTO fact_participant(tenant_id,fact_id,"
-                    "entity_id,role,source_note_id,created_at) VALUES(?,?,?,?,?,?)",
-                    (tid, nid, new_pid if fp["entity_id"] == wrong else fp["entity_id"],
-                     fp["role"], fp["source_note_id"], fp["created_at"]))
-            c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
-                      (old["id"], tid))
+            self._supersede_copy(old, remap={wrong: new_pid}, entity_id=new_pid)
             moved_facts += 1
         # A shared fact owned by someone else may still list the wrong person as
         # a participant — repoint those rows (they carry no status column).
@@ -2196,6 +2278,35 @@ class Engine:
         return out
 
     # ---------------- briefing (§7) ----------------
+    def last_touch(self, entity_ids) -> dict[int, tuple[str, str]]:
+        """{entity_id: (date, channel)} — the latest live interaction each
+        entity took part in, as a fact's subject or participant ("dinner with
+        Arjun and Meera" touched both). One query per batch of ids, never one
+        per entity, and index seeks only (fact_tenant_entity for subjects —
+        kept beside the participant arm for a restored dump whose subject row
+        is missing — fact_participant_entity + the fact primary key for
+        participants). Latest = the latest date; same-day ties go to the later
+        fact. An entity never touched is absent."""
+        ids = list(dict.fromkeys(entity_ids))
+        tid, best = self.tenant_id, {}
+        for i in range(0, len(ids), 400):          # stay under SQLite's bind cap
+            chunk = ids[i:i + 400]
+            marks = ",".join("?" * len(chunk))
+            for r in self.con.execute(
+                    "SELECT f.entity_id AS eid, f.id, f.event_date, f.interaction "
+                    f"FROM fact f WHERE f.tenant_id=? AND f.entity_id IN ({marks}) "
+                    "AND f.interaction IS NOT NULL AND f.status='active' "
+                    "UNION SELECT fp.entity_id, f.id, f.event_date, f.interaction "
+                    "FROM fact_participant fp JOIN fact f ON f.id=fp.fact_id "
+                    f"WHERE fp.tenant_id=? AND fp.entity_id IN ({marks}) "
+                    "AND f.tenant_id=? AND f.interaction IS NOT NULL "
+                    "AND f.status='active'",
+                    (tid, *chunk, tid, *chunk, tid)):
+                rank = (r["event_date"] or "", r["id"])
+                if r["eid"] not in best or rank > best[r["eid"]][0]:
+                    best[r["eid"]] = (rank, (r["event_date"], r["interaction"]))
+        return {eid: touch for eid, (_, touch) in best.items()}
+
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
         r = er.resolve(self.con, person, person, tenant_id=self.tenant_id,
@@ -2567,18 +2678,25 @@ class Engine:
             # unparseable date is stored as NULL, never as text the scorer and
             # the synthesis prompt would later have to interpret.
             date, time_ = normalize_event(f.get("event_date"), f.get("event_time"))
+            stamp, is_loop = _stamp(f), bool(f.get("is_loop"))
+            # The interaction rule is the extraction boundary's (B13), applied
+            # to the dump as it is to a note: an unknown channel is refused, a
+            # loop or future date is no touch, an undated touch is its day.
+            interaction, date = normalize_interaction(
+                _choice(f, "interaction", (*INTERACTIONS, None), "fact"),
+                date, is_loop, stamp, self._tzinfo())
             fid = con.execute(
                 "INSERT INTO fact(tenant_id, entity_id, text, category, event_date,"
                 " event_time, recurrence, is_loop, status, source_note_id,"
-                " created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                " created_at, interaction) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, f.get("entity_id"), "entity"),
                  str(f.get("text") or ""),
                  _choice(f, "category", CATEGORIES, "fact"), date, time_,
                  f.get("recurrence"),
-                 1 if f.get("is_loop") else 0,
+                 int(is_loop),
                  _choice(f, "status", FACT_STATUSES, "fact", "active"),
                  _ref(notes, f.get("source_note_id"), "note"),
-                 _stamp(f))).lastrowid
+                 stamp, interaction)).lastrowid
             facts[f.get("id")] = fid
             con.execute(
                 "INSERT INTO fact_vec(fact_id, tenant_id, embedding) VALUES(?,?,?)",

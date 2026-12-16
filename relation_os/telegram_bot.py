@@ -149,6 +149,20 @@ class Reply:
     buttons: list[list[dict]] | None = None
 
 
+# One-tap touch chips: (channel, label). The channel names are the server's
+# interaction vocabulary (extract.INTERACTIONS) — the bot never imports it.
+TOUCH_CHIPS = (("call", "📞"), ("met", "☕"), ("message", "💬"))
+
+
+def _touch_row(entity_id: int, name: str | None = None) -> list[dict]:
+    """"I just called / met / messaged them" as one row of chips
+    (`t:<entity_id>:<channel>`). `name` labels the row when a message carries
+    several people's chips."""
+    return [{"text": (f"{icon} {name}" if name else f"{icon} {channel}")[:64],
+             "callback_data": f"t:{entity_id}:{channel}"}
+            for channel, icon in TOUCH_CHIPS]
+
+
 def chunk_text(text: str, limit: int = 4096) -> list[str]:
     """Split text into chunks of at most `limit` chars, preferring line
     boundaries. A single line longer than `limit` is hard-split. Telegram rejects
@@ -623,11 +637,30 @@ class Bot:
                          "callback_data": f"f:{c['id']}"}]
                        for c in amb["candidates"]]
             return Reply(f"❓ Which {amb['reference']} did you mean?", buttons)
-        return "\n".join(
+        text = "\n".join(
             ("🔁 " if f["is_loop"] else "• ")
             + f"#{f['fact_id']} [{f['entity']}] {f['text']}{event_suffix(f)}"
             for f in r["facts"]) or (
                 f"no active facts for {who}" if who else "no active facts")
+        if r.get("entity_id") is None:          # the whole graph's listing
+            return text
+        # One person's listing is their card: when you last talked, and the
+        # one-tap log of the next time.
+        touch = r.get("last_touch")
+        head = (f"last touch: {touch['channel']} {touch['ago']}" if touch
+                else "no conversation logged yet")
+        return Reply(f"{head}\n{text}", [_touch_row(r["entity_id"])])
+
+    @staticmethod
+    def _render_touch(r: dict) -> str:
+        """The receipt of a one-tap touch: what was logged, about whom."""
+        f = (r.get("facts") or [None])[0]
+        if f is None:
+            return "nothing was logged"
+        name = f.get("canonical_name") or "them"
+        if r.get("replayed"):
+            return f"✓ already logged — {f['text']} {name}{event_suffix(f)}"
+        return f"✓ logged — {f['text']} {name}{event_suffix(f)}"
 
     def _render_graph(self, r: dict, who: str = ""):
         """A graph dump — the whole tenant, or one entity's connected
@@ -780,7 +813,7 @@ class Bot:
 
     # ---- proactive briefings (Phase 4.1) ----
     @staticmethod
-    def _render_due(entity: dict) -> str:
+    def _due_text(entity: dict) -> str:
         lines = [f"🔔 {entity['entity']} — coming up:"]
         for f in entity["briefing"]:
             d = f["days_until"]
@@ -788,6 +821,12 @@ class Bot:
             lines.append((("🔁 " if f["is_loop"] else "• ")
                           + f["text"] + event_suffix(f) + f"  ({when})"))
         return "\n".join(lines)
+
+    @classmethod
+    def _render_due(cls, entity: dict) -> Reply:
+        """One person's push: what is coming up, and the one-tap log of the
+        conversation it prompts."""
+        return Reply(cls._due_text(entity), [_touch_row(entity["entity_id"])])
 
     def push_due_briefings(self, user_id: int) -> int:
         """Claim and push this user's due briefings, one message per person. Uses
@@ -948,8 +987,12 @@ class Bot:
             if text.startswith("/briefings"):
                 # PURE read: peeking never consumes the day's proactive push.
                 r = _http("GET", f"{self.api}/due-briefings", headers=th)
-                return "\n\n".join(self._render_due(p) for p in r["due"]) \
-                    or "nothing coming up in the next few days"
+                if not r["due"]:
+                    return "nothing coming up in the next few days"
+                # Several people in one message: each chip row says whose it is.
+                return Reply("\n\n".join(self._due_text(p) for p in r["due"]),
+                             [_touch_row(p["entity_id"], p["entity"])
+                              for p in r["due"]])
             if text.startswith("/export"):
                 dump = _http("GET", f"{self.api}/export", headers=th)
                 blob = json.dumps(dump, indent=2, sort_keys=True).encode()
@@ -1052,6 +1095,18 @@ class Bot:
                     _http("GET", f"{self.api}/graph?"
                           + urllib.parse.urlencode({"entity_id": int(parts[1])}),
                           headers=th))
+            if parts[0] == "t":
+                # A one-tap touch. Keyed by the message the chip rides on, so a
+                # double tap — or a retry — logs that conversation once.
+                entity_id, channel = int(parts[1]), parts[2]
+                msg = cq.get("message") or {}
+                key = (f"{(msg.get('chat') or {}).get('id')}:"
+                       f"{msg.get('message_id')}:t:{entity_id}:{channel}"
+                       if msg.get("message_id") is not None else None)
+                r = _http("POST", f"{self.api}/entities/{entity_id}/touch",
+                          {"channel": channel},
+                          headers={**th, **_key_header(key)})
+                return self._render_touch(r)
             if parts[0] == "gi":                   # confirmed: replace the graph
                 return self._run_restore(uid)
             if parts[0] == "gx":

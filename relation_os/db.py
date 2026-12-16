@@ -582,6 +582,18 @@ def _v5_retire_gifts_and_contacts(con: sqlite3.Connection) -> None:
                     f"{table}(tenant_id, source_note_id)")
 
 
+def _v6_fact_interactions(con: sqlite3.Connection) -> None:
+    """fact.interaction: the note-taker met/called/messaged this fact's people
+    (vocabulary: extract.INTERACTIONS, validated at the extraction boundary and
+    on restore — no CHECK here, a released step cannot follow the vocabulary).
+    NULL on every existing fact: nothing told us those were interactions, and
+    guessing from text would invent history. No index of its own: a last-touch
+    read seeks a person's facts and participations through the existing
+    fact_tenant_entity / fact_participant_entity indexes (a partial
+    touch-only index was tried — the planner never chose it)."""
+    con.execute("ALTER TABLE fact ADD COLUMN interaction TEXT")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -593,6 +605,7 @@ MIGRATIONS: tuple[Migration, ...] = (
               _v4_request_records),
     Migration(5, "gifts and contacts retire like edges",
               _v5_retire_gifts_and_contacts),
+    Migration(6, "interactions on facts", _v6_fact_interactions),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

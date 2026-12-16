@@ -170,8 +170,8 @@ Installing `relation-os` (no extra) gives a client everything it needs.
 - **Export format.** `/v1/export` dumps carry `format_version`; a release
   refuses to restore a dump newer than it understands, and still restores
   dumps from before the field existed.
-- **Safe retries.** `POST /v1/notes`, `/v1/notes/audio`, `/v1/message` and
-  `/v1/correct` accept `Idempotency-Key: <request id>` (unique per user; the
+- **Safe retries.** `POST /v1/notes`, `/v1/notes/audio`, `/v1/message`,
+  `/v1/correct` and `/v1/entities/{id}/touch` accept `Idempotency-Key: <request id>` (unique per user; the
   bot sends `<chat_id>:<message_id>`). A request whose key already wrote
   something writes nothing and answers the first answer with
   `"replayed": true`, without calling the LLM or speech provider again — so a
@@ -182,6 +182,14 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   relationships, gifts and contact details go stale, never deleted) and
   replaced by the edit. In Telegram,
   editing a message you sent does this; editing a command is not re-run.
+- **Who you talked to, and when.** A note saying you met, called or messaged
+  someone ("had coffee with Arjun", grammar `met:`/`call:`/`msg:`) records an
+  interaction; something you were told about them does not. `POST
+  /v1/entities/{id}/touch {"channel": "call", "date"?: "YYYY-MM-DD"}` logs
+  one in one tap (the bot's `📞 ☕ 💬` chips on briefings and on `/facts
+  <name>`). `/v1/facts?person=` (or `?entity_id=`) then returns
+  `last_touch: {date, channel, ago}`, and the synthesis context carries it,
+  so "when did I last see Arjun?" is answered from the graph.
 - **Erased while in flight.** A write that was still being processed when the
   same user's graph was cleared, restored or deleted answers `409` and saves
   nothing.

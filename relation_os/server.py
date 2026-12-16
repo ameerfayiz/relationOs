@@ -124,6 +124,12 @@ class MessageIn(NoteIn):
     revises: str | None = None
 
 
+class TouchIn(BaseModel):
+    channel: str                       # extract.INTERACTIONS: met, call, message, ...
+    # The day it happened (YYYY-MM-DD, the tenant's calendar); omitted = today.
+    date: str | None = None
+
+
 class ConfirmIn(BaseModel):
     dup_id: SqlInt
     target_id: SqlInt
@@ -356,6 +362,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "revises_note_id": result.get("revises_note_id"),
                 "replayed": result.get("replayed", False)}
 
+    def _touch_body(eng: Engine, touch: tuple[str, str] | None) -> dict | None:
+        """A last touch as the API returns it, its distance precomputed in the
+        tenant's calendar (invariant 11: no client subtracts dates)."""
+        if touch is None or touch[0] is None:
+            return None
+        return {"date": touch[0], "channel": touch[1],
+                "ago": eng.day_delta_phrase(touch[0])}
+
     def _replay(x_user_id, x_internal_token, idempotency_key, *request):
         """(engine, request, earlier result or None): the idempotency check every
         keyed route makes FIRST — before extraction, transcription or intent
@@ -410,6 +424,39 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             with _relock(eng):
                 return _replayed(eng, replay)[1]
         return _save_note(eng, body.text, req, revises)[1]
+
+    @api.post("/entities/{entity_id}/touch")
+    def touch(
+            entity_id: SqlInt, body: TouchIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """One tap — "I called / met / messaged them". Saved as the note that
+        says it (`Engine.prepare_touch`): same write path, receipt and replay as
+        /notes, with the person bound by id (no name resolution, no question)."""
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "touch", str(entity_id), body.channel, body.date)
+        with _relock(eng):
+            if replay is not None:
+                return _replayed(eng, replay)[1]
+            try:
+                name = eng.touch_subject(entity_id)
+            except ValueError as exc:
+                raise HTTPException(404, str(exc)) from None
+        try:                                   # embedding: outside the lock
+            prepared = eng.prepare_touch(entity_id, name, body.channel, body.date)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with _relock(eng):
+            try:
+                result = eng.defer_or_ingest(prepared.transcript,
+                                             prepared=prepared, request=req)
+            except ValueError as exc:          # merged or erased meanwhile
+                raise HTTPException(404, str(exc)) from None
+            if result.get("replayed"):         # a retry that raced this one
+                return _replayed(eng, result)[1]
+            return _note_response(eng, result)
 
     @api.post("/references/{reference_id}/select")
     def select_reference(
@@ -870,12 +917,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "WHERE f.tenant_id=? AND f.status='active' " + where
                 + "ORDER BY f.id DESC",
                 (eng.tenant_id, *args)).fetchall()
+            # Scoped to one entity, the listing is that person's card: who it
+            # is (the id a one-tap touch names) and when you last talked.
+            card = {} if entity_id is None else {
+                "entity_id": entity_id,
+                "last_touch": _touch_body(eng, eng.last_touch([entity_id])
+                                          .get(entity_id))}
         return {"facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
              "event_date": r["event_date"], "event_time": r["event_time"]}
-            for r in rows]}
+            for r in rows], **card}
 
     @api.get("/graph")
     def graph(

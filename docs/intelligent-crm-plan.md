@@ -130,6 +130,19 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
 
 ## Phase 1 — Interactions: the foundation (~3–4 days)
 
+**Status: done** (migration 6). As designed below, with three deviations:
+- no `fact_touch` partial index — `last_touch` seeks the existing
+  `fact_tenant_entity` and `fact_participant_entity` indexes, and the planner
+  never chose the partial one;
+- no CHECK on `fact.interaction` — a released migration cannot follow the
+  vocabulary; the boundary (B13) and restore enforce `extract.INTERACTIONS`;
+- the touch route builds its extraction with `prepare_note(extraction=,
+  bindings=)`, so the built extraction still passes `normalize_extraction` and
+  embeds outside the lock; the bound id is re-checked under it.
+The person "card" is `/v1/facts?person=` (it returns `entity_id` and
+`last_touch`). Not built: `describe_entity` using last touch as a namesake
+hint.
+
 ### 1.1 An interaction is a fact
 
 **Problem.** Nothing in the graph records that the user and X actually talked.

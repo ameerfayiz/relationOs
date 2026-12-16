@@ -17,6 +17,8 @@ Dictation grammar the mock understands (one clause per ';'):
      [@yyyy-mm-dd[ hh:mm]] [!yearly]          date/time + yearly recurrence
      [" | with: Name (role), Other Name"]     shared-event participants
   "loop: <text> [@yyyy-mm-dd[ hh:mm]]"     -> open loop
+  "met|call|msg: [<text>] [@yyyy-mm-dd]"   -> the note-taker met/called/messaged
+                                              the subject (an interaction fact)
   "edge: <name> <relation> <name>"         -> typed relationship ('user' = self)
   "contact: <channel> <value>"             -> subject's contact channel
   "gift: <item> [@yyyy-mm-dd]"             -> gift given to subject
@@ -66,6 +68,10 @@ class FactOut:
     # lets the engine resolve an omitted participant through a known graph
     # relationship, asking the user whenever that reference is ambiguous.
     relation: str | None = None
+    # The note-taker personally interacted with this fact's people
+    # (INTERACTIONS: met/call/message/video/email) — never set for hearsay.
+    # normalize_extraction (B13) owns its vocabulary and its date.
+    interaction: str | None = None
 
 
 @dataclass
@@ -268,6 +274,16 @@ def is_role_phrase(mention: str) -> bool:
 # Fact categories: the schema CHECKs this set, restore validates against it.
 CATEGORIES = {"fam", "wrk", "hea", "int", "pre", "evt"}
 
+# How the note-taker touched a person (fact.interaction). The vocabulary's ONE
+# home: the extraction boundary (B13) and restore validate against it; the
+# schema carries no CHECK, so it can grow without a table rebuild.
+INTERACTIONS = ("met", "call", "message", "video", "email")
+# Grammar heads -> interaction; INTERACTION_TEXT = the fact text a bare
+# interaction stands for (a grammar head with no body, a one-tap touch).
+_INTERACTION_HEADS = {"met": "met", "call": "call", "msg": "message"}
+INTERACTION_TEXT = {"met": "met", "call": "called", "message": "messaged",
+                     "video": "video called", "email": "emailed"}
+
 # The note-taker is not a node in their own graph. An extractor that emits
 # "speaker"/"I" as a person creates a self-person that every later note tries to
 # merge against. Filtered engine-side so the guard holds for any extractor.
@@ -440,6 +456,12 @@ class RuleExtractor:
                                          event_date=date))
             elif head == "loop" and subject:
                 out.facts.append(self._fact(subject, body, "evt", is_loop=True))
+            elif head in _INTERACTION_HEADS and subject:
+                kind = _INTERACTION_HEADS[head]
+                f = self._fact(subject, body, "evt")
+                f.text = f.text or INTERACTION_TEXT[kind]
+                f.interaction = kind
+                out.facts.append(f)
             elif head in CATEGORIES and subject:
                 out.facts.append(self._fact(subject, body, head))
         return out
@@ -718,6 +740,41 @@ def _drop_blank_names(ext: Extraction) -> None:
     ext.aliases = aliases
 
 
+def normalize_interaction(interaction, event_date: str | None,
+                          is_loop: bool, note_ts: float, tz=None,
+                          ) -> tuple[str | None, str | None]:
+    """B13 — the one rule for what an interaction is, shared by the extraction
+    boundary and restore: (interaction, event_date) as they may be stored.
+
+    An interaction is something that HAPPENED between the note-taker and a
+    person, so: a value outside INTERACTIONS names no channel (None); an open
+    loop ("call Arjun tomorrow") is a plan, not a touch (None); a FUTURE date
+    is a plan too (None — the fact and its date stand). A touch with no date
+    happened the day it was told, in the tenant's calendar: computed here,
+    never asked of the model (invariant 11), so every touch is datable and
+    last-touch never reads a NULL. `event_date` must already be canonical
+    (normalize_event)."""
+    kind = str(interaction).strip().lower() if interaction else None
+    if kind not in INTERACTIONS or is_loop:
+        return None, event_date
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date().isoformat()
+    if event_date is None:
+        return kind, today
+    if event_date > today:
+        return None, event_date
+    return kind, event_date
+
+
+def _normalize_interactions(ext: Extraction, note_ts: float, tz=None) -> None:
+    for f in ext.facts:
+        date, time_ = normalize_event(f.event_date, f.event_time)
+        kind, touch_date = normalize_interaction(f.interaction, date, f.is_loop,
+                                                 note_ts, tz)
+        f.interaction = kind
+        if kind is not None and touch_date != date:   # dated by the boundary
+            f.event_date, f.event_time, f.recurrence = touch_date, None, None
+
+
 def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
                          tz=None) -> Extraction:
     """The single extraction-normalization boundary (invariant-11 style: model
@@ -748,6 +805,10 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           does a fact, gift or contact with blank content ("int:" with nothing
           after it): append-only storage would keep the empty row forever.
           Ingest relies on this and does not re-check.
+      B13 Interactions — `normalize_interaction`: outside INTERACTIONS, on an
+          open loop, or dated in the future -> no interaction; undated -> the
+          note's day in the tenant calendar. Runs after B5, so a date B5
+          refused is re-derived from the note, never from the model.
     """
     ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
 
@@ -760,5 +821,6 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
     _drop_blank_names(ext)
 
     _license_future_dates(ext, transcript, note_ts, tz)
+    _normalize_interactions(ext, note_ts, tz)
     _recover_quoted_nicknames(ext, transcript)
     return ext
