@@ -1,5 +1,7 @@
 """Entity-resolution unit tests (§5). Pins invariant 7: every scoring pass is
 logged to er_log, and the decision label attaches to the *winning* candidate."""
+import pytest
+
 from relation_os import er
 from tests.conftest import make_engine
 
@@ -240,3 +242,105 @@ def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
     con.close()
 
     db.connect(path).close()                        # re-open is a no-op, not an error
+
+
+# --- the per-batch corpus snapshot ----------------------------------------------
+# resolve() reads token statistics, the blocking index, each candidate's aliases
+# and each candidate's fact centroid. Re-reading those from SQLite per mention
+# (and per candidate) made a 2k-row contact import take most of a minute under
+# the server lock. er.Corpus loads them once per batch; these pin that it is
+# the SAME data a fresh read would give, and that a batch never rescans.
+
+def _corpus_view(c, mentions):
+    return ({t: c.evidence.df[t] for t in c.evidence.df if c.evidence.df[t]},
+            c.evidence.n,
+            {m: sorted(c.candidates(er.tokens(m))) for m in mentions},
+            {m: {t: c.near(t) for t in er.tokens(m)} for m in mentions},
+            {eid: sorted(c.names(eid)) for eid in range(1, 200)})
+
+
+PROBES = ["Meenu", "Keerthana", "Ma Clg", "Meenuu Nair", "Arjun Rao", "Rao"]
+
+
+def test_corpus_counts_exactly_what_the_tables_hold():
+    """Case variants are distinct names, a shared name counts once, a token-less
+    alias still counts toward n, and other kinds stay out — Evidence.for_tenant's
+    DISTINCT semantics, taken from the rows the corpus already loaded."""
+    e = labelled_graph()
+    con, tid = e.con, e.tenant_id
+    er.create_entity(con, "Meenu", tenant_id=tid)
+    er.create_entity(con, "meenu", tenant_id=tid)
+    er.create_entity(con, "!!!", tenant_id=tid)
+    er.create_entity(con, "Meenu Labs", "org", tid)
+    c = er.Corpus.load(con, tid, "person")
+    ev = er.Evidence.for_tenant(con, tid, "person")
+    assert c.evidence.df == ev.df and c.evidence.n == ev.n
+    assert c.evidence.cap == ev.cap
+
+
+def test_corpus_write_through_equals_a_fresh_load():
+    """A contact import writes names between mentions, so row 400 must see row
+    10 exactly as a fresh load would — including a JW memo computed BEFORE the
+    write, a name another entity already carries, a repeat alias (INSERT OR
+    IGNORE writes nothing), and an alias on an entity of another kind."""
+    e = labelled_graph()
+    con, tid = e.con, e.tenant_id
+    org = er.create_entity(con, "Zoho", "org", tid)
+    c = er.Corpus.load(con, tid, "person")
+    for m in PROBES:                    # warm every memo against the OLD corpus
+        c.candidates(er.tokens(m))
+    a = c.create_entity("Meenuu Nair")
+    c.add_alias(a, "Arjun Rao")
+    c.add_alias(a, "Arjun Rao")
+    b = c.create_entity("Arjun Rao")
+    c.create_entity("anon role holder", alias=False)
+    c.add_alias(org, "Rao Labs")
+    fresh = er.Corpus.load(con, tid, "person")
+    assert _corpus_view(c, PROBES) == _corpus_view(fresh, PROBES)
+    assert b in c.candidates(["rao"]) and org not in c.candidates(["rao"])
+
+
+def test_resolve_refuses_a_corpus_of_another_kind():
+    e = make()
+    c = er.Corpus.load(e.con, e.tenant_id, "org")
+    with pytest.raises(ValueError):
+        er.resolve(e.con, "Zoho", "Zoho", "person", e.tenant_id, corpus=c)
+
+
+def test_contact_import_never_rescans_the_corpus_per_row():
+    """The scaling bug: every row re-read token stats and the whole token table
+    (blocking), and every candidate re-read its aliases and fact vectors. One
+    corpus load per import; centroids are read at most once per entity."""
+    e = labelled_graph()
+    e.ingest("person: Ma Clg Keerthana; int: fountain pens")
+    e.ingest("person: Ins Meenu; wrk: Zoho")
+    before = e.con.execute("SELECT COUNT(*) FROM entity WHERE tenant_id=?",
+                           (e.tenant_id,)).fetchone()[0]
+    sql: list[str] = []
+    e.con.set_trace_callback(sql.append)
+    e.import_contacts([{"name": f"Ma Clg Friend{i}", "contacts": []}
+                       for i in range(30)])
+    e.con.set_trace_callback(None)
+    selects = [s for s in sql if s.lstrip().upper().startswith("SELECT")]
+    assert sum("FROM alias_token" in s for s in selects) == 1
+    assert sum("SELECT name FROM alias" in s for s in selects) == 0
+    assert sum("FROM fact_vec" in s for s in selects) <= before
+
+
+def test_per_mention_lookups_are_index_searches():
+    """The exact-name check (every mention, every imported row) and the
+    centroid read (every ER candidate) must SEARCH an index, never scan the
+    tenant — with a few thousand aliases a scan per row is the import's
+    quadratic term."""
+    e = labelled_graph()
+    e.ingest("person: Ma Clg Keerthana; int: fountain pens")
+    sql: list[str] = []
+    e.con.set_trace_callback(sql.append)
+    e.resolve_lookup("Keerthana")
+    e.con.set_trace_callback(None)
+    plans = {s: " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + s))
+             for s in sql if s.lstrip().upper().startswith("SELECT")}
+    exact = [p for s, p in plans.items() if "lower(a.name)" in s]
+    ctx = [p for s, p in plans.items() if "FROM fact_vec" in s]
+    assert exact and all("alias_tenant_lname" in p for p in exact)
+    assert ctx and all("fact_tenant_entity" in p for p in ctx)

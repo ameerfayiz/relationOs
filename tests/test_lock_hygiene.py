@@ -133,6 +133,29 @@ def test_graph_import_embeds_outside_the_lock(tmp_path, monkeypatch):
     assert r.status_code == 200 and r.json()["restored"]["facts"] == len(dump["facts"])
 
 
+def test_contact_import_embeds_outside_the_lock(tmp_path, monkeypatch):
+    """Every imported name is scored by ER, whose s_ctx needs the name's vector.
+    Embedded row by row inside the import, a 2k-row book on a semantic embedder
+    was 2k network calls with every tenant frozen behind them; prepare_contacts
+    embeds the whole file before the lock is taken."""
+    holder: dict = {}
+    monkeypatch.setattr(
+        cfg_mod, "build_embedder",
+        lambda c: LockAwareEmbedder(embed_mod.HashEmbedder(), holder))
+    app = create_app(Config(db_path=str(tmp_path / "t.db")))
+    holder["lock"] = app.state.lock
+    c = TestClient(app)
+    h = tenant_headers()
+
+    c.post("/notes", json={"text": "person: Arjun Rao; wrk: works at Infosys"},
+           headers=h)
+    csv = "Name,Phone\nArjun R,+91 98765 43210\nMa Clg Meenu,+91 91234 56789\n"
+    r = c.post("/import/contacts", files={"file": ("c.csv", csv, "text/csv")},
+               headers=h)
+    assert r.status_code == 200, r.text
+    assert len(r.json()["created"]) == 2
+
+
 class LockAwareLLM:
     """A correction target-selection client that must be called outside the lock."""
 

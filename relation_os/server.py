@@ -825,15 +825,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         """Bulk contact import (CSV/vCard): ADDS people to the existing graph.
         Nothing is removed — see /import/graph for the destructive restore.
-        Parsing is pure and happens outside the lock; only the write is
-        serialized."""
+        Parsing and the name embeddings are pure and happen outside the lock;
+        only the write is serialized (invariant 16)."""
         raw = (await file.read()).decode("utf-8", errors="replace")
         entries = importer.parse(raw, file.filename or "")
         if not entries:
             raise HTTPException(422, "no contacts found in file")
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return eng.import_contacts(entries, source=file.filename or "upload")
+        prepared = eng.prepare_contacts(entries)
+        with lock:
+            return eng.import_contacts(entries, source=file.filename or "upload",
+                                       prepared=prepared)
 
     @app.post("/import/graph")
     async def import_graph(

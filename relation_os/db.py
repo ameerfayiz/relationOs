@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS alias(
   UNIQUE(entity_id, name)
 );
 CREATE INDEX IF NOT EXISTS alias_tenant ON alias(tenant_id);
+-- Exact-name lookup (Engine._exact_candidates) runs per mention and per
+-- imported row: without this it scans every alias of the tenant.
+CREATE INDEX IF NOT EXISTS alias_tenant_lname ON alias(tenant_id, lower(name));
 
 -- One row per (alias, token). Keying a whole alias on its FIRST token is what
 -- this replaced: "Ma Clg Arun", "Ma Clg Sahala", ... all keyed to 'M', so the
@@ -108,6 +111,9 @@ CREATE TABLE IF NOT EXISTS fact(
 );
 CREATE INDEX IF NOT EXISTS fact_entity ON fact(entity_id, status);
 CREATE INDEX IF NOT EXISTS fact_tenant ON fact(tenant_id, status);
+-- One entity's active facts (er.Corpus.ctx, per ER candidate): the tenant
+-- equality would otherwise steer the planner onto fact_tenant, a tenant scan.
+CREATE INDEX IF NOT EXISTS fact_tenant_entity ON fact(tenant_id, entity_id, status);
 
 -- A fact may describe a shared event/claim: both spouses' wedding date, the
 -- people at a meeting, co-founders of a company, and so on. `fact.entity_id`

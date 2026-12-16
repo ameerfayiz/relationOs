@@ -153,6 +153,14 @@ class PreparedImport:
     fact_vecs: list[bytes]
 
 
+@dataclass
+class PreparedContacts:
+    """The network-bound half of a contact import — the ER context vector of
+    every distinct name in the file — computed with NO DB access so the
+    embedding runs OUTSIDE the lock. Same seam as PreparedNote/PreparedImport."""
+    name_vecs: dict[str, list[float]]
+
+
 def _norm_ident(channel: str, value: str) -> str | None:
     """Canonical phone/email for identity comparison, or None when the value
     carries no identity (blanks, short codes, channels that aren't unique).
@@ -614,10 +622,13 @@ class Engine:
         A same-name collision has no safe score-based winner: the user must
         choose which canonical entity the utterance refers to.
         """
+        # Driven from alias so the (tenant_id, lower(name)) index answers it;
+        # entity-first scans every entity of the tenant per mention.
         return [r["id"] for r in self.con.execute(
-            "SELECT DISTINCT p.id FROM entity p JOIN alias a ON a.entity_id=p.id "
-            "WHERE p.tenant_id=? AND p.kind=? AND lower(a.name)=lower(?) ORDER BY p.id",
-            (self.tenant_id, kind, mention.strip()))]
+            "SELECT DISTINCT p.id FROM alias a JOIN entity p ON p.id=a.entity_id "
+            "WHERE a.tenant_id=? AND lower(a.name)=lower(?) "
+            "AND p.tenant_id=? AND p.kind=? ORDER BY p.id",
+            (self.tenant_id, mention.strip(), self.tenant_id, kind))]
 
     def _alias_names(self, entity_id: int) -> list[str]:
         """Every spelling this entity is known by."""
@@ -849,7 +860,7 @@ class Engine:
 
     def _resolve_mention(self, mention: str, kind: str, transcript: str,
                          note_vec: list[float] | None,
-                         evidence: "er.Evidence",
+                         corpus: "er.Corpus",
                          is_new: bool = False
                          ) -> tuple[str, int | None, list[int]]:
         """Decide what one mention refers to: (decision, entity_id, candidates).
@@ -874,7 +885,7 @@ class Engine:
         exact = self._exact_candidates(mention, kind)
         r = er.resolve(self.con, mention, transcript, kind, self.tenant_id,
                        embedder=self.embedder, note_vec=note_vec,
-                       evidence=evidence)
+                       corpus=corpus)
         rivals = (r.rivals if r.decision == "confirm"
                   else [r.entity_id] if r.decision == "match" else [])
         contested = [pid for pid in rivals if pid not in set(exact)]
@@ -1095,7 +1106,7 @@ class Engine:
         # One corpus snapshot per kind, not per mention: token frequencies must
         # not shift between two mentions of the same note, and re-deriving them
         # per mention rescans every alias for nothing.
-        evidence: dict[str, er.Evidence] = {}
+        corpora: dict[str, er.Corpus] = {}
         fresh: set[str] = set()          # keys bound by THIS pass, not the caller
         for mention, kind, is_new in self._extraction_references(ext):
             key = self._reference_key(mention)
@@ -1125,10 +1136,10 @@ class Engine:
                                      allow_new=False)
                 continue
             kind = kind if kind in KINDS else "person"
-            if kind not in evidence:
-                evidence[kind] = er.Evidence.for_tenant(self.con, self.tenant_id, kind)
+            if kind not in corpora:
+                corpora[kind] = er.Corpus.load(self.con, self.tenant_id, kind)
             decision, pid, candidates = self._resolve_mention(
-                mention, kind, transcript, note_vec, evidence[kind], is_new=is_new)
+                mention, kind, transcript, note_vec, corpora[kind], is_new=is_new)
             if decision == self.ASK:
                 return _Analysis(ext, bindings, mention, kind, candidates,
                                  suspected_new=is_new)
@@ -1495,7 +1506,7 @@ class Engine:
         kind = kind if kind in KINDS else "person"
         return self._resolve_mention(
             name, kind, name, note_vec,
-            er.Evidence.for_tenant(self.con, self.tenant_id, kind))
+            er.Corpus.load(self.con, self.tenant_id, kind))
 
     def describe_entity(self, pid: int) -> dict:
         """Identify an entity well enough for a human to recognise it in a
@@ -2359,7 +2370,16 @@ class Engine:
         return bool(shared) and all(mine[ch].isdisjoint(theirs[ch])
                                     for ch in shared)
 
-    def import_contacts(self, entries: list[dict], source: str = "import") -> dict:
+    def prepare_contacts(self, entries: list[dict]) -> PreparedContacts:
+        """Embed each distinct contact name — NO DB access, so a semantic
+        embedder's calls never run under the lock. `import_contacts(prepared=)`
+        then resolves every row against these vectors."""
+        names = list(dict.fromkeys(
+            n for n in ((e.get("name") or "").strip() for e in entries) if n))
+        return PreparedContacts(dict(zip(names, self.embedder.embed_batch(names))))
+
+    def import_contacts(self, entries: list[dict], source: str = "import",
+                        prepared: PreparedContacts | None = None) -> dict:
         """Bulk-import contacts (CSV/vCard already parsed to entries).
 
         Provenance: every row anchors to ONE synthetic note for the whole file
@@ -2376,7 +2396,15 @@ class Engine:
         evidence is listed in `needs_review` for a later /merge. A 200-row
         import must never fire 200 confirm chips (invariant 3 is about
         interactive resolution).
+
+        Resolution reads ONE `er.Corpus` for the whole file and writes every new
+        name through it, so each row costs its own block, not a rescan of the
+        tenant — and row 400 still sees row 10. `prepared` (from
+        prepare_contacts, computed outside the lock) supplies the name vectors;
+        without it they are embedded here, the offline default.
         """
+        prepared = prepared if prepared is not None else self.prepare_contacts(entries)
+        corpus = er.Corpus.load(self.con, self.tenant_id, "person")
         ts = now()
         note_id = self._new_note(
             f"(contact import: {source}; {len(entries)} entries)", ts)
@@ -2425,7 +2453,9 @@ class Engine:
                 merged.append({"entity_id": pid, "name": name})
             else:
                 r = er.resolve(self.con, name, name, "person", self.tenant_id,
-                               embedder=self.embedder)
+                               embedder=self.embedder,
+                               note_vec=prepared.name_vecs.get(name),
+                               corpus=corpus)
                 holder = next(iter(holders)) if len(holders) == 1 else None
                 # A shared phone/email is worth far more than any name score, so
                 # the identifier decides and the name only vetoes the absurd. The
@@ -2439,11 +2469,10 @@ class Engine:
                     # Same identifier AND a compatible name: merge, keeping this
                     # file's spelling as an alias.
                     pid = holder
-                    er.add_alias(self.con, pid, name, self.tenant_id)
+                    corpus.add_alias(pid, name)
                     merged.append({"entity_id": pid, "name": name})
                 else:
-                    pid = er.create_entity(self.con, name, "person",
-                                           self.tenant_id)
+                    pid = corpus.create_entity(name)
                     created.append({"entity_id": pid, "name": name})
                     if len(holders) == 1:             # shared identifier, unlike name
                         target = next(iter(holders))
