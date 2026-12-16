@@ -594,6 +594,56 @@ def _v6_fact_interactions(con: sqlite3.Connection) -> None:
     con.execute("ALTER TABLE fact ADD COLUMN interaction TEXT")
 
 
+def _v7_proactive(con: sqlite3.Connection) -> None:
+    """The proactive layer: one delivery ledger for every reason a push is
+    made, keep-in-touch cadences, and an index for date-driven reads.
+
+    notification_log is rebuilt (SQLite cannot relax NOT NULL): a nudge about
+    a PERSON has no fact, so fact_id becomes nullable and the row names its
+    `reason` (date | reminder | overdue | snooze) and `entity_id`. NULLs are
+    distinct in a UNIQUE, so dedup keys on coalesce() expressions.
+    `delivered_at` turns a claim into a lease: a claimed row the client never
+    acknowledged is claimable again (Engine.LEASE_S), so a push that failed
+    after its claim is retried, not lost. It is dedup state, not graph — not
+    exported — and every existing row was a delivered date push.
+
+    entity.touch_every_days: the user's chosen rhythm for this person (NULL =
+    none: imported contacts are never nagged); touch_every_since: the day it
+    was set — the clock for someone never touched since.
+
+    fact_dated serves every read that selects facts by date: the dated
+    briefing, timed reminders and the read path's date windows used to scan
+    a tenant's active facts."""
+    con.execute("""CREATE TABLE notification_log_v7(
+      id INTEGER PRIMARY KEY,
+      tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+      reason TEXT NOT NULL,
+      fact_id INTEGER REFERENCES fact(id),
+      entity_id INTEGER REFERENCES entity(id),
+      sent_date TEXT NOT NULL,                       -- tenant-local YYYY-MM-DD
+      created_at REAL NOT NULL,                      -- claimed (lease start)
+      delivered_at REAL                              -- acknowledged by the client
+    )""")
+    con.execute(
+        "INSERT INTO notification_log_v7(id, tenant_id, reason, fact_id, "
+        "entity_id, sent_date, created_at, delivered_at) "
+        "SELECT id, tenant_id, 'date', fact_id, NULL, sent_date, created_at, "
+        "created_at FROM notification_log")
+    con.execute("DROP TABLE notification_log")
+    con.execute("ALTER TABLE notification_log_v7 RENAME TO notification_log")
+    con.execute("CREATE UNIQUE INDEX notification_once ON notification_log("
+                "tenant_id, reason, coalesce(fact_id, 0), coalesce(entity_id, 0), "
+                "sent_date)")
+    con.execute("CREATE INDEX notification_log_tenant "     # as before the rebuild
+                "ON notification_log(tenant_id, sent_date)")
+    con.execute("ALTER TABLE entity ADD COLUMN touch_every_days INTEGER")
+    con.execute("ALTER TABLE entity ADD COLUMN touch_every_since TEXT")
+    con.execute("CREATE INDEX entity_cadence ON entity(tenant_id) "
+                "WHERE touch_every_days IS NOT NULL")
+    con.execute("CREATE INDEX fact_dated ON fact(tenant_id, recurrence, event_date) "
+                "WHERE status='active' AND event_date IS NOT NULL")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -606,6 +656,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(5, "gifts and contacts retire like edges",
               _v5_retire_gifts_and_contacts),
     Migration(6, "interactions on facts", _v6_fact_interactions),
+    Migration(7, "delivery ledger, keep-in-touch cadence, dated-fact index",
+              _v7_proactive, rebuilds=("notification_log",)),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

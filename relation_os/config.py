@@ -122,8 +122,22 @@ class BriefingConfig:
     server dedups per fact per day so polling is safe to repeat."""
     enabled: bool = False
     within_days: int = 3            # look-ahead window for dated facts/loops
-    hour: int = 8                   # intended local push hour (tenant tz)
-    poll_seconds: int = 3600        # scheduler cadence
+    hour: int = 8                   # digests wait for this local hour (tenant tz)
+    quiet_start: int = 22           # quiet hours [start, end), tenant tz: only
+    quiet_end: int = 7              # timed reminders push inside them; equal = none
+    poll_seconds: int = 60          # how often the bot asks; the server decides timing
+
+    def policy(self):
+        """The server's push timing (engine.PushPolicy); a bad hour fails the
+        start instead of silently never pushing."""
+        from .engine import PushPolicy
+        for name in ("hour", "quiet_start", "quiet_end"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not 0 <= value <= 23:
+                raise ConfigError(f"briefing.{name} must be an hour 0-23, "
+                                  f"got {value!r}")
+        return PushPolicy(self.hour, self.quiet_start, self.quiet_end)
 
 
 @dataclass

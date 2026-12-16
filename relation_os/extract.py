@@ -393,7 +393,39 @@ def date_anchors(note_ts: float, tz=None) -> str:
                      f"next {name}={iso(m[f'next {nm}'])}")
     lines.append(f"last week={iso(m['last week'])}, "
                  f"next week={iso(m['next week'])}")
+    # The clock twin (invariant 11 for times): "in 2 hours" is copied, never
+    # added — a listed time that crosses midnight carries its date.
+    now = _dt.datetime.fromtimestamp(note_ts, tz)
+    times = [f"now={now:%H:%M}"]
+    for phrase, (d, t) in _relative_time_map(note_ts, tz).items():
+        if phrase in _TIME_LADDER_SHOWN:
+            times.append(f"{phrase}={t}" if d == iso(today) else f"{phrase}={d} {t}")
+    lines.append("times: " + ", ".join(times))
     return "\n".join(lines)
+
+
+# Relative TIME phrases -> minutes from the note's instant: the clock twin of
+# _relative_day_map, shared by the prompt (date_anchors) and B5's licensing so
+# a time the model copied from the prompt is the time licensing expects.
+_TIME_LADDER = (("in 30 minutes", 30), ("in half an hour", 30),
+                ("in an hour", 60), ("in 1 hour", 60), ("in 2 hours", 120),
+                ("in 3 hours", 180))
+_TIME_LADDER_SHOWN = {"in 30 minutes", "in 1 hour", "in 2 hours", "in 3 hours",
+                      "tonight"}
+TONIGHT = "20:00"
+
+
+def _relative_time_map(note_ts: float, tz=None) -> dict[str, tuple[str, str]]:
+    """phrase -> (ISO date, HH:MM) in the tenant's calendar. Elapsed minutes are
+    added to the instant, not to the wall clock, so a DST change in between
+    cannot shift the answer by an hour."""
+    out = {}
+    for phrase, minutes in _TIME_LADDER:
+        t = _dt.datetime.fromtimestamp(note_ts + minutes * 60, tz)
+        out[phrase] = (t.date().isoformat(), f"{t:%H:%M}")
+    out["tonight"] = (_dt.datetime.fromtimestamp(note_ts, tz).date().isoformat(),
+                      TONIGHT)
+    return out
 
 
 def _parse_time(s: str) -> str | None:
@@ -678,11 +710,52 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
         return                                     # explicit/fuzzy evidence: keep all
     licensed = {iso for phrase, iso in _relative_date_map(note_ts, tz).items()
                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
-    today_iso = _dt.datetime.fromtimestamp(note_ts, tz).date().isoformat()
+    # "in 3 hours" said at 22:00 names tomorrow.
+    licensed |= {d for phrase, (d, _) in _relative_time_map(note_ts, tz).items()
+                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date()
+    days = _relative_day_map(today)
+    for name in _WEEKDAYS:
+        # A bare "Friday" is one of the two readings the prompt lists ("this
+        # Friday" / "next Friday"); either is the user's word, not invented.
+        nm = name.lower()
+        if _BARE_WEEKDAY[nm].search(text):
+            licensed |= {days[f"this {nm}"].isoformat(),
+                         days[f"next {nm}"].isoformat()}
+    today_iso = today.isoformat()
     for f in ext.facts:
         canon, _ = normalize_event(f.event_date, f.event_time)
         if canon and canon > today_iso and canon not in licensed:
             f.event_date = f.event_time = f.recurrence = None
+
+
+_BARE_WEEKDAY = {d.lower(): re.compile(
+    r"(?<!last )(?<!this )(?<!next )\b%s\b" % d.lower()) for d in _WEEKDAYS}
+
+# A transcript naming a clock time or a part of the day licenses the time the
+# model chose for it; otherwise only a listed relative time ("in 2 hours") does.
+_CLOCK = re.compile(
+    r"\b\d{1,2}(?::\d{2})?\s*[ap]\.?m\b|\b\d{1,2}:\d{2}\b"
+    r"|\b(?:noon|midnight|o'?clock|morning|afternoon|evening|night|tonight"
+    r"|lunch(?:time)?|dinner(?:time)?|breakfast)\b", re.I)
+
+
+def _license_future_times(ext: "Extraction", transcript: str, note_ts: float,
+                          tz=None) -> None:
+    """B5 for the clock: a FUTURE event_time the transcript gives no evidence
+    for is dropped (the date stays). A timed loop is a reminder that fires at
+    that minute — an invented "17:00" is a push at the wrong time."""
+    text = (transcript or "").lower()
+    if _CLOCK.search(text):
+        return
+    now = _dt.datetime.fromtimestamp(note_ts, tz)
+    now_key = (now.date().isoformat(), f"{now:%H:%M}")
+    licensed = {v for phrase, v in _relative_time_map(note_ts, tz).items()
+                if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
+    for f in ext.facts:
+        d, t = normalize_event(f.event_date, f.event_time)
+        if d and t and (d, t) > now_key and (d, t) not in licensed:
+            f.event_time = None
 
 
 # ---- B7 nickname backstop ----
@@ -793,7 +866,10 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
       B5  Date licensing — a FUTURE event_date the transcript licenses no phrase
           for is dropped to NULL, exactly as invariant 11 drops an unparseable
           date. Conservative: a dangling "next" licenses nothing; "met today"
-          and "birthday august 3" keep their dates.
+          and "birthday august 3" keep their dates; a bare weekday licenses
+          both readings the prompt lists. Times likewise: a future event_time
+          stands only on a clock phrase, a part of the day, or a listed
+          relative time ("in 2 hours" -> the prompt's own value).
       B7  Nickname backstop — a quoted `calls <name> "<nick>"` recovers the
           nickname into aliases (the prompt stays primary).
       B12 Blank-name guard — a name that is empty or whitespace names nobody.
@@ -821,6 +897,7 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
     _drop_blank_names(ext)
 
     _license_future_dates(ext, transcript, note_ts, tz)
+    _license_future_times(ext, transcript, note_ts, tz)
     _normalize_interactions(ext, note_ts, tz)
     _recover_quoted_nicknames(ext, transcript)
     return ext

@@ -22,7 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from relation_os import importer
-from relation_os.config import Config, ServerConfig
+from relation_os.config import BriefingConfig, Config, ServerConfig
 from relation_os.engine import Engine
 from relation_os.extract import (ContactOut, EdgeOut, EntityOut, Extraction,
                                  FactOut, FactParticipantOut, GiftOut,
@@ -32,9 +32,11 @@ from tests.conftest import make_engine
 
 
 def _client(tmp_path):
-    return TestClient(create_app(Config(db_path=str(tmp_path / "t.db"),
-                                        server=ServerConfig())),
-                      raise_server_exceptions=False)
+    # Pushes open at any hour: no test may depend on the time it runs at.
+    return TestClient(create_app(Config(
+        db_path=str(tmp_path / "t.db"), server=ServerConfig(),
+        briefing=BriefingConfig(hour=0, quiet_start=0, quiet_end=0))),
+        raise_server_exceptions=False)
 
 
 def _names(e: Engine) -> list[str]:
@@ -1712,8 +1714,12 @@ def test_a_briefing_push_carries_touch_chips_and_a_tap_logs_once(
     assert chips == [f"t:{pid}:call", f"t:{pid}:met", f"t:{pid}:message"]
     tap = {"id": "q1", "data": chips[0], "from": {"id": 7},
            "message": {"message_id": 55, "chat": {"id": 70}}}
-    assert _text(bot.handle_callback(tap)) == (
+    logged = bot.handle_callback(tap)
+    assert logged.text.startswith(
         f"✓ logged — called Arjun @{_day()}" + _suffix_label(_day()))
+    # no rhythm yet: one is offered, never set
+    assert [b["callback_data"] for b in logged.buttons[0]] == [
+        f"e:{pid}:14", f"e:{pid}:30", f"e:{pid}:90"]
     again = bot.handle_callback({**tap, "id": "q2"})     # the double tap
     assert again.startswith("✓ already logged")
     assert sum(1 for f in _export(c)["facts"] if f["interaction"]) == 1
@@ -1744,3 +1750,530 @@ def test_briefings_label_each_persons_chips(tmp_path, monkeypatch):
     reply = bot.handle(70, "/briefings", 7)
     assert [[b["text"] for b in row] for row in reply.buttons] == [
         ["📞 Arjun", "☕ Arjun", "💬 Arjun"], ["📞 Meera", "☕ Meera", "💬 Meera"]]
+
+
+# ============ persona 12: the forgetful keeper ================================
+# Asks to be reminded ("in 2 hours", "Friday at 5pm"), sets a rhythm for the
+# people who matter, ignores pushes, snoozes them, and runs the bot on a phone
+# that drops sends. What used to go wrong:
+#   * a push that failed after its claim was lost for the day (no lease)
+#   * a nudge about a PERSON could not be logged (notification_log.fact_id NOT NULL)
+#   * the bot pushed on its own cadence, at any hour, in the user's night
+#   * "remind me Friday at 5pm" lost its date (B5 licensed no bare weekday)
+#   * "in 2 hours" left the model to add hours; an invented time stood
+#   * nothing knew who you meant to keep in touch with
+
+from relation_os.engine import (LEASE_S, OVERDUE_CAP, REMINDER_GRACE_S,  # noqa: E402
+                                PushPolicy)
+
+UTC = dt.timezone.utc
+OPEN = PushPolicy(hour=0, quiet_start=0, quiet_end=0)       # any hour
+
+
+def _ts(y, mo, d, h=12, mi=0):
+    return dt.datetime(y, mo, d, h, mi, tzinfo=UTC).timestamp()
+
+
+def _utc_engine(name="7"):
+    e = make_engine(name)
+    e.tz_name = "UTC"
+    return e
+
+
+def _pid(e, name):
+    return e.con.execute("SELECT id FROM entity WHERE tenant_id=? AND "
+                         "canonical_name=? ORDER BY id", (e.tenant_id, name)
+                         ).fetchone()[0]
+
+
+def _claim(e, now, policy=OPEN):
+    return e.claim_due(policy, within_days=3, now=now)
+
+
+# ---- 2.1 the delivery ledger ----
+
+def test_a_push_that_failed_after_its_claim_comes_back_after_the_lease():
+    e = _utc_engine()
+    e.ingest("person: Arjun; hea: surgery @2026-04-16")
+    now = _ts(2026, 4, 15)
+    first = _claim(e, now)
+    assert [i["reason"] for i in first] == ["date"]
+    assert _claim(e, now + 60) == []                     # leased: not doubled
+    again = _claim(e, now + LEASE_S + 1)                  # never acked: retried
+    assert again[0]["ledger_ids"] == first[0]["ledger_ids"]
+    assert e.ack_notifications(again[0]["ledger_ids"], now=now + LEASE_S + 2) == 1
+    assert _claim(e, now + 3 * LEASE_S) == []            # delivered: done for today
+
+
+def test_an_ack_cannot_settle_another_users_push():
+    a, b = _utc_engine("7"), None
+    a.ingest("person: Arjun; hea: surgery @2026-04-16")
+    item = _claim(a, _ts(2026, 4, 15))[0]
+    b = Engine(a.con, None, db_tenant(a.con, "8"))
+    assert b.ack_notifications(item["ledger_ids"]) == 0
+    assert _claim(a, _ts(2026, 4, 15) + LEASE_S + 1)       # still a's to retry
+
+
+def db_tenant(con, uid):
+    from relation_os import db
+    return db.ensure_tenant(con, db.Identity("telegram", uid))
+
+
+def test_the_bot_acks_what_it_sent_and_not_what_failed(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, f"person: Arjun; loop: surgery @{_day(1)}; "
+                          f"person: Meera; loop: exam @{_day(1)}"))
+    tries = []
+
+    def send(self, chat, reply):
+        tries.append(reply.text)
+        if "Meera" in reply.text:
+            raise ConnectionError("telegram unreachable")
+    monkeypatch.setattr(type(bot), "send", send)
+    assert bot.push_due_briefings(7) == 1                 # Arjun went, Meera failed
+    h = {"X-User-Id": "telegram:7"}
+    rows = c.app.state.make_engine(h["X-User-Id"], None).con.execute(
+        "SELECT f.text, n.delivered_at IS NOT NULL FROM notification_log n "
+        "JOIN fact f ON f.id=n.fact_id ORDER BY f.text").fetchall()
+    assert [tuple(r) for r in rows] == [("exam", 0), ("surgery", 1)]
+
+
+def test_a_reminder_still_fires_after_the_morning_digest_listed_it():
+    e = _utc_engine()
+    e.ingest("person: Arjun; loop: call him @2026-04-15 17:00")
+    digest = _claim(e, _ts(2026, 4, 15, 8))
+    e.ack_notifications([i for d in digest for i in d["ledger_ids"]])
+    assert [d["reason"] for d in digest] == ["date"]
+    later = _claim(e, _ts(2026, 4, 15, 17, 1))
+    assert [(d["reason"], d["lead"]) for d in later] == [("reminder", "call him")]
+
+
+def test_an_upgraded_ledger_keeps_what_was_already_pushed(tmp_path):
+    """Every v6 row was a delivered date push: the upgrade must not push it
+    again the same day."""
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine, v1_database
+    path = str(tmp_path / "v1.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest(
+        "person: Arjun; hea: surgery @2026-04-16")
+    con.execute("INSERT INTO notification_log(tenant_id, fact_id, sent_date, "
+                "created_at) VALUES(?, 1, '2026-04-15', 1.0)", (tids["7"],))
+    con.commit()
+    con.close()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    assert [tuple(r) for r in con.execute(
+        "SELECT reason, fact_id, entity_id, delivered_at FROM notification_log")
+            ] == [("date", 1, None, 1.0)]
+    e = Engine(con, None, tids["7"])
+    e.tz_name = "UTC"
+    assert _claim(e, _ts(2026, 4, 15)) == []
+    assert _claim(e, _ts(2026, 4, 16))                     # a new day: due again
+
+
+# ---- 2.2 the server decides timing ----
+
+@pytest.mark.parametrize("hour,allowed", [(7, False), (8, True), (21, True),
+                                          (22, False), (3, False)])
+def test_digests_wait_for_the_users_hour_and_respect_quiet_hours(hour, allowed):
+    e = _utc_engine()
+    e.ingest("person: Arjun; hea: surgery @2026-04-16")
+    got = _claim(e, _ts(2026, 4, 15, hour), PushPolicy(8, 22, 7))
+    assert bool(got) is allowed
+
+
+def test_the_hour_is_the_users_not_the_servers():
+    """08:00 in Kolkata is 02:30 UTC: the digest goes then, not at 08:00 UTC."""
+    e = _utc_engine()
+    e.tz_name = "Asia/Kolkata"
+    e.ingest("person: Arjun; hea: surgery @2026-04-16")
+    policy = PushPolicy(8, 22, 7)
+    assert _claim(e, _ts(2026, 4, 15, 2, 0), policy) == []          # 07:30 IST
+    assert _claim(e, _ts(2026, 4, 15, 2, 31), policy)              # 08:01 IST
+
+
+def test_a_timed_reminder_pushes_in_quiet_hours():
+    e = _utc_engine()
+    e.ingest("person: Arjun; loop: pick him up @2026-04-15 23:30")
+    got = _claim(e, _ts(2026, 4, 15, 23, 31), PushPolicy(8, 22, 7))
+    assert [d["reason"] for d in got] == ["reminder"]
+
+
+@pytest.mark.parametrize("start,end,quiet", [
+    (22, 7, [22, 23, 0, 6]), (1, 5, [1, 2, 4]), (0, 0, [])])
+def test_quiet_hours_wrap_midnight(start, end, quiet):
+    p = PushPolicy(0, start, end)
+    assert [h for h in range(24) if p.quiet(h)] == sorted(
+        h for h in range(24) if h in quiet or (
+            (start <= h < end) if start < end else
+            (start != end and (h >= start or h < end))))
+
+
+@pytest.mark.parametrize("field", ["hour", "quiet_start", "quiet_end"])
+def test_a_bad_push_hour_fails_the_start(tmp_path, field):
+    from relation_os.config import BriefingConfig, ConfigError
+    with pytest.raises(ConfigError, match=field):
+        create_app(Config(db_path=str(tmp_path / "t.db"),
+                          briefing=BriefingConfig(**{field: 24})))
+
+
+def test_the_peek_names_why_each_item_is_due(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": f"person: Arjun; loop: surgery @{_day(1)}"},
+           headers=h)
+    due = c.get("/v1/due-briefings", headers=h).json()["due"]
+    assert [(d["reason"], d["lead"]) for d in due] == [
+        ("date", "Arjun — coming up")]
+
+
+# ---- 2.3 timed reminders ----
+
+def test_the_prompt_lists_times_so_the_model_never_adds_hours():
+    from relation_os.extract import date_anchors
+    tz = zoneinfo.ZoneInfo("Asia/Kolkata")
+    ts = dt.datetime(2026, 4, 15, 22, 5, tzinfo=tz).timestamp()
+    times = date_anchors(ts, tz).splitlines()[-1]
+    assert times == ("times: now=22:05, in 30 minutes=22:35, in 1 hour=23:05, "
+                     "in 2 hours=2026-04-16 00:05, in 3 hours=2026-04-16 01:05, "
+                     "tonight=20:00")
+
+
+@pytest.mark.parametrize("said,date,time_,kept", [
+    ("remind me in 2 hours to call Arjun", "2026-04-15", "16:05",
+     ("2026-04-15", "16:05")),
+    ("remind me in 2 hours to call Arjun", "2026-04-15", "17:00",
+     ("2026-04-15", None)),                       # invented minute: dropped
+    ("remind me friday at 5pm to call Arjun", "2026-04-17", "17:00",
+     ("2026-04-17", "17:00")),                    # bare weekday: kept (was lost)
+    ("remind me friday at 5pm to call Arjun", "2026-04-24", "17:00",
+     ("2026-04-24", "17:00")),                    # the other reading it lists
+    ("I saw Arjun last friday", "2026-04-17", None, (None, None)),
+    ("remind me to call Arjun", "2026-04-15", "18:30", ("2026-04-15", None)),
+    ("call Arjun this evening", "2026-04-15", "19:00", ("2026-04-15", "19:00")),
+])
+def test_relative_times_and_weekdays_are_licensed_not_invented(
+        said, date, time_, kept):
+    from relation_os.extract import normalize_extraction
+    ts = _ts(2026, 4, 15, 14, 5)                  # a Wednesday
+    ext = Extraction(facts=[FactOut("Arjun", "call Arjun", "evt", date,
+                                    is_loop=True, event_time=time_)])
+    normalize_extraction(ext, said, ts, UTC)
+    assert (ext.facts[0].event_date, ext.facts[0].event_time) == kept
+
+
+def test_a_reminder_fires_at_its_minute_and_not_after_it_went_stale():
+    e = _utc_engine()
+    e.ingest("person: Arjun; loop: call him @2026-04-15 17:00")
+    assert [d.reason for d in e.due_items(now=_ts(2026, 4, 15, 16, 59))
+            if d.reason == "reminder"] == []
+    late = _ts(2026, 4, 15, 17) + REMINDER_GRACE_S + 60
+    assert all(d.reason != "reminder" for d in e.due_items(now=late))
+    assert [d.reason for d in e.due_items(now=_ts(2026, 4, 15, 17, 0))
+            if d.reason == "reminder"] == ["reminder"]
+
+
+def test_a_reminder_in_another_timezone_fires_on_its_clock():
+    e = _utc_engine()
+    e.tz_name = "Asia/Kolkata"
+    e.ingest("person: Arjun; loop: call him @2026-04-15 17:00")
+    fire = _ts(2026, 4, 15, 11, 30)                         # 17:00 IST
+    assert [d.reason for d in e.due_items(now=fire - 60)
+            if d.reason == "reminder"] == []
+    assert [d.reason for d in e.due_items(now=fire)
+            if d.reason == "reminder"] == ["reminder"]
+
+
+def test_snoozing_a_reminder_moves_it_append_only():
+    e = _utc_engine()
+    e.ingest("person: Arjun; loop: call him @2026-04-15 17:00")
+    fid = e.con.execute("SELECT id FROM fact").fetchone()[0]
+    now = _ts(2026, 4, 15, 17, 2)
+    moved = e.snooze_fact(fid, "1h", now=now)
+    assert (moved["event_date"], moved["event_time"]) == ("2026-04-15", "18:02")
+    rows = [tuple(r) for r in e.con.execute(
+        "SELECT id, status, supersedes_fact_id, event_time, is_loop FROM fact "
+        "ORDER BY id")]
+    assert rows == [(fid, "stale", None, "17:00", 1),
+                    (moved["fact_id"], "active", fid, "18:02", 1)]
+    with pytest.raises(ValueError, match="already done or moved"):
+        e.snooze_fact(fid, "1h", now=now)                  # the double tap
+    assert [d.lead for d in e.due_items(now=_ts(2026, 4, 15, 18, 3))
+            if d.reason == "reminder"] == ["call him"]
+    tomorrow = e.snooze_fact(moved["fact_id"], "tomorrow", now=now)
+    assert (tomorrow["event_date"], tomorrow["event_time"]) == (
+        "2026-04-16", "18:02")
+
+
+def test_reminder_chips_through_the_bot(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    at = dt.datetime.now() - dt.timedelta(minutes=2)
+    bot.route(70, _msg(1, f"person: Arjun; loop: call him "
+                          f"@{at:%Y-%m-%d %H:%M}"))
+    sent = []
+    monkeypatch.setattr(type(bot), "send",
+                        lambda self, chat, reply: sent.append(reply))
+    bot.push_due_briefings(7)
+    reminder = next(r for r in sent if r.text.startswith("⏰"))
+    chips = [b["callback_data"] for b in reminder.buttons[0]]
+    fid = chips[0].split(":")[1]
+    assert chips == [f"d:{fid}", f"z:{fid}:1h", f"z:{fid}:tomorrow"]
+    tap = {"id": "q", "from": {"id": 7}, "message": {"message_id": 9,
+                                                       "chat": {"id": 70}}}
+    assert bot.handle_callback({**tap, "data": chips[1]}).startswith("⏰ moved to")
+    assert "already done or moved" in bot.handle_callback({**tap, "data": chips[1]})
+    statuses = [(f["text"], f["status"]) for f in _export(c)["facts"]]
+    assert statuses == [("call him", "stale"), ("call him", "active")]
+
+
+@pytest.mark.parametrize("fact,status", [(99999, 404)])
+def test_snoozing_someone_elses_reminder_is_unknown(tmp_path, fact, status):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; loop: call @2026-04-15 17:00"},
+           headers=h)
+    mine = _export(c)["facts"][0]["id"]
+    assert c.post(f"/v1/facts/{mine}/snooze", json={"by": "1h"},
+                  headers={"X-User-Id": "telegram:8"}).status_code == 404
+    assert c.post(f"/v1/facts/{fact}/snooze", json={"by": "1h"},
+                  headers=h).status_code == status
+    assert c.post(f"/v1/facts/{mine}/snooze", json={"by": "next year"},
+                  headers=h).status_code == 422
+
+
+# ---- 2.4 keep-in-touch rhythm ----
+
+def test_an_imported_address_book_is_never_nagged():
+    e = _utc_engine()
+    entries = [{"name": f"Contact {i}",
+                "contacts": [{"channel": "phone", "value": f"98450{i:05d}"}]}
+               for i in range(50)]
+    e.import_contacts(entries, prepared=e.prepare_contacts(entries))
+    assert e.con.execute("SELECT count(*) FROM entity WHERE kind='person'"
+                         ).fetchone()[0] == 50
+    assert [d for d in e.due_items(now=_ts(2029, 1, 1))
+            if d.reason == "overdue"] == []
+
+
+def test_a_rhythm_nudges_when_it_has_been_longer_and_a_touch_resets_it():
+    e = _utc_engine()
+    e.ingest("person: Arjun; hea: knee surgery; call: @2026-03-01")
+    pid = _pid(e, "Arjun")
+    e.set_cadence(pid, 30, now=_ts(2026, 3, 1))
+    assert [d for d in e.due_items(now=_ts(2026, 3, 30))
+            if d.reason == "overdue"] == []                  # 29 days: not yet
+    nudge = [d for d in e.due_items(now=_ts(2026, 4, 17))
+             if d.reason == "overdue"]
+    assert [(d.entity_id, d.lead) for d in nudge] == [
+        (pid, "47 days since you called Arjun (you aim for monthly)")]
+    assert {f["text"] for f in nudge[0].facts} == {"knee surgery", "called"}
+    e.ingest("person: Arjun; met: lunch @2026-04-16")
+    assert [d for d in e.due_items(now=_ts(2026, 4, 17))
+            if d.reason == "overdue"] == []
+
+
+def test_someone_never_touched_counts_from_the_day_the_rhythm_was_set():
+    e = _utc_engine()
+    e.ingest("person: Meera; int: chess")
+    pid = _pid(e, "Meera")
+    e.set_cadence(pid, 14, now=_ts(2026, 4, 1))
+    leads = [d.lead for d in e.due_items(now=_ts(2026, 4, 15))
+             if d.reason == "overdue"]
+    assert leads == ["14 days and nothing logged with Meera "
+                     "(you aim for every 2 weeks)"]
+
+
+def test_at_most_three_nudges_a_day_most_overdue_first():
+    e = _utc_engine()
+    for i, (name, imp) in enumerate([("A", 1.0), ("B", 1.0), ("C", 3.0),
+                                     ("D", 1.0), ("E", 1.0)]):
+        e.ingest(f"person: {name}; int: chess")
+        pid = _pid(e, name)
+        e.con.execute("UPDATE entity SET importance=? WHERE id=?", (imp, pid))
+        e.set_cadence(pid, 10 + i, now=_ts(2026, 3, 1))
+    now = _ts(2026, 4, 1, 9)
+    first = _claim(e, now)
+    assert len(first) == OVERDUE_CAP
+    assert first[0]["entity"] == "C"                        # importance 3 ranks first
+    e.ack_notifications([i for d in first for i in d["ledger_ids"]], now=now)
+    assert _claim(e, now + 3600) == []                       # the day's three are spent
+    nxt = _claim(e, _ts(2026, 4, 2, 9))                      # the others, tomorrow
+    assert sorted(d["entity"] for d in nxt) == sorted(
+        {"A", "B", "C", "D", "E"} - {d["entity"] for d in first})
+
+
+def test_a_nudge_is_not_repeated_daily_but_an_undelivered_one_is_retried():
+    e = _utc_engine()
+    e.ingest("person: Arjun; int: chess")
+    pid = _pid(e, "Arjun")
+    e.set_cadence(pid, 30, now=_ts(2026, 1, 1))
+    lost = _claim(e, _ts(2026, 3, 1, 9))                     # never acked
+    assert _claim(e, _ts(2026, 3, 2, 9))                     # retried next day
+    e.ack_notifications([i for d in _claim(e, _ts(2026, 3, 2, 10))
+                         for i in d["ledger_ids"]] + lost[0]["ledger_ids"])
+    e.ack_notifications([r[0] for r in e.con.execute(
+        "SELECT id FROM notification_log")])
+    for day in (3, 4, 5, 6, 8):                              # gap: max(3, 30//4)=7
+        assert _claim(e, _ts(2026, 3, day, 9)) == [], day
+    assert _claim(e, _ts(2026, 3, 9, 9))
+
+
+def test_not_this_week_holds_the_nudge_for_a_week():
+    e = _utc_engine()
+    e.ingest("person: Arjun; int: chess")
+    pid = _pid(e, "Arjun")
+    e.set_cadence(pid, 7, now=_ts(2026, 1, 1))
+    assert e.snooze_nudges(pid, 7, now=_ts(2026, 3, 1)) == "2026-03-07"
+    for day in range(1, 8):
+        assert [d for d in e.due_items(now=_ts(2026, 3, day))
+                if d.reason == "overdue"] == [], day
+    assert [d.reason for d in e.due_items(now=_ts(2026, 3, 8))] == ["overdue"]
+
+
+@pytest.mark.parametrize("every,status", [(0, 422), (5000, 422), (-3, 422),
+                                          (30, 200), (None, 200)])
+def test_a_rhythm_must_be_sane(tmp_path, every, status):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    r = c.put(f"/v1/entities/{pid}/cadence", json={"every_days": every},
+              headers=h)
+    assert r.status_code == status
+    assert c.get(f"/v1/facts?entity_id={pid}", headers=h).json()[
+        "every_days"] == (every if status == 200 else None)
+
+
+def test_a_rhythm_is_yours_and_never_for_yourself(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    me = next(n["id"] for n in c.get("/v1/graph", headers=h).json()["nodes"]
+              if n["kind"] == "self")
+    assert c.put(f"/v1/entities/{pid}/cadence", json={"every_days": 7},
+                 headers=h).json()["every_days"] == 7      # the owner can
+    for target, who in ((me, h), (pid, {"X-User-Id": "telegram:8"})):
+        assert c.put(f"/v1/entities/{target}/cadence", json={"every_days": 7},
+                     headers=who).status_code == 404
+        assert c.post(f"/v1/entities/{target}/snooze", json={"days": 7},
+                      headers=who).status_code == 404
+
+
+def test_every_through_the_bot_asks_which_namesake(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    h = {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery"},
+           headers=h)
+    r = c.post("/v1/notes", json={"text": "person: another Arjun; int: pens"},
+               headers=h).json()
+    c.post(f"/v1/references/{r['pending_references'][0]['id']}/select",
+           json={"candidate_id": None}, headers=h)
+    ask = bot.handle(70, "/every Arjun 2w", 7)
+    assert ask.text == "❓ Which Arjun did you mean?"
+    chip = ask.buttons[1][0]["callback_data"]
+    assert chip.startswith("e:") and chip.endswith(":14")
+    done = bot.handle_callback({"id": "q", "data": chip, "from": {"id": 7}})
+    assert done == "🔁 I'll nudge you when it's been longer than every 2 weeks"
+    assert bot.handle(70, "/every Arjun soon", 7).startswith("usage:")
+    assert "don't know anyone" in bot.handle(70, "/every Nobody 1m", 7)
+
+
+def test_every_off_clears_the_rhythm(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Meera; int: chess"))
+    assert bot.handle(70, "/every Meera 1m", 7).endswith("monthly")
+    assert bot.handle(70, "/every Meera off", 7) == (
+        "🔕 no keep-in-touch rhythm for them")
+    assert c.get("/v1/facts?person=Meera", headers={"X-User-Id": "telegram:7"}
+                 ).json()["every_days"] is None
+
+
+def test_a_nudge_push_carries_touch_and_not_now(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    h = {"X-User-Id": "telegram:7"}
+    bot.route(70, _msg(1, f"person: Arjun; int: chess; call: @{_day(-40)}"))
+    pid = _person(c, "Arjun")
+    c.put(f"/v1/entities/{pid}/cadence", json={"every_days": 30}, headers=h)
+    sent = []
+    monkeypatch.setattr(type(bot), "send",
+                        lambda self, chat, reply: sent.append(reply))
+    bot.push_due_briefings(7)
+    (nudge,) = [r for r in sent if r.text.startswith("☕")]
+    assert nudge.text.splitlines()[0] == (
+        "☕ 40 days since you called Arjun (you aim for monthly)")
+    assert [b["callback_data"] for b in nudge.buttons[1]] == [f"q:{pid}"]
+    tap = {"id": "q", "data": f"q:{pid}", "from": {"id": 7}}
+    assert bot.handle_callback(tap).startswith("⏰ ok")
+    assert all(d["reason"] != "overdue" for d in
+               c.get("/v1/due-briefings", headers=h).json()["due"])
+
+
+def test_a_touch_offers_a_rhythm_only_to_someone_without_one(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; int: chess"))
+    pid = _person(c, "Arjun")
+    tap = {"id": "q", "from": {"id": 7},
+           "message": {"message_id": 3, "chat": {"id": 70}}}
+    first = bot.handle_callback({**tap, "data": f"t:{pid}:met"})
+    assert first.buttons and "keep in touch" in first.text
+    bot.handle_callback({**tap, "data": f"e:{pid}:30"})
+    tap["message"]["message_id"] = 4
+    second = bot.handle_callback({**tap, "data": f"t:{pid}:call"})
+    assert isinstance(second, str) and second.startswith("✓ logged")
+
+
+def test_merging_keeps_the_rhythm_and_the_ledger():
+    e = _utc_engine()
+    e.ingest("person: Arjun; int: chess; person: AJ; int: pens")
+    arjun, aj = _pid(e, "Arjun"), _pid(e, "AJ")
+    e.set_cadence(aj, 14, now=_ts(2026, 1, 1))
+    e.snooze_nudges(aj, 7, now=_ts(2026, 3, 1))
+    e.merge_entity(aj, arjun)                    # used to fail on the ledger FK
+    assert e.cadence_of(arjun) == 14
+    assert [d for d in e.due_items(now=_ts(2026, 3, 3))
+            if d.reason == "overdue"] == []      # the snooze followed
+    assert [d.entity_id for d in e.due_items(now=_ts(2026, 3, 10))
+            if d.reason == "overdue"] == [arjun]
+
+
+def test_a_rhythm_round_trips_and_a_bad_one_is_refused(tmp_path):
+    import json
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
+    pid = _person(c, "Arjun")
+    c.put(f"/v1/entities/{pid}/cadence", json={"every_days": 30}, headers=h)
+    dump = _export(c)
+
+    def restore(d):
+        return c.post("/v1/import/graph", headers=h, files={
+            "file": ("d.json", json.dumps(d).encode(), "application/json")})
+    assert restore(dump).status_code == 200
+    arjun = next(x for x in _export(c)["entities"]
+                 if x["canonical_name"] == "Arjun")
+    assert (arjun["touch_every_days"], arjun["touch_every_since"]) == (30, _day())
+    for bad in ("30", 0, True, 99999):
+        d = copy.deepcopy(dump)
+        next(x for x in d["entities"] if x["canonical_name"] == "Arjun")[
+            "touch_every_days"] = bad
+        assert restore(d).status_code == 422, bad
+
+
+def test_the_new_reads_are_index_searches():
+    from relation_os import db
+    con = db.connect(":memory:")
+    tid = db.ensure_tenant(con, db.CLI_IDENTITY)
+    e = Engine(con, None, tid)
+    traced = []
+    con.set_trace_callback(traced.append)
+    e.claim_due(OPEN, now=_ts(2026, 4, 15))
+    con.set_trace_callback(None)
+    for sql in traced:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = " ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "SCAN" not in plan, (sql, plan)

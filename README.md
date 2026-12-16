@@ -190,6 +190,20 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   <name>`). `/v1/facts?person=` (or `?entity_id=`) then returns
   `last_touch: {date, channel, ago}`, and the synthesis context carries it,
   so "when did I last see Arjun?" is answered from the graph.
+- **Reminders and keep-in-touch.** "Remind me to call Arjun in 2 hours" or
+  "… Friday at 5pm" stores an open loop with a time (the model copies the
+  time from a precomputed list; a time you never said is dropped). The bot
+  pushes it at that minute with `✅ done` / `⏰ 1h` / `⏰ tomorrow` buttons.
+  Set a rhythm for someone (`/every Arjun 1m`, the chips offered after you log
+  a call, or `PUT /v1/entities/{id}/cadence {"every_days": 30}`) and you get a
+  nudge when it has been longer than that ("47 days since you called Arjun
+  (you aim for monthly)") with that person's top facts and the touch chips;
+  at most 3 nudges a day, and imported contacts are never nagged. The server
+  decides when to push, in each user's own timezone: the daily digest at
+  `briefing.hour`, nothing but a reminder you timed during quiet hours
+  (`briefing.quiet_start`/`quiet_end`). Pushes are leased: the bot acks the
+  ones it delivered (`POST /v1/notifications/ack`), and one that failed to
+  send is offered again after 10 minutes instead of being lost.
 - **Erased while in flight.** A write that was still being processed when the
   same user's graph was cleared, restored or deleted answers `409` and saves
   nothing.

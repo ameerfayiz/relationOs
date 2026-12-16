@@ -239,6 +239,46 @@ drift for good.
 
 ## Phase 2 — The proactive layer (~1.5 weeks)
 
+**Status: 2.1–2.4 done** (migration 7). Built as designed below, with these
+deviations:
+- **No `REBUILD_MIGRATIONS` list.** The `notification_log` rebuild is
+  migration 7 itself. It declares `rebuilds=("notification_log",)`, so
+  `db.migrate` runs it with foreign keys off and then runs
+  `foreign_key_check`. That is the versioned-migration seam that replaced
+  the state-detected lists.
+- **`_lease` replaces `mark_notified` as the single ledger writer.** It
+  inserts a lease, or re-leases a row that was claimed but not acked and
+  is older than `LEASE_S`. `Engine.due_briefings` became `due_items`
+  (`DueItem` carries `reason`, `entity_id`, `entity`, `lead`, `facts`).
+- **One `fact_dated` index replaces the loop-only one:**
+  `fact(tenant_id, recurrence, event_date) WHERE status='active' AND
+  event_date IS NOT NULL`. It serves the dated digest, reminders and the
+  read path's `facts_in_window`, all of which used to scan.
+- **A reminder's window is `REMINDER_GRACE_S` (6 h), not `LEASE_S`.** A
+  reminder that is up to 6 h late still fires once; after that it is
+  stale rather than urgent. The ledger's `(fact, event_date)` key stops it
+  firing twice.
+- **The rhythm offer is shown on every live touch receipt for someone with
+  no rhythm.** There is no `suggest` ledger row; a replayed touch never
+  shows it. The offer's chips are 2w · 1m · 3m. `/every <name> off` (or the
+  API's `every_days: null`) removes a rhythm. `/every` resolves the name
+  through `GET /facts?person=`, which is `resolve_lookup`.
+- **"⏰ next week" is "⏰ not this week".** It snoozes the person's nudges
+  for 7 days with a delivered `snooze` ledger row; the graph is untouched.
+  `touch_every_since` (the day the rhythm was set) is the clock for
+  someone never touched.
+- **A nudge already delivered today counts toward the re-nudge gap.** So a
+  person pushed this morning never takes a second slot, and the daily cap
+  is the cap minus today's delivered nudges.
+- **Quiet hours are `briefing.quiet_start`/`quiet_end`** (default 22–07;
+  equal values mean none). They are validated at load into an
+  `engine.PushPolicy`. A reminder ignores them, because the user chose
+  that minute.
+- **B5 also licenses bare weekdays** ("remind me friday at 5pm" used to lose
+  its date) and ladder dates. A future `event_time` with no clock word in
+  the transcript is dropped (`_license_future_times`).
+- **Not built:** the "suggested opener" (Pro), 2.5 and 2.6.
+
 ### 2.1 Delivery ledger: generalize `notification_log` and fix lost pushes
 
 **Problems today:**
@@ -353,7 +393,7 @@ What is missing is delivery and snoozing.
 - After 3 or more interactions with someone, compute the median gap and offer
   once: "You talk to Meera about every 3 weeks — nudge me if it's been 5?"
   The suggested cadence is 1.5 × the median, rounded to a preset.
-- It is pure arithmetic over `fact_touch`, with no model involved. It lands
+- It is pure arithmetic over interaction facts (`fact.interaction`), with no model involved. It lands
   as a `suggest` due item and is never re-asked (ledger).
 
 ### 2.6 Post-event follow-ups

@@ -41,6 +41,23 @@ DATE_TAU_DAYS = 14.0
 # fact over it, and only falls back to it when there is nothing else to say.
 _GENERIC_SELF_RELATIONS = {"knows"}
 
+# Proactive pushes.
+LEASE_S = 600                  # a claimed, unacknowledged push is retried after this
+REMINDER_GRACE_S = 6 * 3600    # a reminder this late is stale, not urgent
+OVERDUE_CAP = 3                # keep-in-touch nudges per day (glanceable, invariant 4)
+DUE_SCAN_CAP = 200             # dated facts one look-ahead reads
+MAX_CADENCE_DAYS = 3650
+SNOOZES = ("1h", "tomorrow")
+_TOUCH_VERB = {"met": "you met", "call": "you called", "message": "you messaged",
+               "video": "your video call with", "email": "you emailed"}
+
+
+def cadence_phrase(days: int) -> str:
+    """A rhythm in words, precomputed for the push (invariant 11)."""
+    return {1: "daily", 7: "weekly", 14: "every 2 weeks", 30: "monthly",
+            90: "every 3 months", 180: "every 6 months",
+            365: "yearly"}.get(days, f"every {days} days")
+
 
 def _event_epoch(event_date, recurrence: str | None = None,
                  today: float | None = None, tz=None) -> float | None:
@@ -157,6 +174,41 @@ class PreparedNote:
     # person by id): analysis starts from them and never re-scores them, and
     # defer_or_ingest re-checks each id under the lock.
     bindings: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PushPolicy:
+    """When pushes may go out, in the TENANT's local hours (config.briefing).
+    Digests wait for `hour`; quiet hours [quiet_start, quiet_end) hold them —
+    equal ends mean none. A reminder ignores both: the user chose its time."""
+    hour: int = 8
+    quiet_start: int = 22
+    quiet_end: int = 7
+
+    def quiet(self, hour: int) -> bool:
+        a, b = self.quiet_start, self.quiet_end
+        if a == b:
+            return False
+        return a <= hour < b if a < b else (hour >= a or hour < b)
+
+    def digest_open(self, local: _dt.datetime) -> bool:
+        return local.hour >= self.hour and not self.quiet(local.hour)
+
+
+@dataclass
+class DueItem:
+    """One push: why (`reason`: date | reminder | overdue), about whom, its
+    precomputed headline, and ≤3 facts (invariant 4)."""
+    reason: str
+    entity_id: int
+    entity: str
+    lead: str
+    facts: list[dict]
+
+    def as_dict(self) -> dict:
+        return {"reason": self.reason, "entity_id": self.entity_id,
+                "entity": self.entity, "lead": self.lead,
+                "briefing": self.facts}
 
 
 @dataclass
@@ -1892,6 +1944,17 @@ class Engine:
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM edge WHERE tenant_id=? AND (entity_a=? OR entity_b=?)",
                   (tid, dup_id, dup_id))
+        # A keep-in-touch rhythm set on the dup survives when the target has
+        # none; the dup's ledger rows (nudges, snoozes) follow it — a row the
+        # target already holds for that day is the same push, and dropped.
+        c.execute("UPDATE entity SET (touch_every_days, touch_every_since) = ("
+                  "SELECT touch_every_days, touch_every_since FROM entity "
+                  "WHERE id=? AND tenant_id=?) WHERE id=? AND tenant_id=? "
+                  "AND touch_every_days IS NULL", (dup_id, tid, target_id, tid))
+        c.execute("UPDATE OR IGNORE notification_log SET entity_id=? "
+                  "WHERE entity_id=? AND tenant_id=?", (target_id, dup_id, tid))
+        c.execute("DELETE FROM notification_log WHERE entity_id=? AND tenant_id=?",
+                  (dup_id, tid))
         c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
 
@@ -2254,7 +2317,7 @@ class Engine:
         dated.sort(key=lambda dr: (dr[0], dr[1]["id"]))
 
         told: list[sqlite3.Row] = []
-        if start_d <= self.today_date():
+        if start_d <= self.today_date() and told_cap != 0:
             tz = self._tzinfo()
             lo = _dt.datetime.combine(start_d, _dt.time.min, tz).timestamp()
             hi = _dt.datetime.combine(
@@ -2340,42 +2403,304 @@ class Engine:
         out.sort(key=lambda x: -x[0])
         return out[:top]
 
-    # ---------------- proactive briefings (Phase 4.1) ----------------
-    def due_briefings(self, within_days: int = 3,
-                      today: float | None = None) -> list[dict]:
-        """Dated facts and open loops whose (nearest) occurrence is in
-        [today, today+within_days], grouped by person and hard-capped at 3 each
-        (invariant 4). Recurrence='yearly' uses the nearest occurrence, so a
-        birthday surfaces every year. Days are counted in the tenant's timezone."""
-        today = today or time.time()
-        tz = self._tzinfo()
-        today_d = self.today_date(today)
-        groups: dict[int, dict] = {}
-        for f in self.con.execute(
-                "SELECT f.*, p.canonical_name FROM fact f "
-                "JOIN entity p ON p.id=f.entity_id "
-                "WHERE f.tenant_id=? AND f.status='active' AND f.event_date IS NOT NULL",
-                (self.tenant_id,)):
-            ed = _event_epoch(f["event_date"], f["recurrence"], today, tz)
-            if ed is None:
-                continue
-            delta = (self.today_date(ed) - today_d).days
-            if not 0 <= delta <= within_days:
-                continue
-            g = groups.setdefault(f["entity_id"], {
-                "entity_id": f["entity_id"], "entity": f["canonical_name"], "facts": []})
-            g["facts"].append((delta, f))
+    # ---------------- proactive pushes (due items + delivery ledger) ----------
+    # One pipeline, several triggers (OCP: a new reason is a new _due_* arm, not
+    # a new endpoint). GET peeks (due_items: no ledger, no clock gates); the
+    # pusher claims (claim_due: gates, leases) and acknowledges (ack).
+
+    def due_items(self, within_days: int = 3,
+                  now: float | None = None) -> list["DueItem"]:
+        """Everything due now, for a side-effect-free peek: dated facts in the
+        look-ahead window, reminders whose minute has come, people past their
+        keep-in-touch rhythm."""
+        now = time.time() if now is None else now
+        today = self.today_date(now)
+        return (self._due_dated(today, within_days) + self._due_reminders(now)
+                + self._due_overdue(today, OVERDUE_CAP))
+
+    def claim_due(self, policy: "PushPolicy", within_days: int = 3,
+                  now: float | None = None) -> list[dict]:
+        """What to push NOW, each item leased in the ledger (`ledger_ids`; the
+        client acks them after a successful send). The server decides timing,
+        in the tenant's clock: digests (date, overdue) only once the local hour
+        reaches `policy.hour` and never in quiet hours; a reminder at its
+        minute, quiet hours or not — the user chose that time. A dated fact is
+        pushed once per day; a reminder once; a person's nudge at most once
+        per day and at most OVERDUE_CAP people a day."""
+        now = time.time() if now is None else now
+        today = self.today_date(now)
+        day = today.isoformat()
+        items = self._due_reminders(now)
+        if policy.digest_open(self.local_now(now)):
+            sent = self.con.execute(
+                "SELECT count(*) FROM notification_log WHERE tenant_id=? "
+                "AND reason='overdue' AND sent_date=? AND delivered_at IS NOT NULL",
+                (self.tenant_id, day)).fetchone()[0]
+            items = (self._due_dated(today, within_days) + items
+                     + self._due_overdue(today, OVERDUE_CAP - sent, now=now))
         out = []
-        for g in groups.values():
-            g["facts"].sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
-            out.append({
-                "entity_id": g["entity_id"], "entity": g["entity"],
-                "briefing": [{"fact_id": f["id"], "text": f["text"],
-                              "is_loop": bool(f["is_loop"]), "days_until": delta,
-                              "event_date": f["event_date"], "event_time": f["event_time"]}
-                             for delta, f in g["facts"][:3]]})
-        out.sort(key=lambda x: x["briefing"][0]["days_until"])
+        for item in items:
+            if item.reason == "overdue":
+                ids = [self._lease("overdue", day, entity_id=item.entity_id,
+                                   now=now)]
+                facts = item.facts
+            else:
+                sent_date = day if item.reason == "date" else None
+                leased = [(self._lease(item.reason,
+                                       sent_date or f["event_date"],
+                                       fact_id=f["fact_id"], now=now), f)
+                          for f in item.facts]
+                ids = [lid for lid, _ in leased]
+                facts = [f for lid, f in leased if lid is not None]
+                if facts:
+                    item = DueItem(item.reason, item.entity_id, item.entity,
+                                   item.lead, facts)
+            ids = [i for i in ids if i is not None]
+            if ids:
+                out.append({**item.as_dict(), "ledger_ids": ids})
+        self.con.commit()
         return out
+
+    def ack_notifications(self, ids, now: float | None = None) -> int:
+        """The client delivered these pushes: their leases become permanent.
+        Another tenant's ids match nothing."""
+        ids = [int(i) for i in ids][:500]
+        if not ids:
+            return 0
+        n = self.con.execute(
+            "UPDATE notification_log SET delivered_at=? WHERE tenant_id=? "
+            f"AND delivered_at IS NULL AND id IN ({','.join('?' * len(ids))})",
+            (time.time() if now is None else now, self.tenant_id, *ids)).rowcount
+        self.con.commit()
+        return n
+
+    def _lease(self, reason: str, sent_date: str, fact_id: int | None = None,
+               entity_id: int | None = None, now: float | None = None,
+               delivered: bool = False) -> int | None:
+        """The ONE ledger writer. A new (reason, fact, entity, day) row is a
+        fresh lease; an existing one is re-leased only when it was claimed
+        more than LEASE_S ago and never acknowledged — a push that failed after
+        its claim is retried, never lost and never doubled. None = not yours
+        to push. `delivered` records a settled row (a snooze is no push)."""
+        now = time.time() if now is None else now
+        cur = self.con.execute(
+            "INSERT OR IGNORE INTO notification_log(tenant_id, reason, fact_id, "
+            "entity_id, sent_date, created_at, delivered_at) VALUES(?,?,?,?,?,?,?)",
+            (self.tenant_id, reason, fact_id, entity_id, sent_date, now,
+             now if delivered else None))
+        if cur.rowcount:
+            return cur.lastrowid
+        row = self.con.execute(
+            "SELECT id FROM notification_log WHERE tenant_id=? AND reason=? "
+            "AND coalesce(fact_id, 0)=? AND coalesce(entity_id, 0)=? "
+            "AND sent_date=? AND delivered_at IS NULL AND created_at<=?",
+            (self.tenant_id, reason, fact_id or 0, entity_id or 0, sent_date,
+             now - LEASE_S)).fetchone()
+        if row is None:
+            return None
+        self.con.execute("UPDATE notification_log SET created_at=? WHERE id=?",
+                         (now, row["id"]))
+        return row["id"]
+
+    @staticmethod
+    def _due_fact(f, days_until: int) -> dict:
+        return {"fact_id": f["id"], "text": f["text"],
+                "is_loop": bool(f["is_loop"]), "days_until": days_until,
+                "event_date": f["event_date"], "event_time": f["event_time"]}
+
+    def _due_dated(self, today: _dt.date, within_days: int) -> list["DueItem"]:
+        """Dated facts and loops whose (next) occurrence is in [today,
+        today+within_days], per person, ≤3 each (invariant 4). The date window
+        is facts_in_window's — one read of dated facts, birthdays by occurrence
+        (invariant 13), on the fact_dated index."""
+        end = today + _dt.timedelta(days=within_days)
+        groups: dict[int, list] = {}
+        for f, wd in self.facts_in_window(today.isoformat(), end.isoformat(),
+                                          cap=DUE_SCAN_CAP, told_cap=0):
+            groups.setdefault(f["entity_id"], []).append(
+                ((_dt.date.fromisoformat(wd) - today).days, f))
+        out = []
+        for eid, facts in groups.items():
+            facts.sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
+            name = facts[0][1]["canonical_name"]
+            out.append(DueItem("date", eid, name, f"{name} — coming up",
+                               [self._due_fact(f, d) for d, f in facts[:3]]))
+        out.sort(key=lambda x: x.facts[0]["days_until"])
+        return out
+
+    def _due_reminders(self, now: float) -> list["DueItem"]:
+        """Open loops with a time whose minute has come (within
+        REMINDER_GRACE_S: a reminder the pusher could not deliver for hours is
+        stale, not urgent). Times are the tenant's wall clock."""
+        tz = self._tzinfo()
+        lo = self.today_date(now - REMINDER_GRACE_S).isoformat()
+        out = []
+        for f in self.con.execute(
+                "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
+                "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
+                "AND f.event_date BETWEEN ? AND ? AND f.is_loop=1 "
+                "AND f.event_time IS NOT NULL ORDER BY f.event_date, f.event_time",
+                (self.tenant_id, lo, self.today_date(now).isoformat())):
+            try:
+                at = _dt.datetime.combine(
+                    _dt.date.fromisoformat(f["event_date"]),
+                    _dt.time.fromisoformat(f["event_time"]), tz).timestamp()
+            except ValueError:
+                continue
+            if now - REMINDER_GRACE_S < at <= now:
+                out.append(DueItem("reminder", f["entity_id"],
+                                   f["canonical_name"], f["text"],
+                                   [self._due_fact(f, 0)]))
+        return out
+
+    def _due_overdue(self, today: _dt.date, limit: int,
+                     now: float | None = None) -> list["DueItem"]:
+        """People past the rhythm the USER set for them (touch_every_days —
+        never a default: an imported address book is not a to-do list).
+        Days since the last touch, or since the rhythm was set for someone
+        never touched; ranked by how far past it they are × importance; at
+        most `limit`. Not re-nudged within max(3, cadence/4) days of the last
+        delivered nudge, nor while snoozed. The body is the person's briefing:
+        a nudge with a reason to call."""
+        if limit <= 0:
+            return []
+        rows = self.con.execute(
+            "SELECT id, canonical_name, importance, touch_every_days, "
+            "touch_every_since FROM entity WHERE tenant_id=? "
+            "AND touch_every_days IS NOT NULL", (self.tenant_id,)).fetchall()
+        if not rows:
+            return []
+        ids = [r["id"] for r in rows]
+        touches = self.last_touch(ids)
+        marks = self._nudge_marks(ids, today)
+        day = today.isoformat()
+        ranked = []
+        for r in rows:
+            touch = touches.get(r["id"])
+            start = touch[0] if touch and touch[0] else r["touch_every_since"]
+            if not start:
+                continue
+            cadence = r["touch_every_days"]
+            days = (today - _dt.date.fromisoformat(start)).days
+            snoozed, nudged = marks.get(r["id"], (None, None))
+            if days < cadence or (snoozed and snoozed >= day):
+                continue
+            if nudged and (today - _dt.date.fromisoformat(nudged)).days \
+                    < max(3, cadence // 4):
+                continue
+            ranked.append((days / cadence * r["importance"], days, r, touch))
+        ranked.sort(key=lambda x: (-x[0], x[2]["id"]))
+        out = []
+        for _, days, r, touch in ranked[:limit]:
+            name, cadence = r["canonical_name"], r["touch_every_days"]
+            since = (f"{days} days since {_TOUCH_VERB.get(touch[1], 'you talked to')} "
+                     f"{name}" if touch else
+                     f"{days} days and nothing logged with {name}")
+            facts = [self._due_fact(f, 0) for _, f in
+                     self.briefing_by_id(r["id"], top=3, today=now)]
+            out.append(DueItem("overdue", r["id"], name,
+                               f"{since} (you aim for {cadence_phrase(cadence)})",
+                               facts))
+        return out
+
+    def _nudge_marks(self, ids: list[int], today: _dt.date
+                     ) -> dict[int, tuple[str | None, str | None]]:
+        """{entity_id: (snoozed through, last delivered nudge up to today)},
+        one ledger read for every candidate. A nudge delivered today counts:
+        the re-nudge gap (≥3 days) then keeps it from taking a second slot."""
+        marks: dict[int, list] = {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            for r in self.con.execute(
+                    "SELECT coalesce(entity_id, 0) AS eid, reason, "
+                    "max(sent_date) AS d FROM notification_log "
+                    "WHERE tenant_id=? AND reason IN ('snooze', 'overdue') "
+                    "AND coalesce(fact_id, 0)=0 AND coalesce(entity_id, 0) IN "
+                    f"({','.join('?' * len(chunk))}) "
+                    "AND (reason='snooze' OR (delivered_at IS NOT NULL "
+                    "AND sent_date<=?)) GROUP BY eid, reason",
+                    (self.tenant_id, *chunk, today.isoformat())):
+                m = marks.setdefault(r["eid"], [None, None])
+                m[0 if r["reason"] == "snooze" else 1] = r["d"]
+        return {eid: (m[0], m[1]) for eid, m in marks.items()}
+
+    def snooze_nudges(self, entity_id: int, days: int,
+                      now: float | None = None) -> str:
+        """"Not now": no keep-in-touch nudge about this person for `days`
+        days (a ledger row — the graph is untouched). Returns the last quiet
+        day."""
+        if not (self._owns_entity(entity_id) and entity_id != self.self_id):
+            raise LookupError(f"unknown entity: {entity_id}")
+        if not 1 <= days <= 365:
+            raise ValueError("snooze for 1 to 365 days")
+        until = (self.today_date(now) + _dt.timedelta(days=days - 1)).isoformat()
+        self._lease("snooze", until, entity_id=entity_id, now=now, delivered=True)
+        self.con.commit()
+        return until
+
+    def set_cadence(self, entity_id: int, every_days: int | None,
+                    now: float | None = None) -> dict:
+        """The user's keep-in-touch rhythm for one person (None = none). Its
+        clock starts today for someone never touched; a logged touch resets
+        it. Opt-in only — nothing ever sets this but the user."""
+        if not (self._owns_entity(entity_id) and entity_id != self.self_id):
+            raise LookupError(f"unknown entity: {entity_id}")
+        if every_days is not None and not 1 <= every_days <= MAX_CADENCE_DAYS:
+            raise ValueError(f"a rhythm is 1 to {MAX_CADENCE_DAYS} days")
+        since = None if every_days is None else self.today_date(now).isoformat()
+        self.con.execute(
+            "UPDATE entity SET touch_every_days=?, touch_every_since=? "
+            "WHERE id=? AND tenant_id=?",
+            (every_days, since, entity_id, self.tenant_id))
+        self.con.commit()
+        return {"entity_id": entity_id, "every_days": every_days, "since": since,
+                "phrase": None if every_days is None else cadence_phrase(every_days)}
+
+    def cadence_of(self, entity_id: int) -> int | None:
+        row = self.con.execute(
+            "SELECT touch_every_days FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+        return None if row is None else row["touch_every_days"]
+
+    def reschedule_fact(self, fact_id: int, date: str,
+                        time_: str | None = None) -> int:
+        """Move an open loop to a new date/time — supersession, not mutation
+        (invariant 1): the old loop flips stale, the copy records
+        supersedes_fact_id. Only an ACTIVE loop moves: a double-tapped snooze
+        finds the first tap's copy already in place."""
+        old = self.con.execute("SELECT * FROM fact WHERE id=? AND tenant_id=?",
+                               (fact_id, self.tenant_id)).fetchone()
+        if old is None:
+            raise LookupError(f"unknown fact: {fact_id}")
+        if old["status"] != "active" or not old["is_loop"]:
+            raise ValueError("that reminder is already done or moved")
+        date, time_ = normalize_event(date, time_)
+        if date is None:
+            raise ValueError("not a date")
+        nid = self._supersede_copy(old, event_date=date, event_time=time_,
+                                   recurrence=None)
+        self.con.commit()
+        return nid
+
+    def snooze_fact(self, fact_id: int, by: str, now: float | None = None) -> dict:
+        """⏰ on a reminder: "1h" = an hour from now; "tomorrow" = tomorrow at
+        the reminder's own time (09:00 if it had none). Computed here, in the
+        tenant's clock — the client has no timezone."""
+        now = time.time() if now is None else now
+        if by == "1h":
+            at = self.local_now(now + 3600)
+            date, time_ = at.date().isoformat(), f"{at:%H:%M}"
+        elif by == "tomorrow":
+            row = self.con.execute(
+                "SELECT event_time FROM fact WHERE id=? AND tenant_id=?",
+                (fact_id, self.tenant_id)).fetchone()
+            date = (self.today_date(now) + _dt.timedelta(days=1)).isoformat()
+            time_ = (row["event_time"] if row else None) or "09:00"
+        else:
+            raise ValueError(f"snooze by one of: {', '.join(SNOOZES)}")
+        nid = self.reschedule_fact(fact_id, date, time_)
+        return {"fact_id": nid, "event_date": date, "event_time": time_}
 
     # ---------------- export / import (Phase 4.3) ----------------
     def _dump(self, sql: str) -> list[dict]:
@@ -2393,7 +2718,8 @@ class Engine:
             "tenant_id": self.tenant_id,
             "exported_at": now(),
             "entities": self._dump(
-                "SELECT id, canonical_name, kind, importance, created_at FROM entity "
+                "SELECT id, canonical_name, kind, importance, created_at, "
+                "touch_every_days, touch_every_since FROM entity "
                 "WHERE tenant_id=? ORDER BY id"),
             "aliases": self._dump(
                 "SELECT entity_id, name FROM alias "
@@ -2648,12 +2974,25 @@ class Engine:
             kind = p.get("kind") or "person"
             if kind not in KINDS and kind != "self":
                 raise ValueError(f"export has an unknown entity kind: {kind!r}")
+            # A rhythm is the user's own setting: a whole number of days in
+            # range, or none. Its start falls back to today, never to a date
+            # the nudger would have to interpret.
+            every = p.get("touch_every_days")
+            if every is not None and (kind == "self" or isinstance(every, bool)
+                                      or not isinstance(every, int)
+                                      or not 1 <= every <= MAX_CADENCE_DAYS):
+                raise ValueError(f"export has an invalid touch_every_days: "
+                                 f"{every!r}")
+            since = None if every is None else (
+                normalize_event(p.get("touch_every_since"), None)[0]
+                or self.today_date(ts).isoformat())
             entities[p.get("id")] = con.execute(
                 "INSERT INTO entity(tenant_id, canonical_name, kind, importance,"
-                " created_at) VALUES(?,?,?,?,?)",
+                " created_at, touch_every_days, touch_every_since)"
+                " VALUES(?,?,?,?,?,?,?)",
                 (self.tenant_id, str(p.get("canonical_name") or "?"), kind,
                  float(p.get("importance") or 1.0),
-                 _stamp(p))).lastrowid
+                 _stamp(p), every, since)).lastrowid
         # A dump with no SELF (hand-rolled, or from an older schema) gets a fresh
         # one rather than a tenant that can never answer "how do I know X".
         self._ensure_self()
@@ -2929,13 +3268,3 @@ class Engine:
         self.con.commit()
         return {"note_id": note_id, "created": created, "merged": merged,
                 "needs_review": review}
-
-    def mark_notified(self, fact_id: int, sent_date: str) -> bool:
-        """Record that `fact_id` was pushed on `sent_date` (tenant-local). Returns
-        True only when newly recorded — the UNIQUE constraint makes repeated polls
-        idempotent, so a fact is never pushed twice in one day."""
-        cur = self.con.execute(
-            "INSERT OR IGNORE INTO notification_log(tenant_id,fact_id,sent_date,created_at)"
-            " VALUES(?,?,?,?)", (self.tenant_id, fact_id, sent_date, now()))
-        self.con.commit()
-        return cur.rowcount > 0

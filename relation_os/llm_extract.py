@@ -118,6 +118,7 @@ Rules:
   Copy the listed value; do not do date arithmetic. For a month with no day
   ("next month"), use day 15. If the note states no date at all, use null.
 - event_time: "HH:MM" 24-hour if the note states a time of day ("4 pm" -> "16:00"), else null.
+  For "in 2 hours"/"tonight", copy the listed times value (and its date, if shown).
   Never put a time inside event_date.
 - open_loops: things to ask/do later (follow-ups on future events, promises made).
 - Respond with ONLY this JSON, no markdown, no commentary:

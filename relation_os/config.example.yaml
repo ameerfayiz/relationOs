@@ -50,5 +50,8 @@ briefing:
   enabled: false          # proactive push of upcoming dated facts/loops — to
                           # allowed_user_ids, or to every user when that list is empty
   within_days: 3          # look-ahead window
-  hour: 8                 # intended local push hour (tenant timezone)
-  poll_seconds: 3600      # how often the bot polls /due-briefings
+  hour: 8                 # digests (what's coming up, keep-in-touch) wait for
+                          # this local hour (the user's timezone)
+  quiet_start: 22         # quiet hours [start, end), local: only reminders the
+  quiet_end: 7            # user timed push inside them; equal values = none
+  poll_seconds: 60        # how often the bot asks; the server decides timing

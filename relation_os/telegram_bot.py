@@ -131,6 +131,7 @@ _HELP_TEXT = (
     "/alias <name> = <nickname> - teach me another name for someone "
     "(e.g. /alias Dishana = Disha)\n"
     "/done <fact_id> - resolve an open loop\n"
+    "/every <name> <2w|1m|90d|off> - keep in touch: nudge me when it's been longer\n"
     "/forget <fact_id> - retract a fact I got wrong\n"
     "/delete-edge <edge_id> - retract a wrong relationship\n"
     "/briefings - what's coming up in the next few days\n"
@@ -161,6 +162,25 @@ def _touch_row(entity_id: int, name: str | None = None) -> list[dict]:
     return [{"text": (f"{icon} {name}" if name else f"{icon} {channel}")[:64],
              "callback_data": f"t:{entity_id}:{channel}"}
             for channel, icon in TOUCH_CHIPS]
+
+
+# Keep-in-touch rhythm chips (days); 0 = none. One spelling with /every.
+CADENCE_CHIPS = (("2w", 14), ("1m", 30), ("3m", 90))
+_CADENCE_UNIT = {"d": 1, "w": 7, "m": 30, "y": 365}
+
+
+def _cadence_row(entity_id: int) -> list[dict]:
+    return [{"text": f"🔁 {label}", "callback_data": f"e:{entity_id}:{days}"}
+            for label, days in CADENCE_CHIPS]
+
+
+def _cadence_days(spec: str) -> int | None:
+    """'2w' -> 14, '1m' -> 30, '90d' -> 90, 'off' -> 0; else None."""
+    spec = spec.strip().lower()
+    if spec in ("off", "never", "none", "no"):
+        return 0
+    m = re.fullmatch(r"(\d{1,4})\s*([dwmy])", spec)
+    return int(m.group(1)) * _CADENCE_UNIT[m.group(2)] if m else None
 
 
 def chunk_text(text: str, limit: int = 4096) -> list[str]:
@@ -651,6 +671,30 @@ class Bot:
                 else "no conversation logged yet")
         return Reply(f"{head}\n{text}", [_touch_row(r["entity_id"])])
 
+    def _set_cadence(self, entity_id: int, days: int, th: dict) -> str:
+        r = _http("PUT", f"{self.api}/entities/{entity_id}/cadence",
+                  {"every_days": days or None}, headers=th)
+        if r.get("every_days") is None:
+            return "🔕 no keep-in-touch rhythm for them"
+        return f"🔁 I'll nudge you when it's been longer than {r['phrase']}"
+
+    def _every(self, arg: str, th: dict):
+        """/every <name> <2w|1m|90d|off>: a rhythm for one person, the name
+        resolved exactly like /facts (an ambiguous one asks first)."""
+        name, _, spec = arg.strip().rpartition(" ")
+        days = _cadence_days(spec)
+        if not name.strip() or days is None:
+            return "usage: /every <name> <2w|1m|90d|off>"
+        r = _http("GET", f"{self.api}/facts?"
+                  + urllib.parse.urlencode({"person": name.strip()}), headers=th)
+        amb = r.get("ambiguous")
+        if amb:
+            return Reply(f"❓ Which {amb['reference']} did you mean?",
+                         [[{"text": f"• {describe(c)}"[:64],
+                            "callback_data": f"e:{c['id']}:{days}"}]
+                          for c in amb["candidates"]])
+        return self._set_cadence(r["entity_id"], days, th)
+
     @staticmethod
     def _render_touch(r: dict) -> str:
         """The receipt of a one-tap touch: what was logged, about whom."""
@@ -814,7 +858,16 @@ class Bot:
     # ---- proactive briefings (Phase 4.1) ----
     @staticmethod
     def _due_text(entity: dict) -> str:
-        lines = [f"🔔 {entity['entity']} — coming up:"]
+        reason = entity.get("reason", "date")
+        if reason == "reminder":
+            f = entity["briefing"][0]
+            return f"⏰ {entity['lead']}{event_suffix(f)}"
+        if reason == "overdue":
+            lines = [f"☕ {entity['lead']}"]
+            lines += [("🔁 " if f["is_loop"] else "• ") + f["text"]
+                      + event_suffix(f) for f in entity["briefing"]]
+            return "\n".join(lines)
+        lines = [f"🔔 {entity.get('lead') or entity['entity'] + ' — coming up'}:"]
         for f in entity["briefing"]:
             d = f["days_until"]
             when = "today" if d == 0 else f"in {d} day{'s' if d != 1 else ''}"
@@ -824,19 +877,42 @@ class Bot:
 
     @classmethod
     def _render_due(cls, entity: dict) -> Reply:
-        """One person's push: what is coming up, and the one-tap log of the
-        conversation it prompts."""
-        return Reply(cls._due_text(entity), [_touch_row(entity["entity_id"])])
+        """One push, by why it was made: a dated briefing or a keep-in-touch
+        nudge carries the one-tap log of the conversation it prompts (the
+        nudge also a "not now"); a reminder carries done / snooze."""
+        reason = entity.get("reason", "date")
+        if reason == "reminder":
+            fid = entity["briefing"][0]["fact_id"]
+            return Reply(cls._due_text(entity), [[
+                {"text": "✅ done", "callback_data": f"d:{fid}"},
+                {"text": "⏰ 1h", "callback_data": f"z:{fid}:1h"},
+                {"text": "⏰ tomorrow", "callback_data": f"z:{fid}:tomorrow"}]])
+        rows = [_touch_row(entity["entity_id"])]
+        if reason == "overdue":
+            rows.append([{"text": "⏰ not this week",
+                          "callback_data": f"q:{entity['entity_id']}"}])
+        return Reply(cls._due_text(entity), rows)
 
     def push_due_briefings(self, user_id: int) -> int:
         """Claim and push this user's due briefings, one message per person. Uses
         the CLAIM endpoint (records to notification_log), so repeated polls never
         re-notify. For a private chat the chat_id equals the Telegram user_id."""
-        r = _http("POST", f"{self.api}/due-briefings/claim",
-                  headers=self.tenant_headers(user_id))
-        for entity in r.get("due", []):
-            self.send(user_id, self._render_due(entity))
-        return len(r.get("due", []))
+        th = self.tenant_headers(user_id)
+        r = _http("POST", f"{self.api}/due-briefings/claim", headers=th)
+        delivered, sent = [], 0
+        for item in r.get("due", []):
+            try:
+                self.send(user_id, self._render_due(item))
+            except Exception as e:                             # noqa: BLE001
+                # Not acknowledged: the server offers it again after the lease.
+                print(f"push failed for {user_id}: {e}")
+                continue
+            sent += 1
+            delivered += item.get("ledger_ids", [])
+        if delivered:
+            _http("POST", f"{self.api}/notifications/ack", {"ids": delivered},
+                  headers=th)
+        return sent
 
     def push_roster(self) -> list[int]:
         """Who proactive briefings go to: the allow-list when there is one,
@@ -945,6 +1021,8 @@ class Bot:
                 _http("POST", f"{self.api}/confirm",
                       {"dup_id": dup, "target_id": target}, headers=th)
                 return f"merged #{dup} → #{target}"
+            if text.startswith("/every"):
+                return self._every(text[len("/every"):], th)
             if text.startswith("/done "):
                 fid = int(text.split()[1])
                 _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
@@ -1106,7 +1184,26 @@ class Bot:
                 r = _http("POST", f"{self.api}/entities/{entity_id}/touch",
                           {"channel": channel},
                           headers={**th, **_key_header(key)})
-                return self._render_touch(r)
+                text = self._render_touch(r)
+                if r.get("every_days") is None and not r.get("replayed"):
+                    # Someone with no rhythm yet: offer one, never set one.
+                    return Reply(text + "\nkeep in touch with them every…",
+                                 [_cadence_row(entity_id)])
+                return text
+            if parts[0] == "e":                    # a keep-in-touch rhythm chosen
+                return self._set_cadence(int(parts[1]), int(parts[2]), th)
+            if parts[0] == "d":                    # a reminder done
+                fid = int(parts[1])
+                _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
+                return "✅ done"
+            if parts[0] == "z":                    # a reminder snoozed
+                r = _http("POST", f"{self.api}/facts/{int(parts[1])}/snooze",
+                          {"by": parts[2]}, headers=th)
+                return f"⏰ moved to{event_suffix(r)}"
+            if parts[0] == "q":                    # a nudge: not now
+                _http("POST", f"{self.api}/entities/{int(parts[1])}/snooze",
+                      {"days": 7}, headers=th)
+                return "⏰ ok — no nudge about them for a week"
             if parts[0] == "gi":                   # confirmed: replace the graph
                 return self._run_restore(uid)
             if parts[0] == "gx":

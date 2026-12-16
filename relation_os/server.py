@@ -46,6 +46,13 @@ Endpoints (all under /v1):
                                                      scoped to one person's connected
                                                      neighborhood, same as /facts
   POST /loops/{fact_id}/resolve
+  POST /facts/{fact_id}/snooze   {"by": "1h"|"tomorrow"}  -> a reminder, moved
+  POST /entities/{id}/touch      {"channel": "call", "date"?: "..."} -> a logged touch
+  PUT  /entities/{id}/cadence    {"every_days": 30|null}  -> keep-in-touch rhythm
+  POST /entities/{id}/snooze     {"days": 7}              -> no nudges about them for a while
+  GET  /due-briefings                            -> what is due (a pure read)
+  POST /due-briefings/claim                      -> what to push now, leased
+  POST /notifications/ack        {"ids": [...]}  -> those pushes were delivered
   POST /clear            {"confirm": "...", "scope": "graph"|"account"}
                                                 -> erase the graph, or the whole account
   GET  /tenants/push-roster?provider=telegram    -> every subject of one provider (client token only)
@@ -130,6 +137,22 @@ class TouchIn(BaseModel):
     date: str | None = None
 
 
+class SnoozeIn(BaseModel):
+    by: Literal["1h", "tomorrow"]
+
+
+class CadenceIn(BaseModel):
+    every_days: SqlInt | None          # null clears the rhythm
+
+
+class QuietIn(BaseModel):
+    days: SqlInt = 7
+
+
+class AckIn(BaseModel):
+    ids: list[SqlInt] = Field(max_length=500)
+
+
 class ConfirmIn(BaseModel):
     dup_id: SqlInt
     target_id: SqlInt
@@ -201,6 +224,7 @@ class _TxLock:
 
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     cfg = cfg or cfg_mod.load()
+    policy = cfg.briefing.policy()      # a bad hour fails the start
     # Space identity: re-embed every fact if the configured embedder differs from
     # what produced the stored vectors. Runs once at startup, before serving — a
     # mismatched store must never be queried (Phase 2). No-op when tags match.
@@ -439,7 +463,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                    "touch", str(entity_id), body.channel, body.date)
         with _relock(eng):
             if replay is not None:
-                return _replayed(eng, replay)[1]
+                return {**_replayed(eng, replay)[1],
+                        "every_days": eng.cadence_of(entity_id)}
             try:
                 name = eng.touch_subject(entity_id)
             except ValueError as exc:
@@ -454,9 +479,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                              prepared=prepared, request=req)
             except ValueError as exc:          # merged or erased meanwhile
                 raise HTTPException(404, str(exc)) from None
-            if result.get("replayed"):         # a retry that raced this one
-                return _replayed(eng, result)[1]
-            return _note_response(eng, result)
+            body = (_replayed(eng, result)[1] if result.get("replayed")
+                    else _note_response(eng, result))
+            # So the client can offer a rhythm to someone who has none.
+            return {**body, "every_days": eng.cadence_of(entity_id)}
 
     @api.post("/references/{reference_id}/select")
     def select_reference(
@@ -922,7 +948,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             card = {} if entity_id is None else {
                 "entity_id": entity_id,
                 "last_touch": _touch_body(eng, eng.last_touch([entity_id])
-                                          .get(entity_id))}
+                                          .get(entity_id)),
+                "every_days": eng.cadence_of(entity_id)}
         return {"facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],
@@ -1116,32 +1143,86 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
-        """What's coming due for this tenant — a PURE read (no recording), so a
-        manual peek never consumes that day's proactive push. Repeatable."""
+        """What's due for this tenant — a PURE read (no ledger, no clock
+        gates), so a manual peek never consumes a push. Each item names its
+        `reason` (date | reminder | overdue) and a precomputed `lead`."""
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            return {"due": eng.due_briefings(within_days=cfg.briefing.within_days)}
+            return {"due": [i.as_dict() for i in eng.due_items(
+                within_days=cfg.briefing.within_days)]}
 
     @api.post("/due-briefings/claim")
     def claim_due_briefings(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
-        """Claim what's due FOR PUSHING: returns only facts not yet notified today
-        and records them (notification_log), so repeated polls never re-notify.
-        Separate from the GET so reading is free of side effects."""
+        """What to push NOW (the server owns timing, in the tenant's clock:
+        `Engine.claim_due`). Each item is leased under its `ledger_ids`; the
+        client acks them after a successful send, or they come back after the
+        lease — a failed push is retried, not lost."""
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
-            due = eng.due_briefings(within_days=cfg.briefing.within_days)
-            sent_date = eng.today_date().isoformat()
-            result = []
-            for entity in due:
-                fresh = [f for f in entity["briefing"]
-                         if eng.mark_notified(f["fact_id"], sent_date)]
-                if fresh:
-                    result.append({"entity_id": entity["entity_id"],
-                                   "entity": entity["entity"], "briefing": fresh})
-        return {"due": result}
+            return {"due": eng.claim_due(policy, cfg.briefing.within_days)}
+
+    @api.post("/notifications/ack")
+    def ack_notifications(
+            body: AckIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            return {"acked": eng.ack_notifications(body.ids)}
+
+    @api.post("/facts/{fact_id}/snooze")
+    def snooze_fact(
+            fact_id: SqlInt, body: SnoozeIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """⏰ on a reminder: the loop moves (supersession — the old one goes
+        stale), computed in the tenant's clock."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            try:
+                return eng.snooze_fact(fact_id, body.by)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+
+    @api.put("/entities/{entity_id}/cadence")
+    def set_cadence(
+            entity_id: SqlInt, body: CadenceIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """The user's keep-in-touch rhythm for one person — opt-in only."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            try:
+                return eng.set_cadence(entity_id, body.every_days)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+
+    @api.post("/entities/{entity_id}/snooze")
+    def snooze_nudges(
+            entity_id: SqlInt, body: QuietIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """"Not now" on a keep-in-touch nudge: none about them for `days`."""
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+            try:
+                return {"entity_id": entity_id,
+                        "until": eng.snooze_nudges(entity_id, body.days)}
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
 
     @api.get("/tenants/push-roster")
     def push_roster(
