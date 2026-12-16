@@ -9,6 +9,8 @@ Usage in chat:
   (voice/audio message)   -> transcribed (whisper-large-v3-turbo) and saved as note
   (photo + caption)       -> photo attached to the person named in the caption
   (.csv/.vcf attachment)  -> bulk contact import: ADDS people (one note per file)
+  (.ics attachment)       -> calendar import: ADDS meetings (attendees as contacts)
+  (.txt attachment)       -> WhatsApp chat export: the days you talked, as touches
   (.json attachment)      -> graph restore from an /export dump: REPLACES the
                              whole graph, so it always asks before it wipes
   /photo <person>         -> sends that person's latest photo
@@ -99,6 +101,10 @@ _HELP_TEXT = (
     "• Voice or audio -> I transcribe and remember it\n"
     "• Photo with a person's name in the caption -> attached to that person\n"
     "• A .csv/.vcf contact file -> I import those contacts\n"
+    "• A calendar .ics export -> I import your meetings (and brief you 30 min "
+    "before the next ones)\n"
+    "• A WhatsApp chat export (.txt) -> I log the days you talked (dates only, "
+    "never what was said)\n"
     "• A .json file from /export -> I restore that backup (I ask first: a "
     "restore replaces everything)\n"
     "\n"
@@ -132,6 +138,8 @@ _HELP_TEXT = (
     "(e.g. /alias Dishana = Disha)\n"
     "/done <fact_id> - resolve an open loop\n"
     "/every <name> <2w|1m|90d|off> - keep in touch: nudge me when it's been longer\n"
+    "/tag <name>, <name> = <circle> - put people in a circle (/every <circle> "
+    "<2m> sets a rhythm for all of them)\n"
     "/forget <fact_id> - retract a fact I got wrong\n"
     "/delete-edge <edge_id> - retract a wrong relationship\n"
     "/briefings - what's coming up in the next few days\n"
@@ -427,6 +435,8 @@ class Bot:
         # A sent export waits here (per sender, not per chat — it is that user's
         # graph at stake) until they tap the warning. file_id, name, parked_at.
         self._pending_restore: dict[int, tuple[str, str, float]] = {}
+        # A chat export waiting for "which Meera?" — (file_id, name, parked_at).
+        self._pending_chat: dict[int, tuple[str, str, float]] = {}
         # Same idea for /clear and /deleteaccount: the tap, not the command, is
         # the decision. scope ("graph" | "account", the server's ClearIn.scope),
         # parked_at.
@@ -514,6 +524,8 @@ class Bot:
 
     CONTACT_EXTS = (".csv", ".vcf", ".vcard")
     GRAPH_EXTS = (".json",)
+    CALENDAR_EXTS = (".ics",)
+    CHAT_EXTS = (".txt",)
     RESTORE_TTL = 600.0            # seconds a parked restore stays tappable
 
     def handle_document(self, file_id: str, filename: str, user_id: int):
@@ -525,8 +537,13 @@ class Bot:
         name = filename or "upload"
         if name.lower().endswith(self.GRAPH_EXTS):
             return self._offer_restore(file_id, name, user_id)
+        if name.lower().endswith(self.CALENDAR_EXTS):
+            return self._import_calendar(file_id, name, user_id)
+        if name.lower().endswith(self.CHAT_EXTS):
+            return self._import_chat(file_id, name, user_id)
         if not name.lower().endswith(self.CONTACT_EXTS):
-            return ("send a .csv or .vcf to import contacts, or a .json from "
+            return ("send a .csv or .vcf to import contacts, an .ics calendar "
+                    "export, a WhatsApp chat export (.txt), or a .json from "
                     "/export to restore your whole graph "
                     "(other files aren't something I can read yet)")
         data = self._tg_file(file_id)
@@ -542,6 +559,50 @@ class Bot:
             lines.append(f"❓ is '{x['name']}' the same as {describe(x['target'])}? "
                          f"→ /merge {x['dup_id']} {x['target_id']}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _skipped(skipped: dict) -> str:
+        parts = [f"{n} {why}" for why, n in skipped.items() if n]
+        return f" · skipped: {', '.join(parts)}" if parts else ""
+
+    def _import_calendar(self, file_id: str, filename: str, user_id: int) -> str:
+        data = self._tg_file(file_id)
+        r = _http_multipart(f"{self.api}/import/calendar", {},
+                            {"file": (filename, data, "text/calendar")},
+                            headers=self.tenant_headers(user_id))
+        lines = [f"📅 imported {filename}: {r['events']} meeting(s) — "
+                 f"{len(r['created'])} new people, {len(r['merged'])} I already "
+                 f"knew{self._skipped(r['skipped'])}"]
+        for x in r["needs_review"]:
+            lines.append(f"❓ is '{x['name']}' the same as {describe(x['target'])}? "
+                         f"→ /merge {x['dup_id']} {x['target_id']}")
+        return "\n".join(lines)
+
+    def _import_chat(self, file_id: str, filename: str, user_id: int,
+                     entity_id: int | None = None):
+        """A WhatsApp export: the days you talked become touches. A chat
+        partner with namesakes is asked like /facts asks — the file is parked
+        (like a restore) until the tap names who it is."""
+        data = self._tg_file(file_id)
+        r = _http_multipart(f"{self.api}/import/chat",
+                            {} if entity_id is None else {"entity_id": str(entity_id)},
+                            {"file": (filename, data, "text/plain")},
+                            headers=self.tenant_headers(user_id))
+        amb = r.get("ambiguous")
+        if amb:
+            self._pending_chat[user_id] = (file_id, filename, time.time())
+            return Reply(f"❓ Which {amb['reference']} is this chat with?",
+                         [[{"text": f"• {describe(c)}"[:64],
+                            "callback_data": f"w:{c['id']}"}]
+                          for c in amb["candidates"]])
+        return (f"💬 {r['name']}: logged {r['days']} day(s) you talked"
+                f"{self._skipped(r['skipped'])}")
+
+    def _run_chat(self, user_id: int, entity_id: int) -> str:
+        pending = self._pending_chat.pop(user_id, None)
+        if pending is None or time.time() - pending[2] > self.RESTORE_TTL:
+            return "✋ that import isn't open any more — send the chat again."
+        return self._import_chat(pending[0], pending[1], user_id, entity_id)
 
     def _offer_restore(self, file_id: str, filename: str, user_id: int) -> Reply:
         """Park a sent export and ask first. A restore deletes everything this user
@@ -698,8 +759,16 @@ class Bot:
         days = _cadence_days(spec)
         if not name.strip() or days is None:
             return "usage: /every <name> <2w|1m|90d|off>"
-        r = _http("GET", f"{self.api}/facts?"
-                  + urllib.parse.urlencode({"person": name.strip()}), headers=th)
+        try:
+            r = _http("GET", f"{self.api}/facts?"
+                      + urllib.parse.urlencode({"person": name.strip()}),
+                      headers=th)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            # Not a person: a circle's rhythm reaches all its members.
+            r = _http("GET", f"{self.api}/facts?" + urllib.parse.urlencode(
+                {"person": name.strip(), "kind": "group"}), headers=th)
         amb = r.get("ambiguous")
         if amb:
             return Reply(f"❓ Which {amb['reference']} did you mean?",
@@ -707,6 +776,19 @@ class Bot:
                             "callback_data": f"e:{c['id']}:{days}"}]
                           for c in amb["candidates"]])
         return self._set_cadence(r["entity_id"], days, th)
+
+    def _tag(self, arg: str, th: dict, key: str | None):
+        """/tag Arjun, Meera = college — saved as the note that says it, so a
+        name resolves (and asks) like any note's and the receipt shows the
+        links."""
+        names, sep, circle = arg.partition("=")
+        members = [n.strip() for n in names.split(",") if n.strip()]
+        if not sep or not members or not circle.strip():
+            return "usage: /tag <name>, <name> = <circle>"
+        return self._render_note(_http(
+            "POST", f"{self.api}/circles/tag",
+            {"members": members, "circle": circle.strip()},
+            headers={**th, **_key_header(key)}))
 
     @staticmethod
     def _render_touch(r: dict) -> str:
@@ -877,6 +959,10 @@ class Bot:
             return f"⏰ {entity['lead']}{event_suffix(f)}"
         if reason == "suggest":
             return f"💡 {entity['lead']}"
+        if reason == "meeting":                   # the meeting, then its briefing
+            return "\n".join([f"📅 {entity['lead']}"]
+                             + [("🔁 " if f["is_loop"] else "• ") + f["text"]
+                                + event_suffix(f) for f in entity["briefing"][1:]])
         if reason in ("overdue", "followup"):
             facts = entity["briefing"][reason == "followup":]   # a follow-up's lead names its first
             lines = [("☕ " if reason == "overdue" else "💬 ") + entity["lead"]]
@@ -907,6 +993,8 @@ class Bot:
                 {"text": f"🔁 yes, every {_days_label(entity['every_days'])}",
                  "callback_data": f"e:{eid}:{entity['every_days']}"},
                 {"text": "no thanks", "callback_data": f"e:{eid}:0"}]])
+        if reason == "meeting":                   # a heads-up: nothing to tap yet
+            return Reply(cls._due_text(entity))
         if reason == "reminder":
             fid = entity["briefing"][0]["fact_id"]
             return Reply(cls._due_text(entity), [[
@@ -1049,6 +1137,8 @@ class Bot:
                 return f"merged #{dup} → #{target}"
             if text.startswith("/every"):
                 return self._every(text[len("/every"):], th)
+            if text.startswith("/tag"):
+                return self._tag(text[len("/tag"):], th, key)
             if text.startswith("/done "):
                 fid = int(text.split()[1])
                 _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
@@ -1230,6 +1320,8 @@ class Bot:
                 _http("POST", f"{self.api}/entities/{int(parts[1])}/snooze",
                       {"days": 7}, headers=th)
                 return "⏰ ok — no nudge about them for a week"
+            if parts[0] == "w":                    # which person a chat export is with
+                return self._run_chat(uid, int(parts[1]))
             if parts[0] == "gi":                   # confirmed: replace the graph
                 return self._run_restore(uid)
             if parts[0] == "gx":

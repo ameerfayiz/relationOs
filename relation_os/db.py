@@ -644,6 +644,16 @@ def _v7_proactive(con: sqlite3.Connection) -> None:
                 "WHERE status='active' AND event_date IS NOT NULL")
 
 
+def _v8_edge_target(con: sqlite3.Connection) -> None:
+    """Edges are read from their TARGET end too: "who is in my college
+    circle" is every active `member_of` edge INTO one group, and a circle's
+    keep-in-touch rhythm reaches its members that way. UNIQUE(entity_a, …)
+    only serves the source end, so those reads scanned every active edge of
+    the tenant (edge_tenant)."""
+    con.execute("CREATE INDEX edge_target "
+                "ON edge(tenant_id, entity_b, relation, status)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -658,6 +668,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "interactions on facts", _v6_fact_interactions),
     Migration(7, "delivery ledger, keep-in-touch cadence, dated-fact index",
               _v7_proactive, rebuilds=("notification_log",)),
+    Migration(8, "edge target index (circle members)", _v8_edge_target),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

@@ -849,7 +849,7 @@ def _normalize_interactions(ext: Extraction, note_ts: float, tz=None) -> None:
 
 
 def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
-                         tz=None) -> Extraction:
+                         tz=None, dates_licensed: bool = False) -> Extraction:
     """The single extraction-normalization boundary (invariant-11 style: model
     output never reaches storage unfiltered). Pure and idempotent — no DB, no
     network; normalizing twice equals once. Mutates and returns the same object.
@@ -885,6 +885,12 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           open loop, or dated in the future -> no interaction; undated -> the
           note's day in the tenant calendar. Runs after B5, so a date B5
           refused is re-derived from the note, never from the model.
+
+    `dates_licensed`: the dates came from structured data the ENGINE parsed
+    (a calendar file, a chat export's timestamps, a tapped date), not from a
+    model reading prose, so there is no phrase to license them and nothing
+    to hallucinate — B5 is skipped. Every other guard still runs (B13 still
+    makes a future meeting no touch).
     """
     ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
 
@@ -896,8 +902,44 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
 
     _drop_blank_names(ext)
 
-    _license_future_dates(ext, transcript, note_ts, tz)
-    _license_future_times(ext, transcript, note_ts, tz)
+    if not dates_licensed:
+        _license_future_dates(ext, transcript, note_ts, tz)
+        _license_future_times(ext, transcript, note_ts, tz)
     _normalize_interactions(ext, note_ts, tz)
     _recover_quoted_nicknames(ext, transcript)
     return ext
+
+
+# ---- engine-authored notes --------------------------------------------------
+# A note the engine writes from a structured action (a /tag) carries a
+# transcript the engine can turn back into the SAME extraction, without any
+# model: answering a parked "which Arjun?" re-extracts the note's transcript,
+# and a model handed "(tagged: …)" would guess. Engine._extract consults this
+# before the configured extractor.
+
+_TAG_NOTE = re.compile(r"^\(tagged: (?P<members>.+) = (?P<circle>[^=]+)\)$")
+
+
+def tag_transcript(members: list[str], circle: str) -> str:
+    """"Arjun, Meera are in my college circle" as an engine-authored note."""
+    names = [" ".join(m.split()) for m in members]
+    circle = " ".join(circle.split())
+    if not circle or not names or any(not n or "," in n or "=" in n for n in names) \
+            or "=" in circle:
+        raise ValueError("tag: name the people (comma-separated) and one circle")
+    return f"(tagged: {', '.join(dict.fromkeys(names))} = {circle})"
+
+
+def synthetic_extraction(transcript: str) -> Extraction | None:
+    """The extraction of an engine-authored note, or None for anything else.
+    A circle is a `group` (a NAMED circle — invariant 10); each member is a
+    person (or SELF, by the usual self-mention rule) with a `member_of` edge."""
+    m = _TAG_NOTE.match(transcript.strip())
+    if m is None:
+        return None
+    circle = m.group("circle").strip()
+    members = [n.strip() for n in m.group("members").split(",") if n.strip()]
+    return Extraction(
+        entities=[EntityOut(circle, kind="group")]
+        + [EntityOut(n) for n in members if not is_self_mention(n)],
+        edges=[EdgeOut(n, "member_of", circle) for n in members])

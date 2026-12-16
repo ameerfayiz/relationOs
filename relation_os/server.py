@@ -10,7 +10,8 @@ Versioned: every endpoint lives under /v1 (API_PREFIX) except /health, the
 unversioned ops probe. A breaking change to a route's shape is a /v2, never an
 edit to /v1; FastAPI serves the contract at /openapi.json.
 
-Idempotent writes: POST /notes, /notes/audio, /message and /correct accept
+Idempotent writes: POST /notes, /notes/audio, /message, /correct,
+/entities/{id}/touch and /circles/tag accept
   Idempotency-Key: <opaque request id, unique per user>
 A request whose key already wrote something writes nothing and answers the
 first answer with "replayed": true (a note's current receipt; a correction's
@@ -41,7 +42,7 @@ Endpoints (all under /v1):
   GET  /brief/{person}
   GET  /slice/{person}
   GET  /entities?limit=50&offset=0               -> one page + total (limit caps at 100)
-  GET  /facts[?person=X]                         -> active facts with ids (for /forget)
+  GET  /facts[?person=X[&kind=group]]            -> active facts with ids (for /forget)
   GET  /graph[?person=X]                         -> nodes + active edges (with edge ids);
                                                      scoped to one person's connected
                                                      neighborhood, same as /facts
@@ -52,7 +53,14 @@ Endpoints (all under /v1):
   POST /entities/{id}/snooze     {"days": 7}              -> no nudges about them for a while
   GET  /due-briefings                            -> what is due (a pure read)
   POST /due-briefings/claim                      -> what to push now, leased
+                                                     (incl. a meeting 30 min before it starts)
   POST /notifications/ack        {"ids": [...]}  -> those pushes were delivered
+  POST /circles/tag      {"members": [...], "circle": "college"} -> a circle (member_of edges)
+  POST /import/contacts  (multipart .csv/.vcf)  -> ADDS people
+  POST /import/calendar  (multipart .ics)       -> attendees + one fact per meeting
+  POST /import/chat      (multipart WhatsApp .txt[, partner, entity_id])
+                                                -> the days you talked, as touches
+  POST /import/graph     (multipart /export .json) -> REPLACES the graph
   POST /clear            {"confirm": "...", "scope": "graph"|"account"}
                                                 -> erase the graph, or the whole account
   GET  /tenants/push-roster?provider=telegram    -> every subject of one provider (client token only)
@@ -82,7 +90,7 @@ from .answer import Synthesizer
 from .cli import slice_entity
 from .engine import (ClientRequest, Engine, IdempotencyConflict,
                      check_client_key)
-from .extract import ExtractionError
+from .extract import KINDS, ExtractionError, tag_transcript
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
 API_PREFIX = "/v1"
@@ -143,6 +151,11 @@ class SnoozeIn(BaseModel):
 
 class CadenceIn(BaseModel):
     every_days: SqlInt | None          # null clears the rhythm
+
+
+class TagIn(BaseModel):
+    members: list[str] = Field(min_length=1, max_length=50)
+    circle: str
 
 
 class QuietIn(BaseModel):
@@ -484,6 +497,29 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     else _note_response(eng, result))
             # So the client can offer a rhythm to someone who has none.
             return {**body, "every_days": eng.cadence_of(entity_id)}
+
+    @api.post("/circles/tag")
+    def tag(
+            body: TagIn,
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """"Arjun and Meera are in my college circle" — the note that says it
+        (`extract.tag_transcript`: a group + member_of edges, re-derivable
+        without a model), so names resolve, ask ("which Arjun?") and answer
+        exactly like any note's. A circle may then carry a rhythm (PUT
+        /entities/{id}/cadence) that reaches every member."""
+        try:
+            text = tag_transcript(body.members, body.circle)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+                                   "tag", text)
+        if replay is not None:
+            with _relock(eng):
+                return _replayed(eng, replay)[1]
+        return _save_note(eng, text, req, None)[1]
 
     @api.post("/references/{reference_id}/select")
     def select_reference(
@@ -897,6 +933,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     def facts(
             person: str | None = None,
             entity_id: SqlInt | None = None,
+            kind: str = "person",
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
     ):
@@ -911,6 +948,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         one. `entity_id` is how the answer comes back — the chosen id, no
         re-resolution, no server-side pending state.
         """
+        if kind not in KINDS:
+            raise HTTPException(422, f"kind: one of {', '.join(KINDS)}")
         with lock:
             eng = _require_tenant(x_user_id, x_internal_token)
         # Same seam as /ask: embed the name OUTSIDE the lock (a network call
@@ -920,7 +959,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with _relock(eng):
             where, args = "", ()
             if entity_id is None and person is not None:
-                decision, pid, cands = eng.resolve_lookup(person,
+                decision, pid, cands = eng.resolve_lookup(person, kind,
                                                           note_vec=name_vec)
                 if decision == eng.ASK:
                     return {"facts": [], "ambiguous": {
@@ -1080,6 +1119,101 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with _relock(eng):
             return eng.import_contacts(entries, source=file.filename or "upload",
                                        prepared=prepared)
+
+    @api.post("/import/calendar")
+    async def import_calendar(
+            file: UploadFile = File(...),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """An .ics export ADDS its meetings: attendees go through the contact
+        import (an email is a hard identifier), meetings become one note's
+        facts (`Engine.plan_calendar`) — a past one a touch, a coming one a
+        pre-meeting briefing. Parsing and embedding run outside the lock;
+        re-importing the same file writes nothing new."""
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        source = file.filename or "calendar.ics"
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+        parsed = eng.calendar_events(raw)
+        entries = importer.attendee_entries(parsed["events"])
+        prepared_contacts = eng.prepare_contacts(entries)
+        with _relock(eng):
+            people = (eng.import_contacts(entries, source=source,
+                                          prepared=prepared_contacts)
+                      if entries else {"created": [], "merged": [],
+                                       "needs_review": [], "entities": []})
+            plan = eng.plan_calendar(parsed["events"], entries,
+                                     people["entities"], source)
+        written = _write_plan(eng, plan)
+        skipped = dict(parsed["skipped"])
+        for why, n in plan.skipped.items():
+            skipped[why] = skipped.get(why, 0) + n
+        return {"events": plan.count, "skipped": skipped, "note_id": written,
+                "created": people["created"], "merged": people["merged"],
+                "needs_review": people["needs_review"]}
+
+    @api.post("/import/chat")
+    async def import_chat(
+            file: UploadFile = File(...),
+            partner: str | None = Form(None),
+            entity_id: SqlInt | None = Form(None),
+            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
+            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+    ):
+        """A one-to-one WhatsApp export ADDS one `message` touch per day you
+        talked (the last year) — dates only, never what was said. The chat
+        partner (the file's name, or `partner`) resolves like a lookup: an
+        ambiguous name answers `ambiguous` and nothing is written, and the
+        answer comes back as `entity_id`; someone unknown is added as a
+        contact. Re-importing writes only days not already logged."""
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        source = file.filename or "chat.txt"
+        try:
+            chat = importer.whatsapp_days(
+                raw, partner or importer.whatsapp_partner(source))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with lock:
+            eng = _require_tenant(x_user_id, x_internal_token)
+        name = chat["partner"]
+        entry = {"name": name, "contacts": (
+            [{"channel": "phone", "value": name}]
+            if sum(ch.isdigit() for ch in name) >= 7 else [])}
+        prepared_contacts = eng.prepare_contacts([entry])  # the one embedding
+        with _relock(eng):
+            if entity_id is None:
+                decision, entity_id, cands = eng.resolve_partner(
+                    name, note_vec=prepared_contacts.name_vecs.get(name))
+                if decision == eng.ASK:
+                    return {"ambiguous": {
+                        "reference": name,
+                        "candidates": [eng.describe_entity(i) for i in cands]}}
+                if entity_id is None:
+                    entity_id = eng.import_contacts(
+                        [entry], source=source,
+                        prepared=prepared_contacts)["entities"][0]
+            try:
+                subject = eng.touch_subject(entity_id)
+                plan = eng.plan_history(entity_id, "message", chat["days"], source)
+            except ValueError as exc:          # unknown, SELF, another tenant's
+                raise HTTPException(404, str(exc)) from None
+        return {"entity_id": entity_id, "name": subject, "days": plan.count,
+                "skipped": plan.skipped, "note_id": _write_plan(eng, plan)}
+
+    def _write_plan(eng: Engine, plan) -> int | None:
+        """An import plan through the one write path: embed outside the lock,
+        defer_or_ingest under it. Nothing to write, no note."""
+        if not plan.count:
+            return None
+        prepared = eng.prepare_note(plan.transcript, extraction=plan.extraction,
+                                    bindings=plan.bindings)
+        with _relock(eng):
+            try:
+                return eng.defer_or_ingest(plan.transcript,
+                                           prepared=prepared)["note_id"]
+            except ValueError as exc:          # merged or erased meanwhile
+                raise HTTPException(409, str(exc)) from None
 
     @api.post("/import/graph")
     async def import_graph(

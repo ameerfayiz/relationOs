@@ -521,6 +521,45 @@ so do it only once the Review view exists and users ask.
 
 ## Phase 4 — Circles and imports (~1 week)
 
+**Status: done** (migration 8, the `edge_target` index). Built as designed
+below, with these deviations:
+- **A tag is an engine-authored note**, not a bare `ingest(extraction=)`:
+  `/tag` writes the note `(tagged: A, B = circle)` through the ordinary note
+  path, and `extract.synthetic_extraction` turns it back into the extraction
+  deterministically. A namesake in a tag parks exactly like a note's, and the
+  answer re-derives the extraction with no model call; the note is the
+  provenance of the edges, and the tag is idempotent and revisable like any
+  note.
+- **Circle members need a reverse edge read** (`member_of` edges INTO the
+  group), which every existing edge index keyed on `entity_a` could only answer
+  with a scan; hence migration 8. A member who joined later is counted from
+  the join day, so they are not overdue the day they are tagged.
+- **The meeting push is any timed one-shot fact**, not only imported ones: a
+  dictated "review with Arjun at 5pm" is briefed too. It is user-timed like a
+  reminder (sent at its minute, whatever the digest hour), once per meeting.
+- **Calendar window:** the past year and the next 90 days. Past meetings are
+  interactions (`video` when the event names a Zoom/Meet/Teams link, else
+  `met`); future ones keep their date and are no touch until they happen.
+  Weekly and other non-yearly recurring events are skipped and counted (a
+  standup is not a relationship); a yearly one is kept as a birthday-style
+  fact. Cancelled events, declined attendees and rooms are dropped. The owner
+  is read from `X-WR-CALNAME` when it is an email, plus the ORGANIZER.
+- **A real bug this found:** a date the engine parsed itself was being put
+  through B5 date licensing against a synthetic transcript, so every future
+  meeting lost its date, B13 re-stamped it as today, and a re-import duplicated
+  it. Extractions the engine builds now skip licensing (`dates_licensed`); the
+  model's output still never does.
+- **WhatsApp refuses what it cannot read safely:** a group export (a second
+  other sender), an unknown partner, and a file whose dates cannot settle the
+  day/month order are refused, not guessed. A partner with namesakes answers
+  `ambiguous` and writes nothing until the caller names the `entity_id` (the
+  bot shows chips); an unknown partner is added as a contact.
+- **Imports are one note per file** with pre-bound people, through the same
+  `prepare_note(extraction=, bindings=)` → `defer_or_ingest` path as a touch,
+  so they embed outside the lock, and a re-import writes nothing new.
+- **No CLI commands** for the calendar or chat import; the server and the bot
+  are the import surfaces.
+
 ### 4.1 Circles (tags) are groups
 
 The `group` kind ("a NAMED circle") and the `member_of` relation already

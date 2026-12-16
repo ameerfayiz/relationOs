@@ -211,6 +211,22 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   went?" unless you already called. With `briefing.opener: true` (and an LLM
   configured) a keep-in-touch push also suggests a one-line message, written
   only from the facts in that push.
+- **Circles.** `/tag Arjun, Meera = college` (or `POST /v1/circles/tag
+  {"members": [...], "circle": "college"}`) puts people in a named circle.
+  `/every college 2m` then sets one rhythm for every member; a member's own
+  tighter rhythm wins, and someone tagged later is counted from the day they
+  joined.
+- **Bring your history in.** Send the bot an `.ics` calendar export (`POST
+  /v1/import/calendar`): attendees become people (an email merges them into
+  someone you already have), past meetings become interactions, and a meeting
+  coming up is briefed 30 minutes before it starts ("📅 Q3 review with Arjun
+  at 17:00 — in 25 min" plus what you know about him). The same push fires for
+  any timed meeting you dictate. Send a WhatsApp chat export (`.txt`, `POST
+  /v1/import/chat`) and the days you talked over the past year become
+  touches, so "last talked" and the rhythm offers work from day one. Only the
+  dates are kept, never the messages. Group chats, and files whose dates
+  cannot settle day-versus-month order, are refused rather than guessed.
+  Re-importing either file adds nothing new.
 - **Erased while in flight.** A write that was still being processed when the
   same user's graph was cleared, restored or deleted answers `409` and saves
   nothing.

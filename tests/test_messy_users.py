@@ -28,7 +28,7 @@ from relation_os.extract import (ContactOut, EdgeOut, EntityOut, Extraction,
                                  FactOut, FactParticipantOut, GiftOut,
                                  find_window, normalize_extraction)
 from relation_os.server import create_app
-from tests.conftest import make_engine
+from tests.conftest import make_engine, v1_database
 
 
 def _client(tmp_path):
@@ -781,7 +781,15 @@ def _bot_on(c, monkeypatch):
             raise urllib.error.HTTPError(url, r.status_code, "x", {},
                                          io.BytesIO(r.content))
         return r.json()
+    def http_multipart(url, fields, files, headers=None):
+        path = url.split(":8321", 1)[1]
+        r = c.post(path, data=fields, files=files, headers=headers or {})
+        if r.status_code >= 400:
+            raise urllib.error.HTTPError(url, r.status_code, "x", {},
+                                         io.BytesIO(r.content))
+        return r.json()
     monkeypatch.setattr(tb, "_http", http)
+    monkeypatch.setattr(tb, "_http_multipart", http_multipart)
     bot = tb.Bot(Config(server=ServerConfig()))
     route = bot.route
     bot.route = lambda chat, msg: _text(route(chat, msg))  # noqa: E731
@@ -2570,6 +2578,458 @@ def test_the_follow_up_and_offer_reads_are_index_searches():
     due = e.claim_due(OPEN, now=_ts(2026, 4, 13, 9))
     e.con.set_trace_callback(None)
     assert {d["reason"] for d in due} >= {"followup", "suggest"}   # both reads ran
+    for sql in traced:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            continue
+        plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "SCAN" not in plan, (sql, plan)
+
+
+# ============ persona 14: the importer =========================================
+# Brings their life in from elsewhere — a calendar export, WhatsApp chats —
+# and groups people into circles. What used to go wrong (or could not be done):
+#   * a calendar or a chat history could not be brought in at all
+#   * a date the ENGINE parsed (a calendar's next meeting) was dropped as an
+#     unlicensed future date and then re-stamped with today
+#   * a rhythm had to be set person by person
+
+import json  # noqa: E402
+
+from relation_os import importer as imp_mod  # noqa: E402
+from relation_os.engine import MEETING_LEAD_S  # noqa: E402
+from relation_os.extract import (  # noqa: E402
+    RuleExtractor, synthetic_extraction, tag_transcript)
+
+
+def _edges(c, uid=7):
+    return sorted((e["a_name"], e["relation"], e["b_name"], e["status"])
+                  for e in _export_edges(c, uid))
+
+
+def _export_edges(c, uid=7):
+    dump = _export(c, uid)
+    names = {x["id"]: x["canonical_name"] for x in dump["entities"]}
+    return [{"a_name": names[e["entity_a"]], "b_name": names[e["entity_b"]],
+             "relation": e["relation"], "status": e["status"]}
+            for e in dump["edges"]]
+
+
+# ---- 4.1 circles ----
+
+def test_a_tag_is_a_note_that_puts_people_in_a_named_circle(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    r = c.post("/v1/circles/tag", json={"members": ["Arjun", " Meera ", "me"],
+                                        "circle": "College  friends"}, headers=h)
+    assert r.status_code == 200
+    assert {(e["a_name"], e["b_name"]) for e in r.json()["edges"]} == {
+        ("Arjun", "College friends"), ("Meera", "College friends"),
+        ("me", "College friends")}
+    c.post("/v1/circles/tag", json={"members": ["Arjun"], "circle": "college friends"},
+           headers=h)                                    # again: the same circle
+    kinds = {x["canonical_name"]: x["kind"] for x in _export(c)["entities"]}
+    assert kinds["College friends"] == "group" and len(kinds) == 4
+    assert [e for e in _edges(c) if e[0] == "Arjun"] == [
+        ("Arjun", "member_of", "College friends", "active")]
+
+
+@pytest.mark.parametrize("body", [
+    {"members": ["Arjun, Rao"], "circle": "x"}, {"members": [" "], "circle": "x"},
+    {"members": ["Arjun"], "circle": " "}, {"members": ["A=B"], "circle": "x"},
+    {"members": [], "circle": "x"}, {"members": ["A"] * 51, "circle": "x"}])
+def test_a_malformed_tag_is_refused(tmp_path, body):
+    c = _client(tmp_path)
+    assert c.post("/v1/circles/tag", json=body,
+                  headers={"X-User-Id": "telegram:7"}).status_code == 422
+
+
+def test_a_tag_naming_a_namesake_asks_and_the_answer_needs_no_model(
+        tmp_path, monkeypatch):
+    from relation_os import config as cfg_mod
+
+    class NoModelForTags(RuleExtractor):
+        def extract(self, transcript, note_ts, **kw):
+            assert not transcript.startswith("(tagged:"), "a tag reached the model"
+            return super().extract(transcript, note_ts)
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda cfg: NoModelForTags())
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: another Arjun; int: pens"},
+               headers=h).json()
+    c.post(f"/v1/references/{r['pending_references'][0]['id']}/select",
+           json={"candidate_id": None}, headers=h)
+    ask = c.post("/v1/circles/tag", json={"members": ["Arjun"], "circle": "gym"},
+                 headers=h).json()["pending_references"][0]
+    assert ask["reference"] == "Arjun" and len(ask["candidates"]) == 2
+    assert _edges(c) == []                                   # nothing written yet
+    pick = ask["candidates"][1]["id"]
+    done = c.post(f"/v1/references/{ask['id']}/select",
+                  json={"candidate_id": pick}, headers=h).json()
+    assert [(e["a_name"], e["b_name"]) for e in done["edges"]] == [("Arjun", "gym")]
+    dump = _export(c)
+    edge = next(e for e in dump["edges"] if e["relation"] == "member_of")
+    assert edge["entity_a"] == pick
+
+
+def test_a_tag_transcript_round_trips_to_its_extraction():
+    ext = synthetic_extraction(tag_transcript(["Arjun", "Meera"], "college"))
+    assert [(e.mention, e.kind) for e in ext.entities] == [
+        ("college", "group"), ("Arjun", "person"), ("Meera", "person")]
+    assert [(e.a, e.relation, e.b) for e in ext.edges] == [
+        ("Arjun", "member_of", "college"), ("Meera", "member_of", "college")]
+    assert synthetic_extraction("tagged: Arjun = college") is None
+
+
+def _circle(e, members, circle, every, set_on):
+    e.defer_or_ingest(tag_transcript(members, circle))
+    gid = e.con.execute("SELECT id FROM entity WHERE kind='group' AND "
+                        "canonical_name=?", (circle,)).fetchone()[0]
+    e.con.execute("UPDATE edge SET created_at=?", (set_on,))   # tagged that day
+    e.set_cadence(gid, every, now=set_on)
+    return gid
+
+
+def test_a_circle_rhythm_reaches_every_member():
+    e = _utc_engine()
+    for name in ("Arjun", "Meera", "Sahal"):
+        e.ingest(f"person: {name}; int: chess")
+    _circle(e, ["Arjun", "Meera"], "college", 60, _ts(2026, 1, 1))
+    e.set_cadence(_pid(e, "Meera"), 14, now=_ts(2026, 1, 1))     # her own is tighter
+    leads = sorted(d.lead for d in _reasons(e.due_items(now=_ts(2026, 3, 5)),
+                                            "overdue"))
+    assert leads == ["63 days and nothing logged with Arjun (you aim for every "
+                     "2 months with college)",
+                     "63 days and nothing logged with Meera (you aim for every "
+                     "2 weeks)"]                                  # Sahal: no rhythm
+
+
+def test_joining_a_circle_late_is_counted_from_the_day_you_joined():
+    e = _utc_engine()
+    e.ingest("person: Arjun; int: chess")
+    _circle(e, ["Arjun"], "college", 30, _ts(2026, 1, 1))
+    e.ingest("person: Meera; int: chess")
+    e.defer_or_ingest(tag_transcript(["Meera"], "college"))
+    e.con.execute("UPDATE edge SET created_at=? WHERE entity_a=?",
+                  (_ts(2026, 1, 25), _pid(e, "Meera")))
+    names = [d.entity for d in _reasons(e.due_items(now=_ts(2026, 2, 5)), "overdue")]
+    assert names == ["Arjun"]                                    # Meera: 11 days in
+
+
+def test_leaving_a_circle_ends_its_rhythm():
+    e = _utc_engine()
+    e.ingest("person: Arjun; int: chess")
+    _circle(e, ["Arjun"], "college", 30, _ts(2026, 1, 1))
+    assert [d.entity for d in _reasons(e.due_items(now=_ts(2026, 3, 1)),
+                                       "overdue")] == ["Arjun"]   # the control
+    e.con.execute("UPDATE edge SET status='stale'")
+    assert _reasons(e.due_items(now=_ts(2026, 3, 1)), "overdue") == []
+
+
+def test_a_rhythm_is_for_a_person_or_a_circle(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "org: Zoho; wrk: makes software"}, headers=h)
+    zoho = next(x["id"] for x in _export(c)["entities"] if x["kind"] == "org")
+    r = c.put(f"/v1/entities/{zoho}/cadence", json={"every_days": 30}, headers=h)
+    assert r.status_code == 422 and "person or a circle" in r.json()["detail"]
+
+
+def test_a_circle_member_is_never_offered_a_rhythm_of_their_own():
+    e = _reconnector()
+    offered = [d.entity for d in _reasons(e.due_items(now=_ts(2026, 4, 13, 9)),
+                                          "suggest")]
+    assert offered == ["Meera"]                                     # the control
+    _circle(e, ["Meera"], "college", 60, _ts(2026, 1, 1))
+    assert _reasons(e.due_items(now=_ts(2026, 4, 13, 9)), "suggest") == []
+
+
+def test_every_reaches_a_circle_through_the_bot(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    h = {"X-User-Id": "telegram:7"}
+    tagged = _text(bot.handle(70, "/tag Arjun, Meera = college", 7))
+    assert "college" in tagged
+    assert bot.handle(70, "/every college 2m", 7) == (
+        "🔁 I'll nudge you when it's been longer than 2 months")
+    gid = c.get("/v1/facts?person=college&kind=group", headers=h).json()["entity_id"]
+    assert c.get(f"/v1/facts?entity_id={gid}", headers=h).json()["every_days"] == 60
+    assert bot.handle(70, "/tag nobody", 7) == "usage: /tag <name>, <name> = <circle>"
+    assert c.get("/v1/facts?person=x&kind=planet", headers=h).status_code == 422
+
+
+# ---- 4.2 calendar ----
+
+def _ics(*events, owner="me@x.com"):
+    head = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + (
+        f"X-WR-CALNAME:{owner}\r\n" if owner else "")
+    return head + "".join(events) + "END:VCALENDAR\r\n"
+
+
+def _vevent(summary, start, *lines):
+    body = "".join(f"{ln}\r\n" for ln in lines)
+    return (f"BEGIN:VEVENT\r\nSUMMARY:{summary}\r\nDTSTART{start}\r\n{body}"
+            "END:VEVENT\r\n")
+
+
+_ARJUN = "ATTENDEE;CN=Arjun Rao;PARTSTAT=ACCEPTED:mailto:arjun@x.com"
+_ME = "ORGANIZER;CN=Me:mailto:me@x.com"
+
+
+def test_a_messy_calendar_export_parses_to_the_people_who_were_there():
+    text = _ics(
+        _vevent("Q3 planning\\, budget", ";TZID=Asia/Kolkata:20260415T170000",
+                _ME, 'ATTENDEE;CN="Rao: Arjun";PARTSTAT=ACCEPTED:mailto:Arjun@X.com',
+                "ATTENDEE;CN=Meera;PARTSTAT=DECLINED:mailto:meera@x.com",
+                "ATTENDEE;CN=Room 4;CUTYPE=ROOM:mailto:room@x.com",
+                "LOCATION:https://meet.google.com/abc-def",
+                "BEGIN:VALARM", "SUMMARY:ping", "END:VALARM"),
+        _vevent("Lunch", ":20260416", _ARJUN),                 # all-day
+        _vevent("Long\r\n  title", ":20260417T090000", _ARJUN),  # folded, floating
+        _vevent("Standup", ":20260401T040000Z", _ARJUN, "RRULE:FREQ=WEEKLY"),
+        _vevent("Arjun bday", ";VALUE=DATE:19900301", _ARJUN, "RRULE:FREQ=YEARLY"),
+        _vevent("Off", ":20260418T090000Z", _ARJUN, "STATUS:CANCELLED"),
+        _vevent("Dentist", ":20260419T090000Z", _ME),           # only me
+        _vevent("Ancient", ":20200101T090000Z", _ARJUN))
+    got = imp_mod.ics_events(text, UTC, dt.date(2026, 4, 20), 365, 90)
+    assert [(e["summary"], e["date"], e["time"], e["yearly"], e["online"],
+             [a["email"] or a["name"] for a in e["attendees"]])
+            for e in got["events"]] == [
+        ("Q3 planning, budget", "2026-04-15", "11:30", False, True, ["arjun@x.com"]),
+        ("Lunch", "2026-04-16", None, False, False, ["arjun@x.com"]),
+        ("Long title", "2026-04-17", "09:00", False, False, ["arjun@x.com"]),
+        ("Arjun bday", "1990-03-01", None, True, False, ["arjun@x.com"])]
+    assert got["skipped"] == {"cancelled": 1, "repeating": 1, "out of range": 1,
+                              "no one else": 1}
+    assert got["events"][0]["attendees"][0]["name"] == "Rao: Arjun"
+
+
+def test_a_calendar_import_files_meetings_under_the_people_in_them(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun Rao; contact: email arjun@x.com"},
+           headers=h)
+    d = lambda n: (dt.date.today() + dt.timedelta(days=n)).strftime("%Y%m%d")  # noqa: E731
+    text = _ics(
+        _vevent("Coffee", f":{d(-3)}T090000", _ME, _ARJUN,
+                "ATTENDEE;CN=Meera:mailto:meera@x.com"),
+        _vevent("Review", f":{d(3)}T090000", _ARJUN, "LOCATION:https://zoom.us/j/1"))
+    up = lambda: c.post("/v1/import/calendar", headers=h, files={  # noqa: E731
+        "file": ("work.ics", text.encode(), "text/calendar")}).json()
+    first = up()
+    assert (first["events"], [p["name"] for p in first["created"]],
+            [p["name"] for p in first["merged"]]) == (2, ["Meera"], ["Arjun Rao"])
+    facts = {f["text"]: f for f in _export(c)["facts"]}
+    assert (facts["Coffee"]["event_date"], facts["Coffee"]["interaction"]) == (
+        _day(-3), "met")
+    # the next meeting keeps ITS date (the engine parsed it) and is no touch yet
+    assert (facts["Review"]["event_date"], facts["Review"]["event_time"],
+            facts["Review"]["interaction"]) == (_day(3), "09:00", None)
+    meera = c.get("/v1/facts?person=Meera", headers=h).json()
+    assert [f["text"] for f in meera["facts"]] == ["Coffee"]       # a participant
+    assert meera["last_touch"]["date"] == _day(-3)
+    again = up()                                                   # the same file
+    assert again["events"] == 0 and again["skipped"]["already saved"] == 2
+    assert len(_export(c)["facts"]) == 2
+    people = [x["canonical_name"] for x in _export(c)["entities"]
+              if x["kind"] == "person"]
+    assert sorted(people) == ["Arjun Rao", "Meera"]                # nobody twice
+
+
+def test_a_meeting_is_briefed_half_an_hour_before_it_starts():
+    e = _utc_engine()
+    e.ingest("person: Arjun; hea: knee surgery")
+    e.ingest("person: Arjun; evt: Q3 review @2026-04-15 17:00 | with: Meera")
+    at = _ts(2026, 4, 15, 17)
+    assert _reasons(e.due_items(now=at - MEETING_LEAD_S - 60), "meeting") == []
+    item = _reasons(e.due_items(now=at - 25 * 60), "meeting")
+    assert [(i.lead, [f["text"] for f in i.facts]) for i in item] == [
+        ("Q3 review with Arjun, Meera at 17:00 — in 25 min",
+         ["Q3 review", "knee surgery"])]
+    assert _reasons(e.due_items(now=at + 60), "meeting") == []      # started
+    first = _reasons(_claim(e, at - 20 * 60, BriefingConfig(
+        hour=23, quiet_start=22, quiet_end=7).policy()), "meeting")
+    assert len(first) == 1                       # at its time, whatever the hour
+    e.ack_notifications(first[0]["ledger_ids"], now=at - 20 * 60)
+    assert _reasons(_claim(e, at - 10 * 60), "meeting") == []      # once
+
+
+@pytest.mark.parametrize("note", [
+    "person: Arjun; loop: call him @2026-04-15 17:00",            # a reminder's job
+    "person: me; evt: dentist @2026-04-15 17:00",                 # your own
+    "person: Arjun; evt: Q3 review @2026-04-15"])                 # no time
+def test_no_meeting_briefing_without_a_meeting(note):
+    e = _utc_engine()
+    e.ingest(note)
+    e.ingest("person: Meera; evt: lunch @2026-04-15 17:10")       # the control
+    assert [i.entity for i in _reasons(e.due_items(now=_ts(2026, 4, 15, 16, 45)),
+                                       "meeting")] == ["Meera"]
+
+
+def test_the_bot_imports_a_calendar_and_renders_a_meeting(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    text = _ics(_vevent("Coffee", f":{(dt.date.today() - dt.timedelta(days=2)).strftime('%Y%m%d')}T090000",
+                        _ARJUN, "RRULE:FREQ=DAILY") +
+                _vevent("Lunch", f":{(dt.date.today() - dt.timedelta(days=2)).strftime('%Y%m%d')}T130000",
+                        _ARJUN))
+    monkeypatch.setattr(type(bot), "_tg_file", lambda self, fid: text.encode())
+    out = bot.route(70, {"message_id": 1, "from": {"id": 7},
+                         "document": {"file_id": "f", "file_name": "cal.ics"}})
+    assert out == ("📅 imported cal.ics: 1 meeting(s) — 1 new people, 0 I "
+                   "already knew · skipped: 1 repeating")
+    from relation_os.telegram_bot import Bot
+    shown = Bot._render_due({"reason": "meeting", "entity_id": 1, "entity": "Arjun",
+                             "lead": "Q3 review with Arjun at 17:00 — in 25 min",
+                             "briefing": [{"text": "Q3 review", "is_loop": False,
+                                           "event_date": None, "event_time": None},
+                                          {"text": "knee surgery", "is_loop": False,
+                                           "event_date": None, "event_time": None}]})
+    assert (shown.text, shown.buttons) == (
+        "📅 Q3 review with Arjun at 17:00 — in 25 min\n• knee surgery", None)
+
+
+# ---- 4.3 WhatsApp chat history ----
+
+def _wa(*days_who, fmt="{d:%d/%m/%Y}, 21:15 - {who}: {msg}"):
+    return "\n".join(fmt.format(d=d, who=who, msg=msg) for d, who, msg in days_who)
+
+
+@pytest.mark.parametrize("text,days", [
+    ("15/04/2026, 21:15 - Messages and calls are end-to-end encrypted.\n"
+     "15/04/2026, 21:15 - Meera: hi: there\n16/04/2026, 08:01 - Me: yo\n"
+     "a second line of the same message", ["2026-04-15", "2026-04-16"]),
+    ("[15/04/2026, 21:15:03] Meera: hi\n‎[16/04/2026, 08:01:00] Me: <image>",
+     ["2026-04-15", "2026-04-16"]),
+    ("4/15/26, 9:15 PM - Meera: hi\n4/16/26, 9:15 AM - Me: hey",
+     ["2026-04-15", "2026-04-16"]),
+    ("15.04.26, 21:15 - Meera: hallo", ["2026-04-15"]),
+    ("03/03/2026, 10:00 - Meera: hi", ["2026-03-03"]),         # same either way
+])
+def test_whatsapp_exports_in_any_locale_give_the_days_talked(text, days):
+    assert imp_mod.whatsapp_days(text, "Meera")["days"] == days
+
+
+@pytest.mark.parametrize("text,partner,why", [
+    ("hello there\nno timestamps", "Meera", "isn't a WhatsApp chat export"),
+    ("15/04/2026, 21:15 - Meera: hi\n15/04/2026, 21:16 - Arjun: hey\n"
+     "15/04/2026, 21:17 - Me: yo", "Meera", "group chat"),
+    ("15/04/2026, 21:15 - Meera: hi", None, "can't tell who"),
+    ("03/04/2026, 21:15 - Meera: hi\n04/03/2026, 21:15 - Me: hi", "Meera",
+     "day from the month"),
+])
+def test_an_export_that_cannot_be_read_safely_is_refused(text, partner, why):
+    with pytest.raises(ValueError, match=why):
+        imp_mod.whatsapp_days(text, partner)
+
+
+@pytest.mark.parametrize("name,who", [
+    ("WhatsApp Chat with Meera.txt", "Meera"), ("WhatsApp Chat - Meera K.zip", "Meera K"),
+    ("WhatsApp-Chat mit Meera.txt", "Meera"), ("notes.txt", None)])
+def test_the_chat_partner_comes_from_whatsapps_file_name(name, who):
+    assert imp_mod.whatsapp_partner(name) == who
+
+
+def _chat_upload(c, text, name="WhatsApp Chat with Meera.txt", **form):
+    return c.post("/v1/import/chat", headers={"X-User-Id": "telegram:7"},
+                  data={k: str(v) for k, v in form.items()},
+                  files={"file": (name, text.encode(), "text/plain")})
+
+
+def test_a_chat_history_becomes_dated_touches_and_never_its_words(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    today = dt.date.today()
+    text = _wa(*[(today - dt.timedelta(days=k), "Meera" if k % 2 else "Me",
+                  "the secret plan") for k in (1, 1, 2, 13, 40, 400)])
+    r = _chat_upload(c, text).json()
+    assert (r["name"], r["days"], r["skipped"]) == (
+        "Meera", 4, {"already saved": 0, "out of range": 1})
+    assert _chat_upload(c, text).json()["days"] == 0            # nothing twice
+    card = c.get(f"/v1/facts?entity_id={r['entity_id']}", headers=h).json()
+    assert card["last_touch"] == {"date": _day(-1), "channel": "message",
+                                  "ago": "yesterday"}
+    assert "secret" not in json.dumps(_export(c))              # dates only
+
+
+def test_a_chat_with_a_namesake_asks_first_and_writes_nothing(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Meera; hea: knee"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: another Meera; int: chess"},
+               headers=h).json()
+    c.post(f"/v1/references/{r['pending_references'][0]['id']}/select",
+           json={"candidate_id": None}, headers=h)
+    text = _wa((dt.date.today() - dt.timedelta(days=2), "Meera", "hi"))
+    ask = _chat_upload(c, text).json()["ambiguous"]
+    assert len(ask["candidates"]) == 2
+    assert not any(f["interaction"] for f in _export(c)["facts"])
+    pick = ask["candidates"][0]["id"]
+    done = _chat_upload(c, text, entity_id=pick).json()
+    assert (done["entity_id"], done["days"]) == (pick, 1)
+    assert _chat_upload(c, text, entity_id=999999).status_code == 404
+
+
+def test_a_chat_with_an_unsaved_number_finds_the_contact_by_phone(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Meera; contact: phone +91 98450 12345"},
+           headers=h)
+    text = _wa((dt.date.today() - dt.timedelta(days=2), "+91 98450 12345", "hi"))
+    r = _chat_upload(c, text, name="WhatsApp Chat with +91 98450 12345.txt").json()
+    assert (r["name"], r["days"]) == ("Meera", 1)
+    stranger = _chat_upload(c, _wa((dt.date.today() - dt.timedelta(days=2),
+                                    "Kiran", "hi")),
+                            name="WhatsApp Chat with Kiran.txt").json()
+    assert stranger["name"] == "Kiran"                            # added as a contact
+
+
+def test_an_imported_history_powers_the_rhythm_offer_on_day_one(tmp_path):
+    c, h = _client(tmp_path), {"X-User-Id": "telegram:7"}
+    today = dt.date.today()
+    _chat_upload(c, _wa(*[(today - dt.timedelta(days=k), "Meera", "hi")
+                          for k in (2, 23, 44, 65)]))
+    offers = [d for d in c.get("/v1/due-briefings", headers=h).json()["due"]
+              if d["reason"] == "suggest"]
+    assert [(o["entity"], o["every_days"]) for o in offers] == [("Meera", 30)]
+
+
+def test_the_bot_imports_a_chat_and_asks_which_namesake(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    h = {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Meera; hea: knee"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: another Meera; int: chess"},
+               headers=h).json()
+    c.post(f"/v1/references/{r['pending_references'][0]['id']}/select",
+           json={"candidate_id": None}, headers=h)
+    text = _wa((dt.date.today() - dt.timedelta(days=2), "Meera", "hi"))
+    monkeypatch.setattr(type(bot), "_tg_file", lambda self, fid: text.encode())
+    doc = {"message_id": 1, "from": {"id": 7}, "document": {
+        "file_id": "f", "file_name": "WhatsApp Chat with Meera.txt"}}
+    ask = type(bot).route(bot, 70, doc)                        # keep the buttons
+    assert ask.text == "❓ Which Meera is this chat with?"
+    chip = ask.buttons[1][0]["callback_data"]
+    tap = {"id": "q", "data": chip, "from": {"id": 7},
+           "message": {"message_id": 2, "chat": {"id": 70}}}
+    assert bot.handle_callback(tap) == "💬 Meera: logged 1 day(s) you talked"
+    assert bot.handle_callback(tap).startswith("✋ that import isn't open")
+
+
+def test_the_v8_migration_indexes_circle_members(tmp_path):
+    from relation_os import db
+    path = str(tmp_path / "old.db")
+    v1_database(path)[0].close()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    plan = " ".join(r[3] for r in con.execute(
+        "EXPLAIN QUERY PLAN SELECT entity_a FROM edge WHERE tenant_id=1 "
+        "AND entity_b IN (2, 3) AND relation='member_of' AND status='active'"))
+    assert "edge_target" in plan and "SCAN" not in plan
+
+
+def test_the_circle_and_meeting_reads_are_index_searches():
+    e = _utc_engine()
+    e.ingest("person: Arjun; evt: Q3 review @2026-04-15 17:00 | with: Meera")
+    _circle(e, ["Arjun"], "college", 30, _ts(2026, 1, 1))
+    traced = []
+    e.con.set_trace_callback(traced.append)
+    due = e.claim_due(OPEN, now=_ts(2026, 4, 15, 16, 40))
+    e.con.set_trace_callback(None)
+    assert {d["reason"] for d in due} >= {"meeting", "overdue"}
     for sql in traced:
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
