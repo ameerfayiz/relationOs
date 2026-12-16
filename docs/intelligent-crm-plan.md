@@ -71,15 +71,19 @@ deployment, owned by the server process, on the user's machine or a hosted VM.
 
   A future UI is another HTTP client of the same API and the same image's
   `serve`, not a second engine.
-- Until `relation-os backup` exists (below), the documented backup is
-  stop-and-copy of the `/data` volume.
+- **Versioned schema, explicit upgrades, online backups (done).** The file
+  records its schema version.
+  - Migrations are numbered and atomic.
+  - Opening never migrates, and a newer file is refused.
+  - The server upgrades at startup after a backup; `relation-os migrate [--check]` does the same by hand.
+  - `relation-os backup` takes a consistent copy while the server runs.
 
 ### 0.2 Still to do before a public launch (~3–4 days, ops more than code)
 
 | Item | Why | How |
 |---|---|---|
 | **TLS + reverse proxy** | The Mini App needs HTTPS; the API must never be public by accident | Caddy (automatic certificates) on the VM; app server and bot on 127.0.0.1. Path allow-list: only the Mini App and its API routes are public. `/health`, `/export`, `/import/*`, `/clear` and `/tenants/*` stay internal. |
-| **Backups** | One file holds every user's graph | A `cli backup <out>` using `sqlite3.Connection.backup` (stdlib, online, consistent while the server runs — a reader, so invariant 5's sole-writer rule holds). Nightly cron, encrypted, copied off the VM, restore tested monthly. |
+| **Backup schedule** | One file holds every user's graph | `relation-os backup` exists (online, consistent, a reader). Still to do is the ops around it: a nightly cron, encrypted, copied off the VM, with a restore tested monthly. |
 | **Encryption at rest** | It's people's private lives | Encrypted VM disk (provider default) plus encrypted backups. SQLCipher would add a dependency (invariant 8) for little gain over disk encryption. |
 | **Rate limiting, upload caps** | Today only the bot can call the API; the Mini App makes routes publicly callable | At the proxy: per-IP request rate, and a body cap of 20 MB, matching Telegram's own bot download limit. |
 | **`/health` content** | It returns the tenant count, which is business data | Keep it internal (proxy allow-list) or reduce it to `{"ok": true}`. |

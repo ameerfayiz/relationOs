@@ -85,6 +85,28 @@ commands work on the local `cli` tenant of the configured database; Telegram
 users' graphs are reached through the API, which is the only process that
 writes the file while it runs.
 
+## Backups and upgrades
+
+```bash
+relation-os backup               # consistent copy -> <db dir>/backups/, safe while serving
+relation-os backup /mnt/offsite  # or into any directory (or an exact file path)
+relation-os migrate --check      # what an upgrade would change; exit 1 if anything is pending
+relation-os migrate              # back up, then upgrade the schema (server stopped)
+```
+
+The database records its schema version. After installing a new release,
+either run `relation-os migrate` with the server stopped, or just start the
+server: it upgrades at startup, after writing a backup to `backups/`. Nothing
+else ever changes the schema — the CLI and other readers refuse an outdated
+file instead of migrating it, and every program refuses a file written by a
+*newer* release (to downgrade, restore the backup taken before the upgrade).
+
+Backups use SQLite's online backup API, so they are consistent snapshots even
+while the server writes — unlike `cp` of a live database, which can miss what
+is still in the `-wal` file. Each one is a single private (mode 600) file,
+integrity-checked before it is kept. Photos (`db.media_dir`) are files, not
+part of the database: copy that directory too.
+
 ## Deploy with Docker
 
 One image runs every program: `serve` (default) and `bot`, plus any CLI
@@ -112,9 +134,12 @@ rebuild; uid 0 is refused — the service never runs as root).
 - **Exposing the API** (a web UI, a reverse proxy on the host): uncomment
   `ports: ["127.0.0.1:8321:8321"]` and terminate TLS in the proxy — the
   internal token must never cross a network in plain HTTP.
-- **Backups:** a consistent copy is taken with the server stopped:
-  `docker compose stop && docker compose cp server:/data ./backup-$(date +%F) && docker compose start`.
+- **Backups** while it runs, into the volume, then off the host:
+  `docker compose exec server relation-os --config /config/config.yaml backup`
+  and `docker compose cp server:/data/backups ./backups` (photos: `server:/data/media`).
   Each user can also `/export` their own graph from the bot.
+- **Upgrades:** rebuild the image and `docker compose up -d`; the server
+  migrates the schema at startup after a backup to `/data/backups/`.
 
 ## Architecture: one engine, many clients
 

@@ -218,8 +218,9 @@ def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
     """alias.phonetic_key was the first-token metaphone blocking key; alias_token
     .key replaced it per-token and nothing read the column afterwards. A NOT NULL
     column beside an index named alias_phon reads like the blocking key it is
-    not, so connect() drops both — index first, or SQLite refuses the column."""
-    import sqlite3
+    not, so adopting a pre-versioning file (migration 1) drops both — index
+    first, or SQLite refuses the column."""
+    import pytest
     from relation_os import db
 
     path = str(tmp_path / "old.db")
@@ -228,10 +229,13 @@ def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
     er.create_entity(con, "Ma Clg Keerthana", tenant_id=tid)
     con.execute("ALTER TABLE alias ADD COLUMN phonetic_key TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE INDEX alias_phon ON alias(phonetic_key)")
+    con.execute("PRAGMA user_version=0")            # as written before versioning
     con.commit()
     con.close()
 
-    con = db.connect(path)                          # connect() migrates
+    with pytest.raises(db.SchemaError, match="relation-os migrate"):
+        db.connect(path)                            # opening never migrates
+    con = db.connect(path, upgrade=True)
     assert "phonetic_key" not in {r["name"] for r in
                                   con.execute("PRAGMA table_info(alias)")}
     assert "alias_phon" not in {r[0] for r in con.execute(

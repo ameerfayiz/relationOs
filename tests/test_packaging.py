@@ -165,7 +165,7 @@ def test_open_store_brings_vectors_into_the_configured_space(tmp_path):
     """The one composition of connect + embedder reconcile (invariant 6) that
     server and CLI share."""
     cfg = cfg_mod.Config(db_path=str(tmp_path / "g.db"))
-    con, embedder, n = cfg_mod.open_store(cfg)
+    con, embedder, n, _ = cfg_mod.open_store(cfg)
     assert isinstance(embedder, HashEmbedder) and n == 0
     assert db.get_meta(con, "embedder") == embedder.tag
     assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 5000

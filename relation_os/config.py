@@ -262,19 +262,24 @@ class Store(NamedTuple):
     con: sqlite3.Connection
     embedder: object
     reembedded: int
+    upgrade: object = None          # db.Upgrade when `upgrade=True` was asked
 
 
-def open_store(cfg: Config, *, check_same_thread: bool = True) -> Store:
-    """The one way an entry point opens the graph: connect, wait (not fail) on
-    a briefly locked file, and bring the stored vectors into the configured
-    embedder's space (invariant 6) before anything reads or writes them. Server
-    and CLI both come through here, so neither can write vectors from a
-    different space into a shared file."""
+def open_store(cfg: Config, *, check_same_thread: bool = True,
+               upgrade: bool = False) -> Store:
+    """The one way an entry point opens the graph: bring an older schema up to
+    date when asked (`upgrade`: backup first — the server does this at startup),
+    connect, wait (not fail) on a briefly locked file, and bring the stored
+    vectors into the configured embedder's space (invariant 6) before anything
+    reads or writes them. Server and CLI both come through here, so neither can
+    write vectors from a different space into a shared file. Without
+    `upgrade`, an outdated file is refused (`db.SchemaError`), never migrated."""
     from . import db, embed
+    up = db.upgrade_file(cfg.db_path) if upgrade else None
     con = db.connect(cfg.db_path, check_same_thread=check_same_thread)
     con.execute("PRAGMA busy_timeout=5000")
     embedder = build_embedder(cfg)
-    return Store(con, embedder, embed.reconcile_embedder(con, embedder))
+    return Store(con, embedder, embed.reconcile_embedder(con, embedder), up)
 
 
 def build_extractor(cfg: Config):

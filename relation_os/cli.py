@@ -4,6 +4,8 @@
   relation-os serve       [--config PATH]   # HTTP API (needs relation-os[server])
   relation-os bot         [--config PATH]   # Telegram bot (talks to the API)
   relation-os calibrate   [--config PATH]   # propose correction thresholds
+  relation-os migrate     [--check]         # back up, then upgrade the schema
+  relation-os backup      [DEST]            # consistent copy, safe while serving
 
   relation-os note  "person: Arjun; int: fountain pens"   # grammar-mode ingest
   relation-os ask   "what does arjun like"
@@ -18,7 +20,9 @@ Every command takes --config PATH (default ./config.yaml, else built-in
 defaults). The graph commands work on their own 'cli' tenant in the configured
 database; Telegram users' graphs are reached through the API, never here — the
 server is the sole writer of a database it serves (invariant 5).
-`python -m relation_os ...` is the same command.
+`migrate` and `backup` work on the whole file: `migrate` while the server is
+stopped (or just restart the server — it upgrades at startup, after a backup),
+`backup` at any time. `python -m relation_os ...` is the same command.
 """
 from __future__ import annotations
 
@@ -199,6 +203,48 @@ def _init_config(args: list[str]) -> int:
     return 0
 
 
+def _migrate(cfg: cfg_mod.Config, args: list[str]) -> int:
+    """`migrate --check`: report, exit 1 if steps are pending (for deploy
+    scripts). `migrate`: back up, then apply them (db.upgrade_file — the same
+    path the server takes at startup)."""
+    st = db.inspect(cfg.db_path)
+    print(f"database: {cfg.db_path}")
+    if not st.exists:
+        print(f"no database yet — it is created at schema v{db.SCHEMA_VERSION} "
+              f"on first use")
+        return 0
+    print(f"schema:   v{st.version} (this relation-os: v{db.SCHEMA_VERSION})")
+    if st.current:
+        print("up to date")
+        return 0
+    for m in st.pending:
+        print(f"  pending v{m.version}: {m.name}")
+    if "--check" in args:
+        return 1
+    up = db.upgrade_file(cfg.db_path)
+    print(f"backup:   {up.backup_path}")
+    print(f"migrated: v{up.from_version} -> v{up.to_version}")
+    return 0
+
+
+def _backup(cfg: cfg_mod.Config, args: list[str]) -> int:
+    """`backup [DEST]`: DEST a file, or a directory to write a stamped file
+    into; default <db dir>/backups/. The photos in db.media_dir are files, not
+    part of the database: copy that directory too."""
+    dest = args[0] if args else db.backup_path(cfg.db_path)
+    if os.path.isdir(dest):
+        dest = db.backup_path(cfg.db_path, backup_dir=dest)
+    b = db.backup(cfg.db_path, dest)
+    print(f"backed up {cfg.db_path} -> {b.path} "
+          f"(schema v{b.version}, {b.size} bytes, integrity ok)")
+    print(f"photos are files, not in the database: also copy {cfg.media_dir}/")
+    return 0
+
+
+# Whole-file storage commands: no tenant, no embedder, and they must work on a
+# file of ANY schema version — so they never go through open_store.
+_STORE_COMMANDS = {"migrate": _migrate, "backup": _backup}
+
 # Commands that run a whole program (module, the pip extra its third-party
 # imports come from or None); each program owns its own config handling.
 _PROGRAMS = {"serve": ("server", "server"), "bot": ("telegram_bot", None),
@@ -229,13 +275,21 @@ def main(argv: list[str] | None = None) -> int:
                              f"(missing module {e.name!r}): "
                              f"pip install 'relation-os[{extra}]'") from None
         return program.main(["--config", path] if path else [])
-    if cmd not in _GRAPH_COMMANDS:            # before opening (creating) a DB
-        print(f"unknown command: {cmd}\n{__doc__}")
+    if cmd not in _GRAPH_COMMANDS and cmd not in _STORE_COMMANDS:
+        print(f"unknown command: {cmd}\n{__doc__}")   # before opening (creating) a DB
         return 1
-    # Grammar-mode graph commands: the configured database and embedder
-    # (open_store reconciles the vector space), the deterministic extractor.
     cfg = cfg_mod.load_for_cli(path)
-    con, embedder, _ = cfg_mod.open_store(cfg)
+    try:
+        if cmd in _STORE_COMMANDS:
+            return _STORE_COMMANDS[cmd](cfg, rest)
+        # Grammar-mode graph commands: the configured database and embedder
+        # (open_store reconciles the vector space), the deterministic extractor.
+        # An outdated schema is refused here, never migrated (only `migrate`
+        # and the server upgrade a file).
+        store = cfg_mod.open_store(cfg)
+    except (db.SchemaError, OSError, ValueError) as exc:
+        raise SystemExit(f"{cmd}: {exc}") from None
+    con, embedder = store.con, store.embedder
     tid = db.ensure_tenant(con, "cli")
     eng = Engine(con, RuleExtractor(), tid, embedder=embedder)
     arg = " ".join(rest)

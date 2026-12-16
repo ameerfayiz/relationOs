@@ -159,7 +159,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     # Space identity: re-embed every fact if the configured embedder differs from
     # what produced the stored vectors. Runs once at startup, before serving — a
     # mismatched store must never be queried (Phase 2). No-op when tags match.
-    con, embedder, n_reembedded = cfg_mod.open_store(cfg, check_same_thread=False)
+    # The server is the one process that upgrades the schema: at startup, after
+    # a backup, before serving anything (db.upgrade_file).
+    store = cfg_mod.open_store(cfg, check_same_thread=False, upgrade=True)
+    con, embedder, n_reembedded = store.con, store.embedder, store.reembedded
     extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
@@ -184,6 +187,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         _h.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
         logger.addHandler(_h)
     logger.setLevel(logging.INFO)
+    if store.upgrade and store.upgrade.applied:
+        up = store.upgrade
+        logger.info("database schema v%d -> v%d (%s); backup before upgrade: %s",
+                    up.from_version, up.to_version, "; ".join(up.applied),
+                    up.backup_path)
     if n_reembedded:
         logger.info("re-embedded %d fact vectors into %s space",
                     n_reembedded, embedder.tag)
@@ -996,7 +1004,11 @@ def main(argv: list[str] | None = None) -> int:
     problem = cfg.server.startup_error()
     if problem:                  # fail closed: never serve an open API by default
         raise SystemExit(f"refusing to start: {problem}")
-    uvicorn.run(create_app(cfg), host=cfg.server.host, port=cfg.server.port)
+    try:
+        app = create_app(cfg)
+    except (db.SchemaError, OSError) as exc:  # newer/legacy schema, unreadable file
+        raise SystemExit(f"database error: {exc}") from None
+    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
     return 0
 
 

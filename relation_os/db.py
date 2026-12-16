@@ -14,6 +14,8 @@ import os
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
 
 EMBED_DIM = 256
 # Row status vocabularies (schema comments: fact active|resolved|stale, edge
@@ -27,10 +29,12 @@ EDGE_STATUSES = ("active", "stale")
 # default "cli" (or first Telegram) namespace. Later tenants get an auto id.
 DEFAULT_SELF_ID = 0
 
+# The v1 BASELINE schema: what migration 1 creates. Released schema is never
+# edited in place — a change is a new numbered step at the end of `MIGRATIONS`
+# (below), so every database, whichever release created it, reaches the same
+# shape by the same path. Pinned by checksum in tests/test_migrations.py.
+# Connection settings (WAL, foreign keys) are not schema: `_open` applies them.
 SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=ON;
-
 -- One row per Telegram sender (or 'cli'). Auto-provisioned on first use.
 CREATE TABLE IF NOT EXISTS tenant(
   id INTEGER PRIMARY KEY,
@@ -284,11 +288,14 @@ class Entity:
     importance: float
 
 
-# Additive column migrations for DBs created before the column existed.
-# CREATE TABLE IF NOT EXISTS is a no-op on an existing table, so new columns
-# must be ALTERed in. Append-only: never drop or rewrite.
-# tenant_id is NOT migrated here — a pre-tenant DB must be deleted (reset_db).
-MIGRATIONS = [
+# ---- adopting databases created before schema versioning --------------------
+# Before versioning, every connect() inferred what to fix from the file's state:
+# a column ALTERed in when absent, one dropped while present, the person ->
+# entity rename. Those fixes are FROZEN here as part of migration 1, which is
+# how an unversioned (user_version 0) file reaches the baseline. Nothing new is
+# ever added to these lists — a schema change is a numbered migration.
+# tenant_id is NOT migrated — a pre-tenant DB must be deleted (reset_db).
+PREVERSION_ADD_COLUMNS = [
     ("fact", "event_time", "ALTER TABLE fact ADD COLUMN event_time TEXT"),
     ("entity", "kind",
      "ALTER TABLE entity ADD COLUMN kind TEXT NOT NULL DEFAULT 'person'"),
@@ -332,7 +339,7 @@ MIGRATIONS = [
 # the blocking key it stopped being, which is how the label bug gets wired back
 # in. Phonetics live entirely in er.token_key now.
 # SQLite refuses DROP COLUMN while an index covers it, so order matters (>=3.35).
-DROP_MIGRATIONS = [
+PREVERSION_DROP_COLUMNS = [
     ("alias", "phonetic_key", (
         "DROP INDEX IF EXISTS alias_phon",
         "ALTER TABLE alias DROP COLUMN phonetic_key",
@@ -346,17 +353,16 @@ LEGACY_ERROR = (
 )
 
 
-def migrate(con: sqlite3.Connection) -> None:
-    for table, column, ddl in MIGRATIONS:
+def _adopt_preversion_columns(con: sqlite3.Connection) -> None:
+    for table, column, ddl in PREVERSION_ADD_COLUMNS:
         cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
         if column not in cols:
             con.execute(ddl)
-    for table, column, ddls in DROP_MIGRATIONS:
+    for table, column, ddls in PREVERSION_DROP_COLUMNS:
         cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
         if column in cols:
             for ddl in ddls:
                 con.execute(ddl)
-    con.commit()
 
 
 # Back-compat alias: the first tenant's SELF is usually id 0. Prefer
@@ -414,7 +420,6 @@ def _rename_person_to_entity(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE {table} RENAME COLUMN {old} TO {new}")
     for index in _ENTITY_INDEX_RENAMES:
         con.execute(f"DROP INDEX IF EXISTS {index}")
-    con.commit()
 
 
 def reset_db(path: str, media_dir: str | None = None) -> None:
@@ -436,17 +441,266 @@ def reset_db(path: str, media_dir: str | None = None) -> None:
                 os.rmdir(os.path.join(root, name))
 
 
-def connect(path: str = ":memory:", check_same_thread: bool = True) -> sqlite3.Connection:
+# ---- schema versioning --------------------------------------------------------
+# The file records its own schema version in SQLite's header (`PRAGMA
+# user_version`, the convention Android Room and browsers use). Migrations are
+# ordered, numbered and never edited once released; each runs in its own
+# transaction together with its version bump, so a failed step leaves the file
+# at the previous version, untouched. Opening a database never migrates it:
+# only `migrate` does — reached through `upgrade_file`, which backs up first
+# (the server at startup, `relation-os migrate` by hand). A brand-new file is
+# the exception: it has nothing to lose, so `connect` creates it at the latest
+# version.
+
+class SchemaError(RuntimeError):
+    """The file's schema does not match this code: opening it anyway would read
+    or write the wrong shape. The message says what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    apply: Callable[[sqlite3.Connection], None]     # runs inside a transaction
+
+
+def _statements(script: str) -> list[str]:
+    """Split a SQL script into statements (a trigger body's inner `;` included),
+    so a migration runs statement by statement inside ONE transaction —
+    executescript() would commit it first."""
+    out, buf = [], ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            out.append(buf.strip())
+            buf = ""
+    rest = [l for l in buf.splitlines() if l.strip() and not l.strip().startswith("--")]
+    if rest:
+        raise ValueError(f"incomplete SQL statement: {buf.strip()[:80]}")
+    return out
+
+
+def _v1_baseline(con: sqlite3.Connection) -> None:
+    """Create the baseline schema — or adopt a file created before versioning,
+    applying the state-detected fixes connect() used to run on every open."""
+    if _is_legacy_db(con):
+        raise SchemaError(LEGACY_ERROR)
+    _rename_person_to_entity(con)          # before SCHEMA: see its comment
+    for stmt in _statements(SCHEMA):       # IF NOT EXISTS: no-op on present tables
+        con.execute(stmt)
+    _adopt_preversion_columns(con)
+
+
+# Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
+# a released step is never edited, renumbered or removed.
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, "baseline schema (adopts pre-versioning databases)", _v1_baseline),
+)
+SCHEMA_VERSION = MIGRATIONS[-1].version
+
+
+def schema_version(con: sqlite3.Connection) -> int:
+    return con.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _has_tables(con: sqlite3.Connection) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' "
+                       "LIMIT 1").fetchone() is not None
+
+
+def _newer_error(version: int) -> SchemaError:
+    return SchemaError(
+        f"the database is at schema v{version}, newer than this relation-os "
+        f"(v{SCHEMA_VERSION}); upgrade relation-os, or restore the backup taken "
+        f"before the upgrade")
+
+
+def pending_migrations(con: sqlite3.Connection) -> tuple[Migration, ...]:
+    """Steps this file still needs; refuses a file from a newer release."""
+    v = schema_version(con)
+    if v > SCHEMA_VERSION:
+        raise _newer_error(v)
+    return tuple(m for m in MIGRATIONS if m.version > v)
+
+
+def migrate(con: sqlite3.Connection) -> list[Migration]:
+    """Apply every pending step in order, each atomically with its version
+    bump. Re-reads the version under the write lock, so two processes racing
+    to create or upgrade one file apply each step once."""
+    applied = []
+    for m in MIGRATIONS:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            v = schema_version(con)
+            if v > SCHEMA_VERSION:
+                raise _newer_error(v)
+            if m.version <= v:
+                con.rollback()
+                continue
+            m.apply(con)
+            con.execute(f"PRAGMA user_version={int(m.version)}")
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        applied.append(m)
+    return applied
+
+
+def _open(path: str, check_same_thread: bool = True) -> sqlite3.Connection:
+    """A connection with the per-connection settings and nothing else."""
     con = sqlite3.connect(path, check_same_thread=check_same_thread)
     con.row_factory = sqlite3.Row
-    if _is_legacy_db(con):
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("PRAGMA journal_mode=WAL")      # persistent; a no-op once set
+    return con
+
+
+def connect(path: str = ":memory:", check_same_thread: bool = True, *,
+            upgrade: bool = False) -> sqlite3.Connection:
+    """Open the graph. A new (empty) file is created at the latest schema; a
+    current one opens with NO DDL at all; an older one is refused unless
+    `upgrade` — prefer `upgrade_file`, which backs it up first."""
+    con = _open(path, check_same_thread)
+    try:
+        if _is_legacy_db(con):
+            raise SchemaError(LEGACY_ERROR)
+        pending = pending_migrations(con)
+        if pending:
+            if _has_tables(con) and not upgrade:
+                raise SchemaError(
+                    f"{path} is at schema v{schema_version(con)}; this relation-os "
+                    f"needs v{SCHEMA_VERSION}. Run `relation-os migrate` (it backs "
+                    f"the file up first), or start the server, which does the same")
+            migrate(con)
+    except BaseException:
         con.close()
-        raise RuntimeError(LEGACY_ERROR)
-    _rename_person_to_entity(con)
-    con.executescript(SCHEMA)
-    migrate(con)
+        raise
     # SELF is NOT seeded here — ensure_tenant() creates one SELF per tenant.
     return con
+
+
+@dataclass(frozen=True)
+class SchemaStatus:
+    path: str
+    exists: bool                 # the file holds a schema (any version)
+    version: int
+    pending: tuple[Migration, ...]
+
+    @property
+    def current(self) -> bool:
+        return not self.pending
+
+
+def _is_file_db(path: str) -> bool:
+    return bool(path) and path != ":memory:" and not path.startswith("file:")
+
+
+def _open_readonly(path: str) -> sqlite3.Connection:
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def inspect(path: str) -> SchemaStatus:
+    """Where a database file stands, read-only: nothing is created or changed."""
+    if not _is_file_db(path) or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return SchemaStatus(path, False, 0, MIGRATIONS)
+    con = _open_readonly(path)
+    try:
+        if _is_legacy_db(con):
+            raise SchemaError(LEGACY_ERROR)
+        exists = _has_tables(con)
+        version = schema_version(con)
+        pending = pending_migrations(con) if exists or version else MIGRATIONS
+    finally:
+        con.close()
+    return SchemaStatus(path, exists, version, pending)
+
+
+@dataclass(frozen=True)
+class Upgrade:
+    from_version: int
+    to_version: int
+    applied: tuple[str, ...]
+    backup_path: str | None
+
+
+def upgrade_file(path: str, backup_dir: str | None = None) -> Upgrade:
+    """THE upgrade path (server startup and `relation-os migrate`): back the
+    file up, then migrate it. A current file is untouched and gets no backup;
+    a new one has nothing to back up and is created by `connect`."""
+    st = inspect(path)
+    if st.current or not st.exists:
+        return Upgrade(st.version, st.version, (), None)
+    saved = backup(path, backup_path(path, f"pre-v{SCHEMA_VERSION}", backup_dir))
+    con = _open(path)
+    try:
+        applied = migrate(con)
+        to = schema_version(con)
+    finally:
+        con.close()
+    return Upgrade(st.version, to, tuple(f"v{m.version} {m.name}" for m in applied),
+                   saved.path)
+
+
+# ---- backup -------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Backup:
+    path: str
+    version: int
+    size: int
+
+
+def backup_path(db_path: str, tag: str = "", backup_dir: str | None = None) -> str:
+    """`<db dir>/backups/<db name>-<UTC stamp>[-tag].db` unless told otherwise."""
+    folder = backup_dir or os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                        "backups")
+    stem = Path(db_path).stem
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    return os.path.join(folder, f"{stem}-{stamp}{'-' + tag if tag else ''}.db")
+
+
+def backup(src_path: str, dest_path: str) -> Backup:
+    """A consistent copy of a live database, safe while the server writes.
+
+    SQLite's online backup API copies every page in ONE step under a single
+    read transaction, so the copy is a snapshot of committed data — not the
+    torn file a plain `cp` of a WAL database can produce. The source is opened
+    read-only (a reader, never a second writer — invariant 5) and at any schema
+    version, which is the point: it runs before a migration. The copy is one
+    self-contained file (rollback journal, no -wal/-shm), private (0600),
+    integrity-checked, and written under a temporary name, so a failed backup
+    never looks like a good one."""
+    if not _is_file_db(src_path):
+        raise ValueError(f"cannot back up {src_path!r}: not a database file")
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"no database at {src_path}")
+    if os.path.exists(dest_path):
+        raise FileExistsError(f"{dest_path} exists — choose another destination")
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), mode=0o700, exist_ok=True)
+    partial = dest_path + ".partial"
+    os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        src = _open_readonly(src_path)
+        dst = sqlite3.connect(partial)
+        try:
+            src.backup(dst)                            # pages=-1: one step
+            dst.execute("PRAGMA journal_mode=DELETE")
+            check = dst.execute("PRAGMA quick_check").fetchone()[0]
+            version = schema_version(dst)
+        finally:
+            dst.close()
+            src.close()
+        if check != "ok":
+            raise SchemaError(f"backup failed its integrity check: {check}")
+        os.replace(partial, dest_path)
+    except BaseException:
+        if os.path.exists(partial):
+            os.remove(partial)
+        raise
+    return Backup(dest_path, version, os.path.getsize(dest_path))
 
 
 def ensure_tenant(con: sqlite3.Connection, telegram_user_id: str | int) -> int:
