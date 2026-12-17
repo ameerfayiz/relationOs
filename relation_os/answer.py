@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import random
 import re
 from dataclasses import dataclass
 
@@ -605,6 +606,108 @@ class Opener:
                  for ln in _THINK.sub("", raw or "").splitlines()]
         line = next((ln for ln in lines if ln and not ln.startswith("```")), "")
         return line[:OPENER_MAX_CHARS] or None
+
+
+# ---------------- small talk that teaches (one tip a reply) ----------------
+
+@dataclass(frozen=True)
+class Lesson:
+    """One thing a small-talk reply teaches. `text` is the tip itself (also
+    the reply when no model phrases it); `must` is the part a phrased reply
+    has to keep verbatim — the command or example the user will copy. A
+    `when` lesson is a feature this user has not met yet; the rest are the
+    general pool. `{person}` is someone the user actually knows."""
+    key: str
+    text: str
+    must: str
+    when: object = None              # state -> bool; None = always eligible
+
+
+SMALL_TALK_LESSONS = (
+    Lesson("first_person", 'Tell me about someone you know, like "Arjun is my '
+           'college friend, he works at Zoho" — I\'ll remember it for you.',
+           "Arjun is my college friend", lambda st: not st["has_people"]),
+    Lesson("touch", 'When you talk to someone, just tell me — "called {person} '
+           'today" — and I\'ll keep track of when you last spoke.',
+           "called {person} today",
+           lambda st: st["has_people"] and not st["has_touch"]),
+    Lesson("rhythm", 'Want a nudge to stay in touch? Send "/every {person} 1m" '
+           'and I\'ll remind you when a month goes by.', "/every {person} 1m",
+           lambda st: st["has_people"] and not st["has_rhythm"]),
+    Lesson("review", 'I have {questions} about who you meant '
+           '— tap the "Which …?" buttons, or open Review in the app.', "Review",
+           lambda st: st["open_questions"] > 0),
+    Lesson("ask", 'Ask me anything you told me, like "what do I know about '
+           '{person}?"', "what do I know about {person}"),
+    Lesson("brief", 'Before you meet someone, send "/brief {person}" for the '
+           'three things worth remembering.', "/brief {person}"),
+    Lesson("remind", 'I do reminders too: "remind me to call {person} tomorrow '
+           'at 6pm".', "remind me to call {person}"),
+    Lesson("correct", 'Got something wrong? Just say "actually, {person} moved '
+           'to Kochi" and I\'ll fix it.', "actually"),
+    Lesson("import", "Send me a contacts file (.vcf or .csv) or a calendar "
+           "(.ics) and I'll bring those people in.", ".vcf"),
+    Lesson("me", 'Curious what I know about you? Send "/me".', "/me"),
+    Lesson("tag", 'Group people into circles: "/tag {person}, Meera = college", '
+           'then "/every college 2m" keeps the whole group in touch.', "/tag"),
+)
+SMALL_TALK_EXAMPLE_PERSON = "Arjun"    # before the user has told me about anyone
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
+def pick_lesson(state: dict, rng=random) -> tuple[Lesson, str, str]:
+    """(lesson, tip, must) for one small-talk reply — deterministic in WHAT
+    may be taught, random in which: a feature the user has not met yet comes
+    first (onboarding), else any lesson of the pool. Pure: the state was read
+    under the lock, this runs anywhere."""
+    gaps = [ls for ls in SMALL_TALK_LESSONS if ls.when and ls.when(state)]
+    pool = gaps or [ls for ls in SMALL_TALK_LESSONS if ls.when is None]
+    lesson = rng.choice(pool)
+    fill = {"person": state.get("person") or SMALL_TALK_EXAMPLE_PERSON,
+            "questions": _count(state.get("open_questions", 0), "quick question")}
+    return lesson, lesson.text.format(**fill), lesson.must.format(**fill)
+
+
+SMALL_TALK_PROMPT = """You are relationOs, the user's relationship notebook in a Telegram chat: they tell you about the people in their life, and you remember, remind and answer. They just sent small talk: "{text}"
+{who}Reply in their language and tone, in at most two short friendly sentences, then teach this one tip in your own words, keeping every quoted command or example exactly as written: {tip}
+Say nothing else about them or their people: you were told only this. No markdown, no lists."""
+SMALL_TALK_MAX_TOKENS = 160
+SMALL_TALK_MAX_CHARS = 500
+
+
+class SmallTalk:
+    """Phrases a friendly reply to small talk that teaches one relationOs
+    feature. Who/what is deterministic (`pick_lesson` over
+    `Engine.small_talk_state`); the model only phrases, and code checks that
+    the phrasing kept the lesson's command or example (`must`) — a reply that
+    lost it gets the tip appended verbatim, so a lesson is never dropped.
+
+    Cost: one completion (~250 tokens in, ≤SMALL_TALK_MAX_TOKENS out) per
+    small-talk message; on unless `chat.small_talk` is false. Called by the
+    server OUTSIDE the DB lock (invariant 16). Any provider error is None."""
+
+    def __init__(self, client: LLMClient):
+        self.client = client
+
+    def __call__(self, text: str, state: dict, tip: str, must: str) -> str | None:
+        who = f"Their name is {state['name']}. " if state.get("name") else ""
+        prompt = SMALL_TALK_PROMPT.format(text=text[:300], who=who, tip=tip)
+        try:
+            raw = self.client.complete(prompt, max_tokens=SMALL_TALK_MAX_TOKENS,
+                                       temperature=0.2)
+        except Exception:                       # a nicety, never a failure
+            return None
+        reply = " ".join(ln.strip() for ln in _THINK.sub("", raw or "").splitlines()
+                         if ln.strip() and not ln.strip().startswith("```"))
+        reply = reply.strip('"“” ')[:SMALL_TALK_MAX_CHARS]
+        if not reply:
+            return None
+        if must.casefold() not in reply.casefold():
+            reply += "\n\n" + tip             # the lesson survives a sloppy phrasing
+        return reply
 
 
 # ---------------- the note-taker's profile summary (opt-in) ----------------

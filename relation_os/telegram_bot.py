@@ -152,6 +152,32 @@ _HELP_TEXT = (
     "/timezone <IANA> - set your timezone (e.g. Asia/Kolkata)"
 )
 
+# Every command's usage line IS its /help line: one source, so a command can
+# never be answered with a usage the help does not show. A `<...>` right after
+# the name is a required argument; `[...]` is optional.
+_ALIASES = {"/start": "/help", "/graphs": "/graph"}
+_USAGE = {line.split()[0]: line for line in _HELP_TEXT.splitlines()
+          if line.startswith("/")}
+
+
+def _parse_command(text: str) -> tuple[str, str] | None:
+    """('/brief', 'disha') for a slash command, None for plain text. Telegram
+    appends '@<botname>' to a command tapped in a group; it names the bot,
+    not the command."""
+    if not text.startswith("/"):
+        return None
+    head, _, arg = text.strip().partition(" ")
+    cmd = head.split("@", 1)[0].lower()
+    return _ALIASES.get(cmd, cmd), arg.strip()
+
+
+def _needs_arg(cmd: str) -> bool:
+    return _USAGE[cmd].startswith(f"{cmd} <")
+
+
+def _usage_text(cmd: str) -> str:
+    return f"ℹ️ usage: {_USAGE[cmd]}"
+
 
 @dataclass
 class Reply:
@@ -1120,6 +1146,17 @@ class Bot:
         `revises` is set for an edited message: the key of its original."""
         th = self.tenant_headers(user_id)
         edit = {} if revises is None else {"revises": revises}
+        # A slash command is never a note or a question: it is answered here,
+        # or with its usage — never sent to the intent classifier, which can
+        # only call "/brief" small talk.
+        command = _parse_command(text)
+        if command is not None:
+            cmd, arg = command
+            if cmd not in _USAGE:
+                return f"🤔 I don't know {cmd} — /help lists what I can do."
+            if not arg and _needs_arg(cmd):
+                return _usage_text(cmd)
+            text = f"{cmd} {arg}" if arg else cmd
         try:
             if text.startswith("/note "):     # explicit override: force ingest
                 return self._render_note(
@@ -1137,6 +1174,10 @@ class Bot:
                 r = _http("GET", f"{self.api}/brief/"
                           + urllib.parse.quote(text[7:].strip()),
                           headers=th)
+                if r.get("ambiguous"):          # the same chips as /facts
+                    return self._render_facts(r)
+                if not r["briefing"]:
+                    return f"nothing active to brief on {r['person']} yet"
                 return "\n".join(
                     ("🔁 " if x["is_loop"] else "• ") + x["text"]
                     + event_suffix(x)
@@ -1261,14 +1302,15 @@ class Bot:
                 return self._offer_clear(user_id, "account")
             if text.startswith("/timezone"):
                 tz = text[len("/timezone"):].strip()
-                if not tz:
-                    return ("send e.g. /timezone Asia/Kolkata (IANA name). "
-                            "This fixes how I read 'today'/'yesterday' for you.")
                 r = _http("POST", f"{self.api}/tenant/tz", {"tz": tz}, headers=th)
                 return (f"🕑 timezone set to {r['tz']}" if r["tz"]
                         else "🕑 timezone cleared (server-local)")
-            if text.startswith("/start") or text.startswith("/help"):
+            if text.startswith("/help"):
                 return _HELP_TEXT
+            if text.startswith("/photo "):
+                return self.photo_of(chat_id, text[7:], user_id)
+            if command is not None:      # a listed command with no branch here
+                return _usage_text(command[0])
             # default: the server classifies the intent and routes it. The bot
             # never guesses what plain text meant — it only renders the result.
             r = _http("POST", f"{self.api}/message", {"text": text, **edit},
@@ -1276,8 +1318,9 @@ class Bot:
             kind = r["intent"]
             if kind == "photo":
                 return self.photo_of(chat_id, r["person"], user_id)
-            if kind == "chitchat":
-                return "👋 tell me about someone, or ask me what I remember."
+            if kind == "chitchat":        # the server's reply teaches one tip
+                return r.get("reply") or ("👋 tell me about someone, or ask me "
+                                          "what I remember.")
             if kind == "question":
                 return self._render_answer(r)
             if kind == "correction":
@@ -1288,6 +1331,12 @@ class Bot:
         except urllib.error.URLError:      # HTTPError is a subclass — order matters
             return ("🔌 I can't reach my brain right now (the server isn't "
                     "responding). Try again in a moment.")
+        except ValueError:
+            # "/merge 3", "/done abc": arguments that do not parse are a
+            # usage question, not a crash ("not enough values to unpack").
+            if command is not None:
+                return _usage_text(command[0])
+            raise
         except Exception as e:                                    # noqa: BLE001
             return f"💥 Something went wrong — {e}"
 
@@ -1505,8 +1554,6 @@ class Bot:
             text = msg.get("text")
             if not text:
                 return None
-            if text.startswith("/photo "):
-                return self.photo_of(chat_id, text[7:], uid)
             return self.handle(chat_id, text, uid, key=key)
         except urllib.error.HTTPError as e:
             return _http_error_text(e)

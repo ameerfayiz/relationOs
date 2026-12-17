@@ -168,6 +168,15 @@ class ProfileConfig:
 
 
 @dataclass
+class ChatConfig:
+    """Conversation niceties. `small_talk`: a greeting or "thanks" gets a
+    friendly model-phrased reply that teaches one feature the user has not
+    met yet (one LLM call per small-talk message; without a model, the tip
+    alone)."""
+    small_talk: bool = True
+
+
+@dataclass
 class Config:
     db_path: str = "relation_os.db"
     media_dir: str = "media"
@@ -178,6 +187,7 @@ class Config:
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
+    chat: ChatConfig = field(default_factory=ChatConfig)
 
 
 class ConfigError(ValueError):
@@ -187,7 +197,8 @@ class ConfigError(ValueError):
 
 _SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
              "server": ServerConfig, "telegram": TelegramConfig,
-             "briefing": BriefingConfig, "profile": ProfileConfig}
+             "briefing": BriefingConfig, "profile": ProfileConfig,
+             "chat": ChatConfig}
 _DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
 
 
@@ -423,6 +434,18 @@ def build_profile_writer(cfg: Config):
         return None
     from .answer import ProfileWriter
     return ProfileWriter(llm)
+
+
+def build_small_talk(cfg: Config):
+    """The small-talk phraser, or None: on by default (`chat.small_talk`),
+    and nothing to phrase with under 'rule' — the tip is then sent as is."""
+    if not cfg.chat.small_talk:
+        return None
+    llm = build_llm(cfg)
+    if llm is None:
+        return None
+    from .answer import SmallTalk
+    return SmallTalk(llm)
 
 
 def _llm_key(cfg: Config) -> str:

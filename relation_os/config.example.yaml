@@ -67,3 +67,8 @@ profile:
   summary: false          # /me: add a few model-phrased sentences about you,
                           # each citing the facts it rests on (re-phrased at most
                           # weekly, only when they changed; needs llm.provider)
+
+chat:
+  small_talk: true        # "hi"/"thanks" get a friendly reply that teaches one
+                          # feature you haven't used yet (one LLM call each;
+                          # without llm.provider, just the tip)

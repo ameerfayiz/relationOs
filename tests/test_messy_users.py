@@ -3572,3 +3572,67 @@ def test_an_address_said_at_two_grains_is_one_place_chain_not_a_move():
     e.ingest("Voicestack moved to Kochi")
     assert located() == [("Technopark Phase 3", "Trivandrum"),
                          ("Voicestack", "Kochi")]
+
+
+# ============ the command explorer: bare, malformed and unknown commands =======
+
+def test_a_bare_or_malformed_command_answers_its_usage_never_small_talk(
+        tmp_path, monkeypatch):
+    """Live screenshot: "/brief", "/answer" and "/merge" with no arguments each
+    fell through to the intent classifier, which called them small talk —
+    "👋 tell me about someone" — and "/brief me" said "I don't know anyone
+    called me yet". A command is answered by its own usage (the /help line),
+    an unknown one is named, and none of them ever reaches /message."""
+    from relation_os import telegram_bot as tb
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: me; wrk: works at Voicestack"))
+    bot.route(70, _msg(2, "person: Disha; fam: married on 2024-08-03"))
+    sent = []
+    http = tb._http
+    monkeypatch.setattr(tb, "_http", lambda m, url, *a, **k: (
+        sent.append(url), http(m, url, *a, **k))[1])
+    for n, (said, want) in enumerate([
+            ("/brief", "usage: /brief <person>"),
+            ("/answer", "usage: /answer <question>"),
+            ("/merge", "usage: /merge <dup_id> <target_id>"),
+            ("/merge 3", "usage: /merge <dup_id> <target_id>"),   # half the args
+            ("/done abc", "usage: /done <fact_id>"),               # not an id
+            ("/photo", "usage: /photo <person>"),
+            ("/bogus", "I don't know /bogus"),
+            ("/brief me", "works at Voicestack"),                  # you, not "me"
+            ("/BRIEF@RelationOsBot Disha", "married on 2024-08-03"),
+    ], start=3):
+        assert want in bot.route(70, _msg(n, said)), said
+    assert not [u for u in sent if u.endswith("/message")]
+
+
+def test_a_namesake_brief_asks_which_one(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "person: Arjun; wrk: photographer"))
+    bot.route(70, _msg(2, "person: another Arjun; wrk: trainer"))
+    h = {"X-User-Id": "telegram:7"}
+    ref = c.get("/v1/references", headers=h).json()["references"][0]
+    c.post(f"/v1/references/{ref['id']}/select", json={"candidate_id": None},
+           headers=h)                          # "someone else": a second Arjun
+    assert "Which Arjun" in bot.route(70, _msg(4, "/brief Arjun"))
+    assert c.get("/v1/brief/nobody", headers=h).status_code == 404
+
+
+# ============ the small talker: greetings that teach ===========================
+
+def test_a_greeting_teaches_the_next_thing_worth_knowing(tmp_path, monkeypatch):
+    """Live: every "hi" got the same canned "👋 tell me about someone". Small
+    talk now answers with ONE tip picked from what this user has not used yet
+    (no model under `provider: rule`: the tip is the reply), naming someone
+    they actually know — and still saves nothing."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    first = bot.route(70, _msg(1, "hi"))
+    assert "Arjun is my college friend" in first          # a new user: add someone
+    bot.route(70, _msg(2, "person: Meera; int: kites"))
+    later = bot.route(70, _msg(3, "thanks!"))
+    assert "Meera" in later and "tell me about someone" not in later
+    notes = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()["notes"]
+    assert len(notes) == 1                                 # greetings stored nothing

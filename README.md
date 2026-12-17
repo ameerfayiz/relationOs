@@ -241,6 +241,12 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   (and an LLM configured) it adds a few sentences about you, each citing the
   facts it rests on; a sentence that cites nothing is dropped, and it is
   re-written at most weekly, only when something changed.
+- **Small talk that teaches.** "hi" or "thanks!" gets a friendly reply plus
+  one tip for something you have not tried yet (logging a call, setting a
+  rhythm, answering a waiting question, `/brief`, reminders, imports, …),
+  with an example that names someone you actually know. Code picks the tip
+  from your own graph and the model only phrases it, in your tone. Without
+  an LLM the tip is the reply. `chat.small_talk: false` turns it off.
 - **Circles.** `/tag Arjun, Meera = college` (or `POST /v1/circles/tag
   {"members": [...], "circle": "college"}`) puts people in a named circle.
   `/every college 2m` then sets one rhythm for every member; a member's own

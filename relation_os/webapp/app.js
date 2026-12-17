@@ -364,7 +364,7 @@ function result(r) {
   }
   if (r.intent === "correction") return [h("p", null, "✓ corrected")];
   if (r.intent === "photo") return [h("p", null, "Send photos in the chat.")];
-  return [h("p", null, "👋")];
+  return [h("p", null, r.reply || "👋")];
 }
 
 const VIEWS = { today, people: peopleView, person, review, note, you };

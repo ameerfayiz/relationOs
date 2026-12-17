@@ -101,7 +101,7 @@ from . import db
 from . import importer
 from . import intent as intent_mod
 from . import miniapp
-from .answer import Synthesizer
+from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
 from .engine import (ClientRequest, Engine, IdempotencyConflict,
                      check_client_key)
@@ -280,6 +280,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     llm = cfg_mod.build_llm(cfg)
     opener = cfg_mod.build_opener(cfg)  # None unless briefing.opener
     profile_writer = cfg_mod.build_profile_writer(cfg)  # None unless profile.summary
+    small_talk = cfg_mod.build_small_talk(cfg)  # None without a model: tip only
     classifier = cfg_mod.build_intent_classifier(cfg)
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
@@ -678,7 +679,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if intent.kind == intent_mod.PHOTO:
             return {"intent": intent.kind, "person": intent.person}
         if intent.kind == intent_mod.CHITCHAT:
-            return {"intent": intent.kind}
+            return {"intent": intent.kind, **_small_talk(eng, intent.text)}
         if intent.kind == intent_mod.QUESTION:
             return {"intent": intent.kind,
                     **_synthesize(intent.text, caller)}
@@ -687,6 +688,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         else:
             kind, answer = _save_note(eng, intent.text, req, revises)
         return {"intent": kind, **answer}
+
+    def _small_talk(eng: Engine, text: str) -> dict:
+        """Small talk answers with one tip about relationOs: WHAT to teach is
+        picked from the user's own state (a feature not met yet first, read
+        under the lock); the model phrases it outside the lock (invariant 16),
+        and without one the tip itself is the reply. Nothing is written."""
+        if not cfg.chat.small_talk:
+            return {}
+        with _relock(eng):
+            state = eng.small_talk_state()
+        lesson, tip, must = pick_lesson(state)
+        reply = small_talk(text, state, tip, must) if small_talk else None
+        return {"reply": reply or tip, "lesson": lesson.key}
 
     def _apply_correction(eng: Engine, text: str,
                           req: ClientRequest | None) -> tuple[str, dict]:
@@ -960,8 +974,20 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(caller)
-            items = eng.briefing(person)
-        if not items:
+        # The /facts read seam: embed outside the lock, resolve under it —
+        # "me" is SELF, and two people called Arjun ask instead of one being
+        # briefed silently (invariant 3 on a read).
+        name_vec = eng.embedder.embed(person)
+        with _relock(eng):
+            decision, pid, cands = eng.resolve_lookup(person, note_vec=name_vec)
+            if decision == eng.ASK:
+                return {"person": person, "briefing": [], "ambiguous": {
+                    "reference": person,
+                    "candidates": [eng.describe_entity(i) for i in cands]}}
+            items = eng.briefing_by_id(pid) if pid is not None else []
+        # Nobody by that name is a 404; a KNOWN person with nothing active
+        # briefs empty (the bot used to answer "I don't know anyone called X").
+        if pid is None:
             raise HTTPException(404, f"unknown person: {person}")
         return {"person": person, "briefing": [
             {"fact_id": f["id"], "score": round(s, 2), "text": f["text"],
