@@ -190,3 +190,35 @@ def test_answer_context_paths_between_two_named_people():
     # The authoritative corridor must be present — not inventable from scraps.
     for hop in ("abhijith", "Archana", "Modiji", "Trump", "Obama"):
         assert hop in ctx
+
+
+# ---- traversal reads the nodes it visits, never the tenant's edge table ----
+def _traced(e, fn):
+    sql: list[str] = []
+    e.con.set_trace_callback(sql.append)
+    try:
+        out = fn()
+    finally:
+        e.con.set_trace_callback(None)
+    plans = [" | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + s))
+             for s in sql if "FROM edge" in s and s.lstrip().upper().startswith("SELECT")]
+    return out, plans
+
+
+def test_paths_and_neighborhoods_read_by_node_not_by_tenant():
+    """Traversal used to load every active edge of the tenant into memory on
+    each call — and a connection question makes one call per person plus one
+    per pair. It now reads one BFS level at a time through the edge indexes:
+    the same chains, at the cost of the nodes visited."""
+    e = eng()
+    modiji_graph(e)
+    for i in range(30):                                   # far-away noise
+        e.ingest(f"person: Noise{i}; person: Other{i}; edge: Noise{i} knows Other{i}")
+    modi = e.con.execute("SELECT id FROM entity WHERE canonical_name='Modiji'"
+                         ).fetchone()[0]
+    paths, plans = _traced(e, lambda: e.paths(e.self_id, modi, max_depth=8))
+    assert [n for _, _, n in paths[0]][-1] == modi and len(paths[0]) == 4
+    assert plans and not any("edge_tenant" in p or "SCAN" in p for p in plans)
+    rows, plans = _traced(e, lambda: e.edges_within([modi], depth=2))
+    assert {r["relation"] for r in rows} == {"knows"}
+    assert plans and not any("SCAN edge" in p for p in plans)

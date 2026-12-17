@@ -176,7 +176,7 @@ def test_llm_corrector_grounds_targets_and_falls_back():
         def detect_people(self, q):
             return [(1, "Arjun")]
 
-        def context(self, q, people):
+        def context(self, q, people, window=None, nearest=None):
             return "F1 P1 260714 wrk works at Infosys"
 
     e = eng()
@@ -279,3 +279,28 @@ def test_a_correction_to_a_coarser_place_keeps_the_finer_one():
     assert live() == {"Technopark", "Trivandrum"}
     c.apply("org: Voicestack; place: Kochi; edge: Voicestack located_in Kochi")
     assert live() == {"Kochi"}
+
+
+def test_the_correction_snapshot_is_a_marker_not_every_fact_id():
+    """phase_a used to read the id of every active fact of the tenant — the
+    set phase_c checks a target against ("held before this note"). Fact ids
+    only grow and a retired fact never revives, so the highest id is the same
+    snapshot in one read. A fact written after the correction was read (here
+    by another request while the lock was released) is still never a target."""
+    e = eng()
+    e.ingest("person: Arjun; wrk: works at Infosys")
+    c = RuleCorrector(e)
+    text = "person: Arjun; wrk: works at Voicestack, not Infosys"
+    sql: list[str] = []
+    e.con.set_trace_callback(sql.append)
+    ctx = c.phase_a(text)
+    e.con.set_trace_callback(None)
+    assert [s for s in sql if "FROM fact" in s] == [
+        "SELECT COALESCE(MAX(id), 0) FROM fact"]
+    e.ingest("person: Arjun; wrk: works at Infosys Mysore")    # lands meanwhile
+    r = c.phase_c(text, c.phase_b(text, ctx))
+    status = dict(e.con.execute("SELECT text, status FROM fact").fetchall())
+    assert status["works at Infosys"] == "stale"
+    assert status["works at Infosys Mysore"] == "active"
+    assert r.retracted_facts and all(
+        fid <= ctx[0] for fid in r.retracted_facts)

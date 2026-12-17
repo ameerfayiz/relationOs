@@ -16,10 +16,13 @@ re-embeds everything when the active tag differs (space identity + backfill).
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
+import operator
 import re
 import struct
+from array import array
 
 from .db import EMBED_DIM
 
@@ -62,8 +65,44 @@ def from_blob(b: bytes) -> list[float]:
     return list(struct.unpack(f"{EMBED_DIM}f", b))
 
 
-def cosine(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))  # inputs are L2-normalized
+try:
+    from math import sumprod as _dot           # Python 3.12+: one C loop
+except ImportError:                            # pragma: no cover - 3.11
+    def _dot(a, b) -> float:
+        return sum(map(operator.mul, a, b))
+
+
+def cosine(a, b) -> float:
+    """Dot product of two L2-normalized vectors (any float sequences)."""
+    return _dot(a, b)
+
+
+class Vectors:
+    """Stored vectors read once — `(fact id, blob)` rows — ranked against a
+    query with NO DB access, so the scan runs outside the lock (invariant 16).
+
+    Brute force by design (invariant 8: no ANN index), but not a Python loop
+    per float: each blob is read as an `array('f')` (no list of 256 boxed
+    floats) and scored in one `sumprod` — about 4x the old unpack-and-genexpr
+    over a 77k-fact graph. Ties rank the higher id first, as a reverse sort
+    of (score, id) did.
+    """
+
+    def __init__(self, rows):
+        self.ids: list[int] = []
+        self.blobs: list[bytes] = []
+        for fid, blob in rows:
+            self.ids.append(fid)
+            self.blobs.append(blob)
+
+    def __len__(self) -> int:
+        return len(self.ids)
+
+    def nearest(self, query, k: int) -> list[int]:
+        """The `k` ids most similar to `query`, best first."""
+        return [fid for _, fid in heapq.nlargest(
+            k, ((_dot(query, array("f", b)), fid)
+                for fid, b in zip(self.ids, self.blobs)))]
 
 
 class Embedder:

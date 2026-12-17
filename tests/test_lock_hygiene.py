@@ -195,10 +195,16 @@ def test_synthesis_llm_call_runs_outside_the_lock(tmp_path, monkeypatch):
 
 
 def test_correction_llm_call_runs_outside_the_lock(tmp_path, monkeypatch):
+    """...and so does the text's embedding: the context's content retrieval
+    ranks by the vector the note was prepared with, never embedding under
+    the lock (it used to, through `ask`)."""
     holder: dict = {}
     monkeypatch.setattr(
         cfg_mod, "build_extractor",
         lambda c: LockAwareExtractor(RuleExtractor(), holder))
+    monkeypatch.setattr(
+        cfg_mod, "build_embedder",
+        lambda c: LockAwareEmbedder(embed_mod.HashEmbedder(), holder))
     monkeypatch.setattr(cfg_mod, "build_llm", lambda c: LockAwareLLM(holder))
     cfg = Config(db_path=str(tmp_path / "t.db"),
                  llm=LLMConfig(provider="groq", groq_api_key="x"))
@@ -231,3 +237,41 @@ def test_facts_person_lookup_embeds_outside_the_lock(tmp_path, monkeypatch):
     c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
     r = c.get("/v1/facts", params={"person": "Arjun"}, headers=h)
     assert r.status_code == 200 and len(r.json()["facts"]) == 1
+
+
+def test_a_question_embeds_and_ranks_outside_the_lock(tmp_path, monkeypatch):
+    """A question used to embed its query and score every active fact under
+    the lock (`ask` with no query_vec, inside `prepare`): on a semantic
+    embedder a network call per question with every tenant frozen behind it,
+    and on a large graph the costliest CPU step of the request. Synthesis now
+    reads under the lock (`plan`), embeds and ranks off it (`rank`), and
+    builds the context under it again (`prepare`)."""
+    holder: dict = {}
+    monkeypatch.setattr(
+        cfg_mod, "build_embedder",
+        lambda c: LockAwareEmbedder(embed_mod.HashEmbedder(), holder))
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
+    monkeypatch.setattr(cfg_mod, "build_llm", lambda c: LockAwareLLM(holder))
+    ranked: list = []
+    real = embed_mod.Vectors.nearest
+
+    def nearest(self, query, k):
+        assert not holder["lock"].locked(), "vectors ranked under the DB lock"
+        ranked.append(len(self))
+        return real(self, query, k)
+
+    monkeypatch.setattr(embed_mod.Vectors, "nearest", nearest)
+    cfg = Config(db_path=str(tmp_path / "t.db"),
+                 llm=LLMConfig(provider="groq", groq_api_key="x"))
+    app = create_app(cfg)
+    holder["lock"] = app.state.lock
+    c = TestClient(app)
+    h = tenant_headers()
+
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"},
+           headers=h)
+    c.post("/v1/notes", json={"text": "person: me; int: plays chess"}, headers=h)
+    for q in ("what does Arjun do?", "how do you know?", "what do I like?",
+              "anything about chess"):
+        assert c.get("/v1/answer", params={"q": q}, headers=h).status_code == 200
+    assert len(ranked) == 4 and ranked[0] == 2 and ranked[2] == 1  # mine: SELF's

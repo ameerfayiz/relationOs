@@ -257,7 +257,9 @@ def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
 # the SAME data a fresh read would give, and that a batch never rescans.
 
 def _corpus_view(c, mentions):
-    return ({t: c.evidence.df[t] for t in c.evidence.df if c.evidence.df[t]},
+    vocab = {r[0] for r in c.con.execute("SELECT token FROM alias_token")}
+    vocab |= {t for m in mentions for t in er.tokens(m)}
+    return ({t: c.evidence.count(t) for t in sorted(vocab)},
             c.evidence.n,
             {m: sorted(c.candidates(er.tokens(m))) for m in mentions},
             {m: {t: c.near(t) for t in er.tokens(m)} for m in mentions},
@@ -279,8 +281,11 @@ def test_corpus_counts_exactly_what_the_tables_hold():
     er.create_entity(con, "Meenu Labs", "org", tid)
     c = er.Corpus.load(con, tid, "person")
     ev = er.Evidence.for_tenant(con, tid, "person")
-    assert c.evidence.df == ev.df and c.evidence.n == ev.n
-    assert c.evidence.cap == ev.cap
+    assert {t: c.evidence.count(t) for t in [*ev.df, "nobody"]} == {
+        **ev.df, "nobody": 0}
+    assert c.evidence.n == ev.n and c.evidence.cap == ev.cap
+    org = con.execute("SELECT id FROM entity WHERE kind='org'").fetchone()[0]
+    assert c.names(org) == []                   # another kind is not this corpus's
 
 
 def test_corpus_write_through_equals_a_fresh_load():
@@ -314,8 +319,10 @@ def test_resolve_refuses_a_corpus_of_another_kind():
 
 def test_contact_import_never_rescans_the_corpus_per_row():
     """The scaling bug: every row re-read token stats and the whole token table
-    (blocking), and every candidate re-read its aliases and fact vectors. One
-    corpus load per import; centroids are read at most once per entity."""
+    (blocking), and every candidate re-read its aliases and fact vectors. A
+    corpus reads only what a row's block needs, each by an index SEARCH on more
+    than the tenant; the two tenant-wide reads (name count, token vocabulary)
+    happen once per import, and centroids at most once per entity."""
     e = labelled_graph()
     e.ingest("person: Ma Clg Keerthana; int: fountain pens")
     e.ingest("person: Ins Meenu; wrk: Zoho")
@@ -327,8 +334,13 @@ def test_contact_import_never_rescans_the_corpus_per_row():
                        for i in range(30)])
     e.con.set_trace_callback(None)
     selects = [s for s in sql if s.lstrip().upper().startswith("SELECT")]
-    assert sum("FROM alias_token" in s for s in selects) == 1
-    assert sum("SELECT name FROM alias" in s for s in selects) == 0
+    plans = [(s, " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + s)))
+             for s in selects if "alias" in s]
+    tenant_wide = [s for s, p in plans
+                   if "(tenant_id=?)" in p and "alias" in p]
+    assert sorted(s.split()[1] for s in tenant_wide) == [
+        "COUNT(DISTINCT", "DISTINCT"]
+    assert all("SCAN" not in p for _, p in plans)
     assert sum("FROM fact_vec" in s for s in selects) <= before
 
 
@@ -349,3 +361,74 @@ def test_per_mention_lookups_are_index_searches():
     ctx = [p for s, p in plans.items() if "FROM fact_vec" in s]
     assert exact and all("alias_tenant_lname" in p for p in exact)
     assert ctx and all("fact_tenant_entity" in p for p in ctx)
+
+
+# --- a clash is never a silent match ---------------------------------------------
+# Agree bits grow with the corpus (capped at log2(N+1)) while a homeless token
+# cost a fixed ~3.3, so in a few hundred names a rare shared first name
+# outweighed a different surname: "Kriti Shah" silently MERGED into "Kriti
+# Brown" (and "Keerthana Nair" into the contact "Ma Clg Keerthana"). Each side
+# holding a name the other lacks is two names in one slot — at most a question.
+
+_FIRST = ["Arjun", "Meera", "Rahul", "Priya", "Vikram", "Anjali", "Rohan",
+          "Divya", "Karthik", "Ananya", "Siddharth", "Lakshmi", "Nikhil",
+          "Pooja", "Aditya", "Kavya", "Manoj", "Neha", "Suresh", "Ritu"]
+_LAST = ["Menon", "Nair", "Iyer", "Rao", "Sharma", "Gupta", "Reddy", "Pillai",
+         "Kapoor", "Das", "Bose", "Joshi", "Patel", "Mehta", "Kumar"]
+
+
+def _crowd(extra=()):
+    e = make()
+    c = er.Corpus.load(e.con, e.tenant_id, "person")
+    for f in _FIRST:
+        for l in _LAST:
+            c.create_entity(f"{f} {l}")
+    ids = {n: c.create_entity(n) for n in extra}
+    e.con.commit()
+    return e, ids
+
+
+def _resolve(e, mention):
+    return er.resolve(e.con, mention, mention, "person", e.tenant_id,
+                      embedder=e.embedder)
+
+
+def test_a_different_surname_is_asked_never_merged():
+    e, ids = _crowd(["Kriti Brown", "Ma Clg Keerthana"])
+    shah = _resolve(e, "Kriti Shah")
+    assert shah.decision == "confirm" and shah.entity_id == ids["Kriti Brown"]
+    nair = _resolve(e, "Keerthana Nair")
+    assert nair.decision == "confirm" and nair.entity_id == ids["Ma Clg Keerthana"]
+    # ...while a mention that only leaves tokens out still binds silently
+    assert _resolve(e, "Kriti").decision == "match"
+    assert _resolve(e, "Keerthana").decision == "match"
+    assert _resolve(e, "Kriti Brown").decision == "match"
+
+
+def test_a_common_first_name_with_another_surname_is_someone_new():
+    e, _ = _crowd()
+    # "Ananya Brown": twenty-odd Ananyas, no Brown — nothing worth a question
+    assert _resolve(e, "Ananya Brown").decision == "new"
+
+
+def test_a_known_spelling_meeting_its_lookalike_is_asked():
+    """"sneha" is a name the graph already holds as written, so "Sneha Bose"
+    against "Neha Bose" is two lookalike names, not a typo of one — and the
+    fuzzy agreement is worth only as much as the commoner spelling."""
+    e, ids = _crowd(["Sneha Verma"])
+    r = _resolve(e, "Sneha Bose")
+    assert r.decision != "match"
+    # an unknown spelling is still a typo of its lookalike
+    e, ids = _crowd(["Sreedhar Iyer"])
+    assert _resolve(e, "Sridhar Iyer").entity_id == ids["Sreedhar Iyer"]
+
+
+def test_a_clash_costs_the_records_side_too():
+    e, _ = _crowd(["Kriti Brown"])
+    ev = er.Evidence.for_tenant(e.con, e.tenant_id)
+    added = er.match_bits("Kriti Shah", "Kriti Brown", ev)       # clash
+    missing = er.match_bits("Kriti", "Kriti Brown", ev)          # partial
+    homeless = er.match_bits("Kriti Shah", "Kriti", ev)          # nothing to clash
+    assert added < homeless < missing
+    assert added == pytest.approx(missing + ev.disagree_bits("shah")
+                                  + ev.disagree_bits("brown"))

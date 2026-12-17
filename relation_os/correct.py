@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 from . import embed
 from .db import now
+from .engine import SEM_TOP_K
 # FUNCTIONAL_RELATIONS moved to extract.py (the relation vocabulary's one home:
 # ingest's conflict guard needs it too, and engine importing correct would be
 # upside-down). Re-exported here so existing callers keep their import path.
@@ -120,7 +121,7 @@ class CorrectionResult:
 @dataclass
 class CorrectionPlan:
     """Carries a correction across the released DB lock (Phase 1 lock hygiene):
-    the pre-note snapshot of active facts, the note prepared OUTSIDE the lock
+    the pre-note snapshot marker, the note prepared OUTSIDE the lock
     (extraction + vectors), and the model's chosen retraction targets. Phase C
     replays this under the lock, superseding only targets still valid then.
 
@@ -129,7 +130,12 @@ class CorrectionPlan:
     through to normal supersession when the name doesn't resolve to a person
     holding facts — so a phrase like "she got another award" can never be
     hijacked into moving anyone's facts. `prepared` is therefore always set."""
-    before: set[int]
+    # The highest fact id when the correction was read (phase_a). Fact ids only
+    # grow and a retired fact never becomes active again, so "id <= before AND
+    # active now" is exactly "held before this note, and still holds" — the
+    # set of every active fact id it replaces was a tenant-sized read per
+    # correction.
+    before: int
     prepared: object                                  # engine.PreparedNote
     retract_ids: list[int] = field(default_factory=list)
     use_llm: bool = False
@@ -155,16 +161,20 @@ class RuleCorrector:
         return self.phase_c(text, self.phase_b(text, self.phase_a(text)))
 
     # ---- phased contract (Phase 1: lock guards SQLite only) ----
-    def phase_a(self, text: str) -> set[int]:
-        """DB read (under lock): the active-fact snapshot before the new truth."""
-        return self._active_fact_ids()
+    def phase_a(self, text: str, prepared=None):
+        """DB read (under lock): the snapshot marker before the new truth.
+        `prepared` = the note prepared outside the lock, when the caller has
+        it already (the server does); else phase_b prepares it."""
+        return self._snapshot(), prepared
 
-    def phase_b(self, text: str, before: set[int]) -> CorrectionPlan:
+    def phase_b(self, text: str, ctx) -> CorrectionPlan:
         """Prepare the note. RuleCorrector is only ever paired with RuleExtractor
         (config.build_corrector), so this is offline — no network target-select.
         `prepared` is built even when reattribution is detected: the detection
         is tentative, and phase_c's fallthrough needs the note."""
-        return CorrectionPlan(before=before, prepared=self.eng.prepare_note(text),
+        before, prepared = ctx
+        return CorrectionPlan(before=before,
+                              prepared=prepared or self.eng.prepare_note(text),
                               retract_ids=[], use_llm=False,
                               reattribute=detect_reattribution(text))
 
@@ -292,12 +302,22 @@ class RuleCorrector:
                         old_id, old["text"], round(score, 2), new["id"]))
 
     # ---- target selection ----
-    def _active_fact_ids(self) -> set[int]:
-        return {r["id"] for r in self.eng.con.execute(
-            "SELECT id FROM fact WHERE tenant_id=? AND status='active'",
-            (self.eng.tenant_id,))}
+    def _snapshot(self) -> int:
+        """`CorrectionPlan.before`: one read of the rowid's maximum."""
+        return self.eng.con.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM fact").fetchone()[0]
 
-    def _conflicts(self, new_fact, before: set[int]) -> list[tuple[int, float]]:
+    def _still_active(self, ids, before: int) -> set[int]:
+        """Of `ids`, those of this tenant that existed by `before` and are
+        active now — one indexed read for the whole list."""
+        ids = [i for i in dict.fromkeys(ids) if i <= before]
+        if not ids:
+            return set()
+        return {r["id"] for r in self.eng.con.execute(
+            "SELECT id FROM fact WHERE tenant_id=? AND status='active' AND id IN "
+            f"({','.join('?' * len(ids))})", (self.eng.tenant_id, *ids))}
+
+    def _conflicts(self, new_fact, before: int) -> list[tuple[int, float]]:
         """Stored facts the new one restates: same entity, same category,
         topically close. Ranked; only pre-existing facts are candidates."""
         nv = embed.from_blob(self.eng.con.execute(
@@ -306,12 +326,12 @@ class RuleCorrector:
         out = []
         for r in self.eng.con.execute(
                 "SELECT f.id, v.embedding FROM fact f JOIN fact_vec v ON v.fact_id=f.id "
+                # id <= before: never retract a sibling from this same
+                # correction note (or anything written since it was read)
                 "WHERE f.tenant_id=? AND f.entity_id=? AND f.category=? "
-                "AND f.status='active' AND f.id!=?",
+                "AND f.status='active' AND f.id<=?",
                 (self.eng.tenant_id, new_fact["entity_id"], new_fact["category"],
-                 new_fact["id"])):
-            if r["id"] not in before:            # never retract a sibling from
-                continue                         # this same correction note
+                 before)):
             score = embed.cosine(nv, embed.from_blob(r["embedding"]))
             if score >= self.t_ask:
                 out.append((r["id"], score))
@@ -388,15 +408,20 @@ class LLMCorrector:
         return self.phase_c(text, self.phase_b(text, self.phase_a(text)))
 
     # ---- phased contract (Phase 1: LLM call + extraction outside the lock) ----
-    def phase_a(self, text: str):
-        """DB reads (under lock): slice context + the pre-note active snapshot.
-        Context is read BEFORE the new truth so the model cannot retract it."""
+    def phase_a(self, text: str, prepared=None):
+        """DB reads (under lock): slice context + the pre-note snapshot marker.
+        Context is read BEFORE the new truth so the model cannot retract it.
+
+        `prepared` (made outside the lock) carries the text's own vector, the
+        query its content retrieval ranks by — so no embedding call is made
+        under the lock. Without it, retrieval embeds here (offline default)."""
         people = self.synth.detect_people(text)
-        context = self.synth.context(text, people) if people else ""
-        before = {r["id"] for r in self.eng.con.execute(
-            "SELECT id FROM fact WHERE tenant_id=? AND status='active'",
-            (self.eng.tenant_id,))}
-        return context, before
+        context = ""
+        if people:
+            nearest = (None if prepared is None else
+                       self.eng.vectors().nearest(prepared.note_vec, SEM_TOP_K))
+            context = self.synth.context(text, people, nearest=nearest)
+        return context, self.fallback._snapshot(), prepared
 
     def phase_b(self, text: str, ctx) -> CorrectionPlan:
         """Network (OUTSIDE lock): the target-selection LLM call AND extraction.
@@ -405,8 +430,8 @@ class LLMCorrector:
         deterministic reattribution patterns, so "that was another Sahal" still
         works when the model misbehaves."""
         from .llm import clean_json
-        context, before = ctx
-        prepared = self.eng.prepare_note(text)            # extraction, outside the lock
+        context, before, prepared = ctx
+        prepared = prepared or self.eng.prepare_note(text)   # outside the lock
         reattribute = None
         try:
             j = json.loads(clean_json(self.client.complete(
@@ -448,10 +473,10 @@ class LLMCorrector:
         if not plan.use_llm:
             self.fallback._retract_by_conflict(plan, new_rows, res)
         else:
-            active = self.fallback._active_fact_ids()
+            valid = self.fallback._still_active(plan.retract_ids, plan.before)
             new_first = new_rows[0]["id"] if new_rows else None
             for fid in dict.fromkeys(plan.retract_ids):
-                if fid in plan.before and fid in active:
+                if fid in valid:
                     self.eng.supersede_fact(fid, new_first)
                     res.retracted_facts.append(fid)
         res.retracted_edges = self.fallback._retract_conflicting_edges(note_id)

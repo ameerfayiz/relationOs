@@ -27,8 +27,9 @@ A real LLM replaces this grammar with free-form speech.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import NamedTuple
 
 # Extractors may emit these; 'self' is reserved. 'event' = a gathering as a
@@ -112,6 +113,36 @@ class Extraction:
     edges: list[EdgeOut] = field(default_factory=list)
     contacts: list[ContactOut] = field(default_factory=list)
     gifts: list[GiftOut] = field(default_factory=list)
+
+    def to_json(self) -> str:
+        """The extraction as stored with a parked note (`pending_reference.
+        extraction`): what the model said, kept so answering "which X?" needs
+        no second model call and keeps the note's own date anchors."""
+        return json.dumps(asdict(self), ensure_ascii=False, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, text: str) -> "Extraction":
+        """`to_json`'s inverse. Unknown keys are ignored (a row written by a
+        newer release); a missing one takes its default."""
+        d = json.loads(text)
+
+        def build(kind, row):
+            names = kind.__dataclass_fields__
+            return kind(**{k: v for k, v in row.items() if k in names})
+
+        facts = []
+        for f in d.get("facts", []):
+            fact = build(FactOut, f)
+            fact.participants = [build(FactParticipantOut, p)
+                                 for p in f.get("participants", [])]
+            facts.append(fact)
+        return cls(
+            entities=[build(EntityOut, e) for e in d.get("entities", [])],
+            aliases={k: list(v) for k, v in d.get("aliases", {}).items()},
+            facts=facts,
+            edges=[build(EdgeOut, e) for e in d.get("edges", [])],
+            contacts=[build(ContactOut, c) for c in d.get("contacts", [])],
+            gifts=[build(GiftOut, g) for g in d.get("gifts", [])])
 
 
 class ExtractionError(RuntimeError):
