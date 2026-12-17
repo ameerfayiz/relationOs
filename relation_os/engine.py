@@ -2651,11 +2651,13 @@ class Engine:
 
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
-        r = er.resolve(self.con, person, person, tenant_id=self.tenant_id,
-                       embedder=self.embedder)
-        if r.entity_id is None:
+        """Briefing by NAME: resolved by `resolve_lookup`, the read path's one
+        resolver ("me" is SELF; an ambiguous name briefs nobody rather than
+        one namesake at random — the server asks instead)."""
+        decision, pid, _ = self.resolve_lookup(person)
+        if decision != self.BIND or pid is None:
             return []
-        return self.briefing_by_id(r.entity_id, top, today)
+        return self.briefing_by_id(pid, top, today)
 
     def briefing_by_id(self, entity_id: int, top: int = 3,
                        today: float | None = None) -> list[tuple[float, sqlite3.Row]]:

@@ -255,7 +255,9 @@ def test_forget_endpoint(tmp_path):
     assert listed[0]["entity"] == "Arjun"
     fid = listed[0]["fact_id"]
     assert c.post(f"/v1/forget/{fid}", headers=h).json()["forgotten"] == fid
-    assert c.get("/v1/brief/Arjun", headers=h).status_code == 404      # nothing active left
+    # nothing active left: Arjun is still KNOWN — an empty briefing, not the
+    # 404 that made the bot say "I don't know anyone called Arjun"
+    assert c.get("/v1/brief/Arjun", headers=h).json()["briefing"] == []
     assert c.get("/v1/facts", headers=h).json()["facts"] == []         # stale hidden
     assert c.post("/v1/forget/9999", headers=h).status_code == 404
 

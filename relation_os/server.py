@@ -960,8 +960,20 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(caller)
-            items = eng.briefing(person)
-        if not items:
+        # The /facts read seam: embed outside the lock, resolve under it —
+        # "me" is SELF, and two people called Arjun ask instead of one being
+        # briefed silently (invariant 3 on a read).
+        name_vec = eng.embedder.embed(person)
+        with _relock(eng):
+            decision, pid, cands = eng.resolve_lookup(person, note_vec=name_vec)
+            if decision == eng.ASK:
+                return {"person": person, "briefing": [], "ambiguous": {
+                    "reference": person,
+                    "candidates": [eng.describe_entity(i) for i in cands]}}
+            items = eng.briefing_by_id(pid) if pid is not None else []
+        # Nobody by that name is a 404; a KNOWN person with nothing active
+        # briefs empty (the bot used to answer "I don't know anyone called X").
+        if pid is None:
             raise HTTPException(404, f"unknown person: {person}")
         return {"person": person, "briefing": [
             {"fact_id": f["id"], "score": round(s, 2), "text": f["text"],
