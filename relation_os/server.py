@@ -10,7 +10,8 @@ Versioned: every endpoint lives under /v1 (API_PREFIX) except /health, the
 unversioned ops probe. A breaking change to a route's shape is a /v2, never an
 edit to /v1; FastAPI serves the contract at /openapi.json.
 
-Idempotent writes: POST /notes, /notes/audio, /message and /correct accept
+Idempotent writes: POST /notes, /notes/audio, /message, /correct,
+/entities/{id}/touch and /circles/tag accept
   Idempotency-Key: <opaque request id, unique per user>
 A request whose key already wrote something writes nothing and answers the
 first answer with "replayed": true (a note's current receipt; a correction's
@@ -21,10 +22,14 @@ Edits: /notes and /message take {"revises": "<key of the edited request>"};
 the note that request wrote is retired (facts and edges flip stale, an open
 question closes) and the new one records which note it revised.
 
-Multi-tenant: every request must identify the user via
-  X-User-Id: <provider>:<subject>        e.g. telegram:12345, cli:local, web:<uuid>
-and prove it is a trusted client via
-  X-Internal-Token: <server.internal_token>
+Multi-tenant: every request carries exactly ONE credential (`_caller`):
+  the client's (the bot):
+    X-Internal-Token: <server.internal_token>
+    X-User-Id: <provider>:<subject>      e.g. telegram:12345, cli:local, web:<uuid>
+  or a Telegram Mini App page's:
+    Authorization: tma <initData>        (signed by Telegram with the bot token;
+                                          names its own user: telegram:<id>)
+Mixing them is a 400; a page never reaches the bot-only push roster.
 The provider is the client's identity namespace; the server auto-provisions a
 tenant (+ SELF node) on an identity's first sight and scopes every Engine to
 it. The internal tenant id never crosses the API. Clients never share graphs.
@@ -40,15 +45,35 @@ Endpoints (all under /v1):
   GET  /ask?q=...&person=...&top=5
   GET  /brief/{person}
   GET  /slice/{person}
-  GET  /entities?limit=50&offset=0               -> one page + total (limit caps at 100)
-  GET  /facts[?person=X]                         -> active facts with ids (for /forget)
+  GET  /entities?limit=50&offset=0[&q=ar&circle=<id>&view=name|recent|overdue]
+                                                -> one page + total (limit caps at 100)
+  GET  /facts[?person=X[&kind=group]|?entity_id=N][&limit=20&before=<fact id>]
+                                                -> active facts with ids, newest first;
+                                                   scoped: the person's card
+  GET  /references                               -> notes still waiting on "which X?"
   GET  /graph[?person=X]                         -> nodes + active edges (with edge ids);
                                                      scoped to one person's connected
                                                      neighborhood, same as /facts
   POST /loops/{fact_id}/resolve
+  POST /facts/{fact_id}/snooze   {"by": "1h"|"tomorrow"}  -> a reminder, moved
+  POST /entities/{id}/touch      {"channel": "call", "date"?: "..."} -> a logged touch
+  PUT  /entities/{id}/cadence    {"every_days": 30|null}  -> keep-in-touch rhythm
+  POST /entities/{id}/snooze     {"days": 7}              -> no nudges about them for a while
+  GET  /due-briefings                            -> what is due (a pure read)
+  POST /due-briefings/claim                      -> what to push now, leased
+                                                     (incl. a meeting 30 min before it starts)
+  POST /notifications/ack        {"ids": [...]}  -> those pushes were delivered
+  POST /circles/tag      {"members": [...], "circle": "college"} -> a circle (member_of edges)
+  POST /import/contacts  (multipart .csv/.vcf)  -> ADDS people
+  POST /import/calendar  (multipart .ics)       -> attendees + one fact per meeting
+  POST /import/chat      (multipart WhatsApp .txt[, partner, entity_id])
+                                                -> the days you talked, as touches
+  POST /import/graph     (multipart /export .json) -> REPLACES the graph
   POST /clear            {"confirm": "...", "scope": "graph"|"account"}
                                                 -> erase the graph, or the whole account
   GET  /tenants/push-roster?provider=telegram    -> every subject of one provider (client token only)
+
+The Mini App page itself is served at /app/ (unversioned, like /health).
 """
 from __future__ import annotations
 
@@ -57,13 +82,17 @@ import functools
 import hmac
 import json
 import logging
+import math
 import sys
 import threading
+import time
 import zoneinfo
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (APIRouter, Depends, FastAPI, File, Form, Header,
+                     HTTPException, UploadFile)
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -71,11 +100,13 @@ from . import config as cfg_mod
 from . import db
 from . import importer
 from . import intent as intent_mod
+from . import miniapp
 from .answer import Synthesizer
 from .cli import slice_entity
 from .engine import (ClientRequest, Engine, IdempotencyConflict,
                      check_client_key)
-from .extract import ExtractionError
+from .extract import KINDS, ExtractionError, tag_transcript
+from .llm import ProviderError
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
 API_PREFIX = "/v1"
@@ -85,6 +116,8 @@ TOKEN_HEADER = "X-Internal-Token"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 ENTITIES_PAGE = 50        # GET /entities default page size
 ENTITIES_MAX_PAGE = 100   # ...and its hard ceiling, whatever the caller asks for
+FACTS_MAX_PAGE = 100      # GET /facts?limit= ceiling (keyset pages)
+PAGE_PATH = "/app"         # the Mini App page (telegram.webapp_url points here)
 logger = logging.getLogger(__name__)
 
 
@@ -128,6 +161,27 @@ class TouchIn(BaseModel):
     channel: str                       # extract.INTERACTIONS: met, call, message, ...
     # The day it happened (YYYY-MM-DD, the tenant's calendar); omitted = today.
     date: str | None = None
+
+
+class SnoozeIn(BaseModel):
+    by: Literal["1h", "tomorrow"]
+
+
+class CadenceIn(BaseModel):
+    every_days: SqlInt | None          # null clears the rhythm
+
+
+class TagIn(BaseModel):
+    members: list[str] = Field(min_length=1, max_length=50)
+    circle: str
+
+
+class QuietIn(BaseModel):
+    days: SqlInt = 7
+
+
+class AckIn(BaseModel):
+    ids: list[SqlInt] = Field(max_length=500)
 
 
 class ConfirmIn(BaseModel):
@@ -199,8 +253,21 @@ class _TxLock:
         return False
 
 
+class _PageFiles(StaticFiles):
+    """The Mini App's files (`miniapp.STATIC_DIR`), each served with the page's
+    security headers (`miniapp.PAGE_HEADERS`: no inline script, no foreign
+    origins, framed by Telegram's web client only). Unversioned, like /health:
+    a page is not an API contract — it speaks /v1 like any client."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers.update(miniapp.PAGE_HEADERS)
+        return response
+
+
 def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     cfg = cfg or cfg_mod.load()
+    policy = cfg.briefing.policy()      # a bad hour fails the start
     # Space identity: re-embed every fact if the configured embedder differs from
     # what produced the stored vectors. Runs once at startup, before serving — a
     # mismatched store must never be queried (Phase 2). No-op when tags match.
@@ -211,6 +278,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
+    opener = cfg_mod.build_opener(cfg)  # None unless briefing.opener
+    profile_writer = cfg_mod.build_profile_writer(cfg)  # None unless profile.summary
     classifier = cfg_mod.build_intent_classifier(cfg)
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
@@ -226,6 +295,29 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         sentence, never a 500."""
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
+    @app.exception_handler(ProviderError)
+    def _provider_failed(request, exc: ProviderError):
+        """One boundary for every route that calls a model (extraction,
+        synthesis, embedding, transcription). Those calls run before any
+        write (invariant 16), so the request wrote nothing: a transient
+        failure — overload, a rate limit, an unreachable provider — is a 503
+        carrying the provider's own wait, which a client may retry with the
+        same Idempotency-Key; a refused one (bad key, retired model) is the
+        server's configuration, a 502. It used to escape as a 500, which the
+        bot never retries."""
+        logger.warning("model provider failed on %s: %s",
+                       request.url.path, str(exc)[:200])
+        if not exc.transient:
+            return JSONResponse(status_code=502, content={
+                "detail": "the language model refused the request — "
+                          "the server's llm settings need a look"})
+        wait = exc.retry_after
+        return JSONResponse(
+            status_code=503, content={
+                "detail": "the language model is busy right now — "
+                          "try again in a minute"},
+            headers={"Retry-After": str(math.ceil(wait))} if wait else None)
+
     @app.exception_handler(IdempotencyConflict)
     def _key_reused(request, exc: IdempotencyConflict):
         """One boundary for every keyed route: a key reused for a different
@@ -234,7 +326,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                             content={"detail": f"{IDEMPOTENCY_HEADER}: {exc}"})
 
     # Uvicorn configures only its own loggers. Attach directly to this module's
-    # logger so the answer context is always visible in the server terminal.
+    # logger so startup and request-size lines are visible in the server
+    # terminal (user content only with server.log_prompts).
     if not logger.handlers:
         _h = logging.StreamHandler()
         _h.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
@@ -250,18 +343,21 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     n_reembedded, embedder.tag)
 
     def _log_llm_input(operation: str, context: str, question: str) -> None:
-        """Log only the dynamic answer input, not the static prompt instructions."""
+        """Log the size of the dynamic answer input (never the static prompt
+        instructions). Its CONTENT is a user's private graph, so it reaches
+        the log only when the operator opts in (`server.log_prompts`)."""
         question_bytes = len(question.encode("utf-8"))
         context_bytes = len(context.encode("utf-8"))
         # Tokenization is provider/model-specific; four UTF-8 bytes per token is
         # deliberately labeled as an estimate rather than presenting it as exact.
         logger.info(
             "LLM input for %s: context=%d chars/%d bytes (~%d tokens); "
-            "question=%d chars/%d bytes (~%d tokens)\n"
-            "Context:\n%s\nQuestion:\n%s",
+            "question=%d chars/%d bytes (~%d tokens)",
             operation, len(context), context_bytes, max(1, context_bytes // 4),
-            len(question), question_bytes, max(1, question_bytes // 4),
-            context, question)
+            len(question), question_bytes, max(1, question_bytes // 4))
+        if cfg.server.log_prompts:
+            logger.info("LLM input for %s:\nContext:\n%s\nQuestion:\n%s",
+                        operation, context, question)
 
     def _require_internal(x_internal_token: str | None) -> None:
         """The caller is the bot (the holder of server.internal_token). Compared
@@ -274,22 +370,52 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 (x_internal_token or "").encode(), token.encode()):
             raise HTTPException(401, "invalid or missing internal token")
 
-    def _require_tenant(
+    def _caller(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
-    ) -> Engine:
+            authorization: str | None = Header(None),
+    ) -> db.Identity:
+        """THE credential check of every tenant route: who is calling, verified.
+
+        Exactly one of two credentials, never both, never mixed:
+        - the client's (the bot): X-Internal-Token (constant time) + X-User-Id
+          naming whose graph it acts for;
+        - a Mini App page: `Authorization: tma <initData>`, signed by Telegram
+          with the bot token (`miniapp.verify_init_data`) — it names its own
+          user, so X-User-Id is refused beside it (a page cannot claim another
+          id), and so is the internal token (a page never holds it; bot-only
+          routes read that token alone, so a page can never reach them).
+        Pure CPU (an HMAC): runs before the lock and writes nothing; the
+        tenant is provisioned by `_require_tenant` under the lock."""
+        scheme, _, init_data = (authorization or "").partition(" ")
+        if scheme.lower() == miniapp.AUTH_SCHEME:
+            if x_internal_token is not None or x_user_id is not None:
+                raise HTTPException(
+                    400, f"Authorization: {miniapp.AUTH_SCHEME} carries its own "
+                    f"identity — send it without {TOKEN_HEADER}/{TENANT_HEADER}")
+            try:
+                return miniapp.verify_init_data(init_data.strip(),
+                                                cfg.telegram.bot_token)
+            except ValueError as exc:
+                raise HTTPException(401, str(exc)) from None
+        if authorization is not None:
+            raise HTTPException(401, "unsupported Authorization scheme")
+        _require_internal(x_internal_token)
+        if not x_user_id or not str(x_user_id).strip():
+            raise HTTPException(401, f"missing {TENANT_HEADER} header")
+        try:
+            return db.Identity.parse(x_user_id)
+        except ValueError as exc:
+            raise HTTPException(400, f"{TENANT_HEADER}: {exc}") from None
+
+    CALLER = Depends(_caller)
+
+    def _require_tenant(identity: db.Identity) -> Engine:
         """Resolve/auto-provision the caller's tenant and return a scoped Engine.
 
         Must be called under `lock` (or by a route that then acquires the lock
         before using the returned Engine) — Engine holds the shared connection.
         """
-        _require_internal(x_internal_token)
-        if not x_user_id or not str(x_user_id).strip():
-            raise HTTPException(401, f"missing {TENANT_HEADER} header")
-        try:
-            identity = db.Identity.parse(x_user_id)
-        except ValueError as exc:
-            raise HTTPException(400, f"{TENANT_HEADER}: {exc}") from None
         tid = db.ensure_tenant(con, identity)
         return Engine(con, extractor, tid, embedder=embedder, media=media)
 
@@ -306,19 +432,34 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 raise HTTPException(409, ERASED_IN_FLIGHT)
             yield
 
-    def _eng(
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
-    ) -> Engine:
-        with lock:
-            # ensure_tenant commits; Engine construction is pure.
-            return _require_tenant(x_user_id, x_internal_token)
-
     @app.get("/health")
     def health():
         with lock:
             n = con.execute("SELECT COUNT(*) FROM tenant").fetchone()[0]
         return {"ok": True, "tenants": n, "provider": cfg.llm.provider}
+
+    def _reference_body(eng: Engine, ref) -> dict:
+        """One parked question as every surface renders it: a /notes answer,
+        a replay, the Review list."""
+        return {
+            "id": ref.id, "reference": ref.reference, "kind": ref.kind,
+            # A role phrase ("Disha's father") can only be answered with an
+            # entity the graph already holds — offering "someone else" there
+            # would create a person literally called "Disha's father".
+            "allow_new": ref.allow_new,
+            "candidates": [eng.describe_entity(pid) for pid in ref.candidate_ids],
+            # Why the question is being asked, so the bot can phrase it: the
+            # note explicitly introduced a new namesake, contradicts a one-value
+            # relation the candidate holds (job change vs collision), or used a
+            # pronoun with more than one recent person it could mean.
+            "suspected_new": ref.suspected_new,
+            "pronoun": ref.pronoun,
+            "conflict": (None if ref.conflict is None else {
+                "relation": ref.conflict["relation"],
+                "existing": eng.describe_entity(ref.conflict["existing_id"]),
+                "claimed": ref.conflict.get("claimed"),
+            }),
+        }
 
     def _note_response(eng: Engine, result: dict):
         """Render either a completed ingest or one pending reference choice.
@@ -337,25 +478,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "dup": eng.describe_entity(p.dup_id)}
             for p in result["pending_confirms"]]
         ref = result["pending_reference"]
-        references = ([] if ref is None else [{
-            "id": ref.id, "reference": ref.reference, "kind": ref.kind,
-            # A role phrase ("Disha's father") can only be answered with an
-            # entity the graph already holds — offering "someone else" there
-            # would create a person literally called "Disha's father".
-            "allow_new": ref.allow_new,
-            "candidates": [eng.describe_entity(pid) for pid in ref.candidate_ids],
-            # Why the question is being asked, so the bot can phrase it: the
-            # note explicitly introduced a new namesake, contradicts a one-value
-            # relation the candidate holds (job change vs collision), or used a
-            # pronoun with more than one recent person it could mean.
-            "suspected_new": ref.suspected_new,
-            "pronoun": ref.pronoun,
-            "conflict": (None if ref.conflict is None else {
-                "relation": ref.conflict["relation"],
-                "existing": eng.describe_entity(ref.conflict["existing_id"]),
-                "claimed": ref.conflict.get("claimed"),
-            }),
-        }])
+        references = [] if ref is None else [_reference_body(eng, ref)]
         return {"note_id": nid, **writeset,
                 "pending_confirms": confirms, "pending_references": references,
                 # an edited message: the earlier note this one replaced
@@ -370,7 +493,30 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {"date": touch[0], "channel": touch[1],
                 "ago": eng.day_delta_phrase(touch[0])}
 
-    def _replay(x_user_id, x_internal_token, idempotency_key, *request):
+    def _profile_summary(eng: Engine, profile: dict) -> dict | None:
+        """The grounded summary for your own card — three phases like every
+        model call: the stored summary and the profile were read under the
+        lock; phrasing (when `ProfileWriter.due`) runs outside it; the answer
+        is saved under `_relock` only if the profile still digests the same
+        (a note that landed meanwhile is phrased next time). A provider
+        failure keeps the last summary: the card never fails for it."""
+        sources = profile_writer.sources(profile)
+        digest = profile_writer.digest(sources)
+        with _relock(eng):
+            stored = eng.profile_summary()
+        if profile_writer.due(stored, digest, time.time()):
+            _log_llm_input("profile", "\n".join(line for _, line in sources), "")
+            sentences = profile_writer(sources)
+            if sentences:
+                with _relock(eng):
+                    if profile_writer.digest(
+                            profile_writer.sources(eng.profile())) == digest:
+                        eng.save_profile_summary(digest, sentences)
+                        stored = eng.profile_summary()
+        return None if stored is None else {
+            "sentences": stored["sentences"], "created_at": stored["created_at"]}
+
+    def _replay(caller: db.Identity, idempotency_key, *request):
         """(engine, request, earlier result or None): the idempotency check every
         keyed route makes FIRST — before extraction, transcription or intent
         classification, so a retry costs no provider call. `request` is what is
@@ -378,7 +524,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         an IdempotencyConflict (422). Checked again under the write lock for a
         retry that raced the original."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             try:
                 req = ClientRequest.of(idempotency_key, *request)
             except ValueError as exc:
@@ -413,11 +559,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/notes")
     def add_note(
             body: MessageIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
-        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+        eng, req, replay = _replay(caller, idempotency_key,
                                    "notes", body.text, body.revises)
         revises = _revises(body.revises)  # after auth; nothing replays a 422
         if replay is not None:
@@ -428,18 +573,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/entities/{entity_id}/touch")
     def touch(
             entity_id: SqlInt, body: TouchIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         """One tap — "I called / met / messaged them". Saved as the note that
         says it (`Engine.prepare_touch`): same write path, receipt and replay as
         /notes, with the person bound by id (no name resolution, no question)."""
-        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+        eng, req, replay = _replay(caller, idempotency_key,
                                    "touch", str(entity_id), body.channel, body.date)
         with _relock(eng):
             if replay is not None:
-                return _replayed(eng, replay)[1]
+                return {**_replayed(eng, replay)[1],
+                        "every_days": eng.cadence_of(entity_id)}
             try:
                 name = eng.touch_subject(entity_id)
             except ValueError as exc:
@@ -454,20 +599,42 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                              prepared=prepared, request=req)
             except ValueError as exc:          # merged or erased meanwhile
                 raise HTTPException(404, str(exc)) from None
-            if result.get("replayed"):         # a retry that raced this one
-                return _replayed(eng, result)[1]
-            return _note_response(eng, result)
+            body = (_replayed(eng, result)[1] if result.get("replayed")
+                    else _note_response(eng, result))
+            # So the client can offer a rhythm to someone who has none.
+            return {**body, "every_days": eng.cadence_of(entity_id)}
+
+    @api.post("/circles/tag")
+    def tag(
+            body: TagIn,
+            caller: db.Identity = CALLER,
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """"Arjun and Meera are in my college circle" — the note that says it
+        (`extract.tag_transcript`: a group + member_of edges, re-derivable
+        without a model), so names resolve, ask ("which Arjun?") and answer
+        exactly like any note's. A circle may then carry a rhythm (PUT
+        /entities/{id}/cadence) that reaches every member."""
+        try:
+            text = tag_transcript(body.members, body.circle)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        eng, req, replay = _replay(caller, idempotency_key,
+                                   "tag", text)
+        if replay is not None:
+            with _relock(eng):
+                return _replayed(eng, replay)[1]
+        return _save_note(eng, text, req, None)[1]
 
     @api.post("/references/{reference_id}/select")
     def select_reference(
             reference_id: SqlInt, body: ReferenceSelectionIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Choose one existing entity for a held contextual reference."""
         # (a) short lock: validate the pending row, read its note text.
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             try:
                 transcript = eng.reference_transcript(reference_id)
             except ValueError as exc:
@@ -485,8 +652,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/message")
     def message(
             body: MessageIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         """Free-form utterance -> classified intent -> routed result.
@@ -501,7 +667,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         again. `revises` (an edited message) replaces the note its original
         wrote when the edit is a note; a correction corrects on its own terms.
         """
-        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+        eng, req, replay = _replay(caller, idempotency_key,
                                    "message", body.text, body.revises)
         revises = _revises(body.revises)  # after auth; nothing replays a 422
         if replay is not None:
@@ -515,7 +681,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return {"intent": intent.kind}
         if intent.kind == intent_mod.QUESTION:
             return {"intent": intent.kind,
-                    **_synthesize(intent.text, x_user_id, x_internal_token)}
+                    **_synthesize(intent.text, caller)}
         if intent.kind == intent_mod.CORRECTION:
             kind, answer = _apply_correction(eng, intent.text, req)
         else:
@@ -571,8 +737,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/correct")
     def correct(
             body: NoteIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         """Retract what the correction contradicts, assert what it says.
@@ -580,7 +745,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         provenance. Uncertain targets come back as pending_retractions for the
         user to confirm; never silently retract. Keyed like /notes: a retry
         answers the stored outcome and corrects nothing twice."""
-        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+        eng, req, replay = _replay(caller, idempotency_key,
                                    "correct", body.text)
         if replay is not None:
             with _relock(eng):
@@ -590,12 +755,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/forget/{fact_id}")
     def forget(
             fact_id: SqlInt,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Unambiguous manual retraction — briefings already show fact ids."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             row = con.execute(
                 "SELECT id, text FROM fact WHERE id=? AND tenant_id=?",
                 (fact_id, eng.tenant_id)).fetchone()
@@ -607,13 +771,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/forget-edge/{edge_id}")
     def forget_edge(
             edge_id: SqlInt,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Manual edge retraction by id (GET /graph lists edge_id). Append-only:
         status flips to stale — never DELETE."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             names = con.execute(
                 "SELECT e.rowid AS id, e.relation, pa.canonical_name na, "
                 "pb.canonical_name nb FROM edge e "
@@ -632,15 +795,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/notes/audio")
     async def add_audio_note(
             file: UploadFile = File(...),
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         # Checked before transcription: a retried voice note costs no STT call,
         # and a second transcription of the same audio could differ anyway. The
         # audio itself is the fingerprinted payload.
         data = await file.read()
-        eng, req, replay = _replay(x_user_id, x_internal_token, idempotency_key,
+        eng, req, replay = _replay(caller, idempotency_key,
                                    "notes/audio", data)
         if replay is not None:
             with _relock(eng):
@@ -656,11 +818,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             person: str = Form(...), tg_file_id: str | None = Form(None),
             caption: str | None = Form(None),
             file: UploadFile = File(...),
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             path = media.new_path(eng.tenant_id, file.filename)
             with open(path, "wb") as f:
                 f.write(await file.read())
@@ -673,11 +834,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/media/{person}")
     def list_media(
             person: str,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             rows = eng.get_media(person)
         if not rows:
             raise HTTPException(404, f"no photos for: {person}")
@@ -689,11 +849,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/media/file/{media_id}")
     def media_file(
             media_id: SqlInt,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             r = con.execute(
                 "SELECT local_path FROM media WHERE id=? AND tenant_id=?",
                 (media_id, eng.tenant_id)).fetchone()
@@ -707,11 +866,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/confirm")
     def confirm(
             body: ConfirmIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             try:
                 eng.merge_entity(body.dup_id, body.target_id)
             except ValueError as exc:
@@ -721,15 +879,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/split/{fact_id}")
     def split(
             fact_id: SqlInt,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """merge's inverse: 'that fact is about a DIFFERENT person of the same
         name'. Moves everything that fact's note said about that person onto a
         newly created namesake (supersede-and-recreate — history stays). Pure
         DB surgery, no network — safe under the lock."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             try:
                 return eng.split_fact(fact_id)
             except ValueError as exc:
@@ -738,14 +895,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/alias")
     def add_alias(
             body: AliasIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Declare a nickname: both spellings then resolve to the same entity
         and neither ever asks. An ambiguous base name comes back as
         `candidates` (invariant 3 — never guess), retry with '#<id>'."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             try:
                 return eng.add_alias_explicit(body.name, body.alias)
             except ValueError as exc:
@@ -754,11 +910,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/ask")
     def ask(
             q: str, person: str | None = None, top: SqlInt = 5,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
         # Embed the query OUTSIDE the lock (a network call under a semantic
         # embedder — Phase 2 query path), then retrieve under it.
         query_vec = eng.embedder.embed(q)
@@ -771,8 +926,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "event_date": r["event_date"], "event_time": r["event_time"]}
             for r in rows]}
 
-    def _synthesize(q: str, x_user_id: str | None,
-                    x_internal_token: str | None) -> dict:
+    def _synthesize(q: str, caller: db.Identity) -> dict:
         """Answer a question: DB reads under the lock, LLM call outside it,
         then the Q/A turn recorded under the lock again — the recorded turn
         is what lets the NEXT question ("how do you know?") inherit this
@@ -781,7 +935,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             raise HTTPException(
                 501, "synthesis needs llm.provider anthropic|groq in config.yaml")
         with lock:                       # detection+context read the DB
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             prep = Synthesizer(eng, llm).prepare(q)
         _log_llm_input("question synthesis", prep.history + prep.context, q)
         text = llm.complete(prep.prompt, temperature=0.3)  # outside the db lock
@@ -795,19 +949,17 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/answer")
     def answer(
             q: str,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
-        return _synthesize(q, x_user_id, x_internal_token)
+        return _synthesize(q, caller)
 
     @api.get("/brief/{person}")
     def brief(
             person: str,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             items = eng.briefing(person)
         if not items:
             raise HTTPException(404, f"unknown person: {person}")
@@ -820,58 +972,66 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/slice/{person}")
     def slc(
             person: str,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             return {"slice": slice_entity(eng, person)}
 
     @api.get("/entities")
     def entities(
             limit: SqlInt = ENTITIES_PAGE,
             offset: SqlInt = 0,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            q: str | None = None,
+            circle: SqlInt | None = None,
+            view: str = "name",
+            caller: db.Identity = CALLER,
     ):
-        """One page of entities, people first then by name. A 10k-entity graph
+        """One page of entities (`Engine.list_entities`). A 10k-entity graph
         must not become a 10k-row response: `limit` is clamped to
-        1..ENTITIES_MAX_PAGE and `total` lets the caller walk the rest. The sort
-        ends in `p.id` because names are not unique (invariant 12) — without a
-        tiebreak, equal names could reorder between pages and a walker would
-        see one twice and miss another."""
+        1..ENTITIES_MAX_PAGE and `total` lets the caller walk the rest. `q` is
+        a name-prefix search, `circle` a group's members, `view` the order:
+        `name` (people first, by name — ending in id, because names are not
+        unique and pages must not reshuffle mid-walk), `recent` (people you
+        talked to this year, latest first) or `overdue` (past their rhythm).
+        Each row carries its last touch, its distance precomputed."""
         limit = max(1, min(limit, ENTITIES_MAX_PAGE))
         offset = max(0, offset)
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
-            total = con.execute(
-                "SELECT COUNT(*) FROM entity "
-                "WHERE tenant_id=? AND kind != 'self'",
-                (eng.tenant_id,)).fetchone()[0]
-            rows = con.execute(
-                "SELECT p.id, p.canonical_name, p.kind, "
-                "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
-                "AND f.status='active' AND (f.entity_id=p.id OR EXISTS ("
-                "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-                "AND fp.fact_id=f.id AND fp.entity_id=p.id))) facts, "
-                "(SELECT COUNT(*) FROM fact f WHERE f.tenant_id=p.tenant_id "
-                "AND f.status='active' AND f.is_loop=1 AND (f.entity_id=p.id OR EXISTS ("
-                "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-                "AND fp.fact_id=f.id AND fp.entity_id=p.id))) open_loops "
-                "FROM entity p "
-                "WHERE p.tenant_id=? AND p.kind != 'self' "
-                "ORDER BY p.kind='person' DESC, p.canonical_name, p.id "
-                "LIMIT ? OFFSET ?",
-                (eng.tenant_id, limit, offset)).fetchall()
-        return {"entities": [dict(r) for r in rows], "total": total,
+            eng = _require_tenant(caller)
+            try:
+                page = eng.list_entities(q=q, circle=circle, view=view,
+                                         limit=limit, offset=offset)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            rows = [{**r, "last_touch": _touch_body(eng, r["last_touch"])}
+                    for r in page["entities"]]
+        return {"entities": rows, "total": page["total"],
                 "limit": limit, "offset": offset}
+
+    @api.get("/references")
+    def open_references(caller: db.Identity = CALLER):
+        """Every note still waiting on a "which X did you mean?" answer, newest
+        first (`Engine.open_questions`) — a chip that scrolled away is
+        answerable here, through the same POST /references/{id}/select. Each
+        is rendered as a parked /notes answer renders it, plus its note."""
+        with lock:
+            eng = _require_tenant(caller)
+            return {"references": [
+                {**_reference_body(eng, ref), "note_id": ref.note_id,
+                 "transcript": transcript}
+                for ref, transcript in eng.open_questions()]}
 
     @api.get("/facts")
     def facts(
             person: str | None = None,
             entity_id: SqlInt | None = None,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            kind: str = "person",
+            before: SqlInt | None = None,
+            limit: SqlInt | None = None,
+            caller: db.Identity = CALLER,
     ):
         """Active facts with ids — the lookup list for POST /forget/{fact_id}.
 
@@ -883,9 +1043,16 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         listing one of them silently is a wrong answer that looks like a right
         one. `entity_id` is how the answer comes back — the chosen id, no
         re-resolution, no server-side pending state.
+
+        `limit` pages the list newest first by keyset (`before` = the last
+        fact id seen; `next_before` is where the next page starts, null at the
+        end) — never OFFSET, which re-reads every skipped row. Scoped to one
+        entity, the answer is that person's card (`Engine.card`).
         """
+        if kind not in KINDS:
+            raise HTTPException(422, f"kind: one of {', '.join(KINDS)}")
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
         # Same seam as /ask: embed the name OUTSIDE the lock (a network call
         # under a semantic embedder), then resolve + read under it.
         name_vec = (eng.embedder.embed(person)
@@ -893,7 +1060,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with _relock(eng):
             where, args = "", ()
             if entity_id is None and person is not None:
-                decision, pid, cands = eng.resolve_lookup(person,
+                decision, pid, cands = eng.resolve_lookup(person, kind,
                                                           note_vec=name_vec)
                 if decision == eng.ASK:
                     return {"facts": [], "ambiguous": {
@@ -906,24 +1073,36 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
                                (entity_id, eng.tenant_id)).fetchone() is None:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
-                where = ("AND (f.entity_id=? OR EXISTS (SELECT 1 FROM "
-                         "fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-                         "AND fp.fact_id=f.id AND fp.entity_id=?)) ")
-                args = (entity_id, entity_id)
+                held, args = eng.facts_held([entity_id])
+                where = f"AND {held} "
+            if before is not None:
+                where += "AND f.id < ? "
+                args = (*args, before)
+            page = ""
+            if limit is not None:
+                limit = max(1, min(limit, FACTS_MAX_PAGE))
+                page = f"LIMIT {limit + 1}"       # one more: is there a next page?
             rows = con.execute(
                 "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
                 "f.event_time, p.canonical_name "
                 "FROM fact f JOIN entity p ON p.id=f.entity_id "
                 "WHERE f.tenant_id=? AND f.status='active' " + where
-                + "ORDER BY f.id DESC",
+                + "ORDER BY f.id DESC " + page,
                 (eng.tenant_id, *args)).fetchall()
+            more = limit is not None and len(rows) > limit
+            rows = rows[:limit] if more else rows
+            paging = {} if limit is None else {
+                "next_before": rows[-1]["id"] if more else None}
             # Scoped to one entity, the listing is that person's card: who it
-            # is (the id a one-tap touch names) and when you last talked.
-            card = {} if entity_id is None else {
-                "entity_id": entity_id,
-                "last_touch": _touch_body(eng, eng.last_touch([entity_id])
-                                          .get(entity_id))}
-        return {"facts": [
+            # is (the id a one-tap touch names), when you last talked, the
+            # rhythm in force, the briefing, contact details and gifts.
+            card = {}
+            if entity_id is not None:
+                card = eng.card(entity_id)
+                card["last_touch"] = _touch_body(eng, card["last_touch"])
+        if "profile" in card and profile_writer is not None:   # your own card
+            card["summary"] = _profile_summary(eng, card["profile"])
+        return {**paging, "facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
@@ -934,8 +1113,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     def graph(
             person: str | None = None,
             entity_id: SqlInt | None = None,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Nodes + active edges for inspection.
 
@@ -954,13 +1132,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         comes back: the chosen id, no re-resolution, no pending row.
         """
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
         # Same seam as /facts: embed the name OUTSIDE the lock (a network call
         # under a semantic embedder), then resolve + read under it.
         name_vec = (eng.embedder.embed(person)
                     if person is not None and entity_id is None else None)
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             if entity_id is None and person is not None:
                 decision, pid, cands = eng.resolve_lookup(person,
                                                           note_vec=name_vec)
@@ -1023,20 +1201,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @api.get("/export")
     def export(
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Full tenant JSON dump (the backup story). Includes stale facts and
         retracted edges — history is the product."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             return eng.export()
 
     @api.post("/import/contacts")
     async def import_contacts(
             file: UploadFile = File(...),
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Bulk contact import (CSV/vCard): ADDS people to the existing graph.
         Nothing is removed — see /import/graph for the destructive restore.
@@ -1047,17 +1223,109 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if not entries:
             raise HTTPException(422, "no contacts found in file")
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
         prepared = eng.prepare_contacts(entries)
         with _relock(eng):
             return eng.import_contacts(entries, source=file.filename or "upload",
                                        prepared=prepared)
 
+    @api.post("/import/calendar")
+    async def import_calendar(
+            file: UploadFile = File(...),
+            caller: db.Identity = CALLER,
+    ):
+        """An .ics export ADDS its meetings: attendees go through the contact
+        import (an email is a hard identifier), meetings become one note's
+        facts (`Engine.plan_calendar`) — a past one a touch, a coming one a
+        pre-meeting briefing. Parsing and embedding run outside the lock;
+        re-importing the same file writes nothing new."""
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        source = file.filename or "calendar.ics"
+        with lock:
+            eng = _require_tenant(caller)
+        parsed = eng.calendar_events(raw)
+        entries = importer.attendee_entries(parsed["events"])
+        prepared_contacts = eng.prepare_contacts(entries)
+        with _relock(eng):
+            people = (eng.import_contacts(entries, source=source,
+                                          prepared=prepared_contacts)
+                      if entries else {"created": [], "merged": [],
+                                       "needs_review": [], "entities": []})
+            plan = eng.plan_calendar(parsed["events"], entries,
+                                     people["entities"], source)
+        written = _write_plan(eng, plan)
+        skipped = dict(parsed["skipped"])
+        for why, n in plan.skipped.items():
+            skipped[why] = skipped.get(why, 0) + n
+        return {"events": plan.count, "skipped": skipped, "note_id": written,
+                "created": people["created"], "merged": people["merged"],
+                "needs_review": people["needs_review"]}
+
+    @api.post("/import/chat")
+    async def import_chat(
+            file: UploadFile = File(...),
+            partner: str | None = Form(None),
+            entity_id: SqlInt | None = Form(None),
+            caller: db.Identity = CALLER,
+    ):
+        """A one-to-one WhatsApp export ADDS one `message` touch per day you
+        talked (the last year) — dates only, never what was said. The chat
+        partner (the file's name, or `partner`) resolves like a lookup: an
+        ambiguous name answers `ambiguous` and nothing is written, and the
+        answer comes back as `entity_id`; someone unknown is added as a
+        contact. Re-importing writes only days not already logged."""
+        raw = (await file.read()).decode("utf-8", errors="replace")
+        source = file.filename or "chat.txt"
+        try:
+            chat = importer.whatsapp_days(
+                raw, partner or importer.whatsapp_partner(source))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with lock:
+            eng = _require_tenant(caller)
+        name = chat["partner"]
+        entry = {"name": name, "contacts": (
+            [{"channel": "phone", "value": name}]
+            if sum(ch.isdigit() for ch in name) >= 7 else [])}
+        prepared_contacts = eng.prepare_contacts([entry])  # the one embedding
+        with _relock(eng):
+            if entity_id is None:
+                decision, entity_id, cands = eng.resolve_partner(
+                    name, note_vec=prepared_contacts.name_vecs.get(name))
+                if decision == eng.ASK:
+                    return {"ambiguous": {
+                        "reference": name,
+                        "candidates": [eng.describe_entity(i) for i in cands]}}
+                if entity_id is None:
+                    entity_id = eng.import_contacts(
+                        [entry], source=source,
+                        prepared=prepared_contacts)["entities"][0]
+            try:
+                subject = eng.touch_subject(entity_id)
+                plan = eng.plan_history(entity_id, "message", chat["days"], source)
+            except ValueError as exc:          # unknown, SELF, another tenant's
+                raise HTTPException(404, str(exc)) from None
+        return {"entity_id": entity_id, "name": subject, "days": plan.count,
+                "skipped": plan.skipped, "note_id": _write_plan(eng, plan)}
+
+    def _write_plan(eng: Engine, plan) -> int | None:
+        """An import plan through the one write path: embed outside the lock,
+        defer_or_ingest under it. Nothing to write, no note."""
+        if not plan.count:
+            return None
+        prepared = eng.prepare_note(plan.transcript, extraction=plan.extraction,
+                                    bindings=plan.bindings)
+        with _relock(eng):
+            try:
+                return eng.defer_or_ingest(plan.transcript,
+                                           prepared=prepared)["note_id"]
+            except ValueError as exc:          # merged or erased meanwhile
+                raise HTTPException(409, str(exc)) from None
+
     @api.post("/import/graph")
     async def import_graph(
             file: UploadFile = File(...),
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """DESTRUCTIVE restore from an /export dump: the caller's entire graph is
         REPLACED, not merged — merging two id spaces would either duplicate every
@@ -1074,7 +1342,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             raise HTTPException(
                 422, "not a relation_os export: the file isn't valid JSON") from exc
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
         try:
             prepared = eng.prepare_import(payload)
         except ValueError as exc:
@@ -1088,8 +1356,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/clear")
     def clear(
             body: ClearIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """DESTRUCTIVE: delete the caller's entire graph. Irreversible — there is
         no snapshot behind it, so the client must have confirmed with the user
@@ -1107,41 +1374,99 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 422, f"clear needs confirm={CLEAR_CONFIRM!r} — refusing to wipe "
                      f"a graph on an unconfirmed request")
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             done = eng.delete_account() if body.scope == "account" else eng.clear()
         return {"scope": body.scope, **done}
 
     @api.get("/due-briefings")
     def due_briefings(
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
-        """What's coming due for this tenant — a PURE read (no recording), so a
-        manual peek never consumes that day's proactive push. Repeatable."""
+        """What's due for this tenant — a PURE read (no ledger, no clock
+        gates), so a manual peek never consumes a push. Each item names its
+        `reason` (date | reminder | followup | overdue | suggest) and a
+        precomputed `lead`; a suggestion carries the `every_days` offered."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
-            return {"due": eng.due_briefings(within_days=cfg.briefing.within_days)}
+            eng = _require_tenant(caller)
+            return {"due": [i.as_dict() for i in eng.due_items(
+                within_days=cfg.briefing.within_days)]}
 
     @api.post("/due-briefings/claim")
     def claim_due_briefings(
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
-        """Claim what's due FOR PUSHING: returns only facts not yet notified today
-        and records them (notification_log), so repeated polls never re-notify.
-        Separate from the GET so reading is free of side effects."""
+        """What to push NOW (the server owns timing, in the tenant's clock:
+        `Engine.claim_due`). Each item is leased under its `ledger_ids`; the
+        client acks them after a successful send, or they come back after the
+        lease — a failed push is retried, not lost. With `briefing.opener`,
+        a keep-in-touch push also carries `opener` — phrased AFTER the lock is
+        released (invariant 16): the claim is already leased, so a slow
+        provider delays this one answer, never another tenant."""
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
-            due = eng.due_briefings(within_days=cfg.briefing.within_days)
-            sent_date = eng.today_date().isoformat()
-            result = []
-            for entity in due:
-                fresh = [f for f in entity["briefing"]
-                         if eng.mark_notified(f["fact_id"], sent_date)]
-                if fresh:
-                    result.append({"entity_id": entity["entity_id"],
-                                   "entity": entity["entity"], "briefing": fresh})
-        return {"due": result}
+            eng = _require_tenant(caller)
+            due = eng.claim_due(policy, cfg.briefing.within_days)
+        if opener is not None:
+            for item in due:
+                line = opener(item)
+                if line:
+                    item["opener"] = line
+        return {"due": due}
+
+    @api.post("/notifications/ack")
+    def ack_notifications(
+            body: AckIn,
+            caller: db.Identity = CALLER,
+    ):
+        with lock:
+            eng = _require_tenant(caller)
+            return {"acked": eng.ack_notifications(body.ids)}
+
+    @api.post("/facts/{fact_id}/snooze")
+    def snooze_fact(
+            fact_id: SqlInt, body: SnoozeIn,
+            caller: db.Identity = CALLER,
+    ):
+        """⏰ on a reminder: the loop moves (supersession — the old one goes
+        stale), computed in the tenant's clock."""
+        with lock:
+            eng = _require_tenant(caller)
+            try:
+                return eng.snooze_fact(fact_id, body.by)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+
+    @api.put("/entities/{entity_id}/cadence")
+    def set_cadence(
+            entity_id: SqlInt, body: CadenceIn,
+            caller: db.Identity = CALLER,
+    ):
+        """The user's keep-in-touch rhythm for one person — opt-in only."""
+        with lock:
+            eng = _require_tenant(caller)
+            try:
+                return eng.set_cadence(entity_id, body.every_days)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+
+    @api.post("/entities/{entity_id}/snooze")
+    def snooze_nudges(
+            entity_id: SqlInt, body: QuietIn,
+            caller: db.Identity = CALLER,
+    ):
+        """"Not now" on a keep-in-touch nudge: none about them for `days`."""
+        with lock:
+            eng = _require_tenant(caller)
+            try:
+                return {"entity_id": entity_id,
+                        "until": eng.snooze_nudges(entity_id, body.days)}
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
 
     @api.get("/tenants/push-roster")
     def push_roster(
@@ -1164,8 +1489,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/tenant/tz")
     def set_tz(
             body: TzIn,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         """Set the caller's IANA timezone (empty clears it -> server-local). This
         fixes 'yesterday'/'today' resolution for offset users before a wrong
@@ -1176,7 +1500,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         raw = body.tz.strip()
         if not raw:                                    # explicit clear
             with lock:
-                eng = _require_tenant(x_user_id, x_internal_token)
+                eng = _require_tenant(caller)
                 db.set_tenant_tz(con, eng.tenant_id, None)
             return {"tz": None}
         tz = resolve_tz(raw)
@@ -1185,27 +1509,30 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 422, f"unknown timezone: {raw!r} — use an IANA name "
                      f"like Asia/Kolkata or Europe/London")
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             db.set_tenant_tz(con, eng.tenant_id, tz)
         return {"tz": tz}
 
     @api.post("/loops/{fact_id}/resolve")
     def resolve(
             fact_id: SqlInt,
-            x_user_id: str | None = Header(None, alias=TENANT_HEADER),
-            x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            caller: db.Identity = CALLER,
     ):
         with lock:
-            eng = _require_tenant(x_user_id, x_internal_token)
+            eng = _require_tenant(caller)
             if not eng._owns_fact(fact_id):
                 raise HTTPException(404, f"unknown fact: {fact_id}")
             eng.resolve_loop(fact_id)
         return {"resolved": fact_id}
 
     # Expose for tests that need to inject tenant without going through Depends.
-    app.state.make_engine = _require_tenant  # type: ignore[attr-defined]
+    # test seam: an engine for an identity (`provider:subject` or Identity)
+    app.state.make_engine = lambda ident: _require_tenant(  # type: ignore[attr-defined]
+        ident if isinstance(ident, db.Identity) else db.Identity.parse(ident))
     app.state.lock = lock                    # type: ignore[attr-defined]
     app.include_router(api)     # after every route is declared on it
+    app.mount(PAGE_PATH, _PageFiles(directory=miniapp.STATIC_DIR, html=True),
+              name="page")
     return app
 
 

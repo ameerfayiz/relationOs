@@ -1,0 +1,64 @@
+/* Telegram sets --tg-theme-* on the document (light or dark, the user's own
+   theme); the fallbacks are for a browser in development. */
+:root {
+  --bg: var(--tg-theme-bg-color, #fff);
+  --fg: var(--tg-theme-text-color, #1b1b1b);
+  --hint: var(--tg-theme-hint-color, #8a8a8a);
+  --link: var(--tg-theme-link-color, #2a7ae2);
+  --btn: var(--tg-theme-button-color, #2a7ae2);
+  --btn-fg: var(--tg-theme-button-text-color, #fff);
+  --card: var(--tg-theme-secondary-bg-color, #f2f3f5);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font: 15px/1.4 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg); color: var(--fg);
+}
+#tabs {
+  position: sticky; top: 0; z-index: 2; display: flex; gap: 4px; padding: 8px;
+  background: var(--bg); border-bottom: 1px solid var(--card);
+}
+#tabs button {
+  flex: 1; padding: 8px 4px; border: 0; border-radius: 8px; font: inherit;
+  background: var(--card); color: var(--fg);
+}
+#tabs button.on { background: var(--btn); color: var(--btn-fg); }
+main { padding: 8px 12px 64px; }
+h2 { font-size: 18px; margin: 12px 0 4px; }
+h3 { font-size: 13px; margin: 16px 0 6px; color: var(--hint);
+     text-transform: uppercase; letter-spacing: .04em; }
+.card { background: var(--card); border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
+.lead { font-weight: 600; }
+.muted { color: var(--hint); }
+.small { font-size: 13px; }
+.row { display: flex; align-items: center; gap: 8px; padding: 10px 0;
+       border-bottom: 1px solid var(--card); }
+.row .grow { flex: 1; min-width: 0; }
+.row .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tap { cursor: pointer; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chips button, button.chip {
+  border: 1px solid var(--btn); background: transparent; color: var(--link);
+  border-radius: 16px; padding: 5px 10px; font: inherit; font-size: 14px;
+}
+.chips button.primary { background: var(--btn); color: var(--btn-fg); }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 8px;
+         background: var(--btn); color: var(--btn-fg); }
+.fact { padding: 6px 0; border-bottom: 1px solid var(--card); }
+.fact .acts { display: flex; gap: 10px; margin-top: 2px; }
+.fact .acts button { border: 0; background: none; color: var(--link); padding: 0;
+                     font: inherit; font-size: 13px; }
+.hl { border-left: 3px solid var(--btn); padding-left: 8px; }
+input[type=search], input[type=text], textarea, select {
+  width: 100%; font: inherit; padding: 9px 10px; border-radius: 10px;
+  border: 1px solid var(--card); background: var(--bg); color: var(--fg);
+}
+textarea { min-height: 120px; resize: vertical; }
+.bar { display: flex; gap: 8px; margin: 8px 0; }
+.bar select { width: auto; }
+button.big { width: 100%; padding: 11px; border: 0; border-radius: 10px; font: inherit;
+             background: var(--btn); color: var(--btn-fg); margin-top: 8px; }
+#toast {
+  position: fixed; left: 12px; right: 12px; bottom: 16px; padding: 10px 12px;
+  border-radius: 10px; background: var(--fg); color: var(--bg); text-align: center;
+}

@@ -164,7 +164,10 @@ RELATIONS = {
     "leads": {"leader", "leader_of", "head", "head_of", "ceo", "ceo_of",
               "founder", "founder_of", "president", "president_of", "mla",
               "mla_of", "represents"},
-    "located_in": {"based_in", "lives_in", "from", "hometown", "home_town"},
+    "located_in": {"based_in", "lives_in", "from", "hometown", "home_town",
+                   "located", "located_at", "situated_in", "situated_at",
+                   "based_at", "based_out_of", "headquartered_in", "lives_at",
+                   "resides_in", "stays_in"},
     # Business / professional relations. reports_to is functional (one line
     # manager); the rest are multi-valued (a person has many clients, backers, …).
     "reports_to": {"reports_to", "reporting_to", "reports", "manager", "boss",
@@ -190,6 +193,12 @@ _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
 # text can carry). Lives here with RELATIONS because functional-ness is a
 # property of the vocabulary; correct.py re-exports it for its callers.
 FUNCTIONAL_RELATIONS = {"works_at", "spouse", "located_in", "leads", "reports_to"}
+
+# One-value relations whose values NEST: a place lies inside a bigger place, so
+# "in Trivandrum" after "in Technopark" (Technopark located_in Trivandrum) is
+# the same answer at a coarser grain — not a move, not a namesake. The engine
+# reads containment from the graph's own located_in chain (`Engine._contradicts`).
+NESTED_RELATIONS = {"located_in"}
 
 # Possessive role phrases ("Disha's dad", "Zoho's employee") → graph relation.
 # Every canon + synonym is a valid role word; keeps role-ref in lockstep with
@@ -393,7 +402,49 @@ def date_anchors(note_ts: float, tz=None) -> str:
                      f"next {name}={iso(m[f'next {nm}'])}")
     lines.append(f"last week={iso(m['last week'])}, "
                  f"next week={iso(m['next week'])}")
+    # Months (invariant 11 for years): "in March" said in December is next
+    # year's March when it is a plan and this year's when it is a memory. The
+    # tense is the model's to read; the year is never its to compute — both
+    # readings are listed and the user's own words select, as with weekdays.
+    mo = [f"{_MONTH_FULL[i]}={recent:%Y-%m}|{upcoming:%Y-%m}"
+          for i, (recent, upcoming) in enumerate(_month_occurrences(today))]
+    lines.append(f"last month={_month_window(today, -1).start[:7]}, "
+                 f"this month={today:%Y-%m}, "
+                 f"next month={_month_window(today, 1).start[:7]}")
+    lines.append("months (past|upcoming): " + ", ".join(mo))
+    # The clock twin (invariant 11 for times): "in 2 hours" is copied, never
+    # added — a listed time that crosses midnight carries its date.
+    now = _dt.datetime.fromtimestamp(note_ts, tz)
+    times = [f"now={now:%H:%M}"]
+    for phrase, (d, t) in _relative_time_map(note_ts, tz).items():
+        if phrase in _TIME_LADDER_SHOWN:
+            times.append(f"{phrase}={t}" if d == iso(today) else f"{phrase}={d} {t}")
+    lines.append("times: " + ", ".join(times))
     return "\n".join(lines)
+
+
+# Relative TIME phrases -> minutes from the note's instant: the clock twin of
+# _relative_day_map, shared by the prompt (date_anchors) and B5's licensing so
+# a time the model copied from the prompt is the time licensing expects.
+_TIME_LADDER = (("in 30 minutes", 30), ("in half an hour", 30),
+                ("in an hour", 60), ("in 1 hour", 60), ("in 2 hours", 120),
+                ("in 3 hours", 180))
+_TIME_LADDER_SHOWN = {"in 30 minutes", "in 1 hour", "in 2 hours", "in 3 hours",
+                      "tonight"}
+TONIGHT = "20:00"
+
+
+def _relative_time_map(note_ts: float, tz=None) -> dict[str, tuple[str, str]]:
+    """phrase -> (ISO date, HH:MM) in the tenant's calendar. Elapsed minutes are
+    added to the instant, not to the wall clock, so a DST change in between
+    cannot shift the answer by an hour."""
+    out = {}
+    for phrase, minutes in _TIME_LADDER:
+        t = _dt.datetime.fromtimestamp(note_ts + minutes * 60, tz)
+        out[phrase] = (t.date().isoformat(), f"{t:%H:%M}")
+    out["tonight"] = (_dt.datetime.fromtimestamp(note_ts, tz).date().isoformat(),
+                      TONIGHT)
+    return out
 
 
 def _parse_time(s: str) -> str | None:
@@ -518,9 +569,36 @@ _EXPLICIT_DATE = re.compile(
 _MONTH_NAMES = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
                 r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|"
                 r"nov(?:ember)?|dec(?:ember)?")
-_MONTH_DATE = re.compile(                               # "august 3" / "3 aug"
-    r"\b(?:%s)\.?\s+\d{1,2}\b|\b\d{1,2}\s+(?:%s)\b" % (_MONTH_NAMES, _MONTH_NAMES),
-    re.I)
+_ORD = r"\d{1,2}(?:st|nd|rd|th)?"
+_MONTH_DATE = re.compile(               # "august 3" / "aug 3rd" / "3 aug" / "3rd of august"
+    r"\b(?:%(m)s)\.?\s+%(d)s\b|\b%(d)s\s+(?:of\s+)?(?:%(m)s)\b"
+    % {"m": _MONTH_NAMES, "d": _ORD}, re.I)
+# A month word licenses future dates IN THAT MONTH — "in March", "mid-March",
+# "by June", and just as much "shaadi March mein hai" (a postposition) or a
+# lowercase voice transcript. Evidence is per month rather than per phrase
+# shape: a preposition list is one language's grammar, and the harm B5 guards
+# against (a date the model invented) cannot hide behind a month the user
+# named, since the date must fall in it. "may"/"march" as verbs license only
+# May/March dates, which the model has no reason to invent from a verb.
+_MONTH_WORDS = tuple(re.compile(r"\b(?:%s)\b" % alt, re.I)
+                     for alt in _MONTH_NAMES.split("|"))     # January first
+_MONTH_FULL = ["January", "February", "March", "April", "May", "June", "July",
+               "August", "September", "October", "November", "December"]
+
+
+def _month_occurrences(today: _dt.date) -> list[tuple[_dt.date, _dt.date]]:
+    """For each month (January first): (its most recent start, its upcoming
+    start) relative to `today` — the year a month name means as a memory and
+    as a plan. The current month is both: "in December" said in December is
+    this one either way. The one home of month-name arithmetic."""
+    out = []
+    for m in range(1, 13):
+        recent = _dt.date(today.year - (m > today.month), m, 1)
+        upcoming = _dt.date(today.year + (m < today.month), m, 1)
+        out.append((recent, upcoming))
+    return out
+
+
 _FUZZY_DATE = re.compile(                               # a real but imprecise span
     r"\b(?:next|last|this|coming|past|the)\s+(?:month|year|quarter|weekend|fortnight)\b"
     r"|\bin\s+(?:a|an|\d+)\s+(?:day|week|month|year)s?\b"
@@ -676,13 +754,72 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
     if (_EXPLICIT_DATE.search(text) or _MONTH_DATE.search(text)
             or _FUZZY_DATE.search(text)):
         return                                     # explicit/fuzzy evidence: keep all
+    months = {f"-{m:02d}-" for m, rx in enumerate(_MONTH_WORDS, 1)
+              if rx.search(text)}
     licensed = {iso for phrase, iso in _relative_date_map(note_ts, tz).items()
                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
-    today_iso = _dt.datetime.fromtimestamp(note_ts, tz).date().isoformat()
+    # "in 3 hours" said at 22:00 names tomorrow.
+    licensed |= {d for phrase, (d, _) in _relative_time_map(note_ts, tz).items()
+                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date()
+    days = _relative_day_map(today)
+    for name in _WEEKDAYS:
+        # A bare "Friday" is one of the two readings the prompt lists ("this
+        # Friday" / "next Friday"); either is the user's word, not invented.
+        nm = name.lower()
+        if _BARE_WEEKDAY[nm].search(text):
+            licensed |= {days[f"this {nm}"].isoformat(),
+                         days[f"next {nm}"].isoformat()}
+    today_iso = today.isoformat()
+    dated = [(f, normalize_event(f.event_date, f.event_time)[0])
+             for f in ext.facts]
+    unlicensed = [(f, d) for f, d in dated
+                  if d and d > today_iso and d not in licensed
+                  and d[4:8] not in months]
+    # The transcript names exactly ONE future day that no fact carries, and
+    # the facts carry exactly ONE future day it never names: the model misread
+    # the phrase ("next Friday" -> this week's Friday, despite the listed
+    # anchor) — once, even when it copied that day onto a fact and its loop.
+    # The phrase is the user's and its day is computed here, so the date is
+    # repaired, not dropped: dropping it silently turned a reminder into one
+    # that never fires. Anything less clear-cut is dropped as before.
+    unclaimed = {d for d in licensed if d > today_iso} - {d for _, d in dated}
+    if len({d for _, d in unlicensed}) == 1 and len(unclaimed) == 1:
+        day = unclaimed.pop()
+        for f, _ in unlicensed:
+            f.event_date = day
+        return
+    for f, _ in unlicensed:
+        f.event_date = f.event_time = f.recurrence = None
+
+
+_BARE_WEEKDAY = {d.lower(): re.compile(
+    r"(?<!last )(?<!this )(?<!next )\b%s\b" % d.lower()) for d in _WEEKDAYS}
+
+# A transcript naming a clock time or a part of the day licenses the time the
+# model chose for it; otherwise only a listed relative time ("in 2 hours") does.
+_CLOCK = re.compile(
+    r"\b\d{1,2}(?::\d{2})?\s*[ap]\.?m\b|\b\d{1,2}:\d{2}\b"
+    r"|\b(?:noon|midnight|o'?clock|morning|afternoon|evening|night|tonight"
+    r"|lunch(?:time)?|dinner(?:time)?|breakfast)\b", re.I)
+
+
+def _license_future_times(ext: "Extraction", transcript: str, note_ts: float,
+                          tz=None) -> None:
+    """B5 for the clock: a FUTURE event_time the transcript gives no evidence
+    for is dropped (the date stays). A timed loop is a reminder that fires at
+    that minute — an invented "17:00" is a push at the wrong time."""
+    text = (transcript or "").lower()
+    if _CLOCK.search(text):
+        return
+    now = _dt.datetime.fromtimestamp(note_ts, tz)
+    now_key = (now.date().isoformat(), f"{now:%H:%M}")
+    licensed = {v for phrase, v in _relative_time_map(note_ts, tz).items()
+                if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
     for f in ext.facts:
-        canon, _ = normalize_event(f.event_date, f.event_time)
-        if canon and canon > today_iso and canon not in licensed:
-            f.event_date = f.event_time = f.recurrence = None
+        d, t = normalize_event(f.event_date, f.event_time)
+        if d and t and (d, t) > now_key and (d, t) not in licensed:
+            f.event_time = None
 
 
 # ---- B7 nickname backstop ----
@@ -776,7 +913,7 @@ def _normalize_interactions(ext: Extraction, note_ts: float, tz=None) -> None:
 
 
 def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
-                         tz=None) -> Extraction:
+                         tz=None, dates_licensed: bool = False) -> Extraction:
     """The single extraction-normalization boundary (invariant-11 style: model
     output never reaches storage unfiltered). Pure and idempotent — no DB, no
     network; normalizing twice equals once. Mutates and returns the same object.
@@ -793,7 +930,10 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
       B5  Date licensing — a FUTURE event_date the transcript licenses no phrase
           for is dropped to NULL, exactly as invariant 11 drops an unparseable
           date. Conservative: a dangling "next" licenses nothing; "met today"
-          and "birthday august 3" keep their dates.
+          and "birthday august 3" keep their dates; a bare weekday licenses
+          both readings the prompt lists. Times likewise: a future event_time
+          stands only on a clock phrase, a part of the day, or a listed
+          relative time ("in 2 hours" -> the prompt's own value).
       B7  Nickname backstop — a quoted `calls <name> "<nick>"` recovers the
           nickname into aliases (the prompt stays primary).
       B12 Blank-name guard — a name that is empty or whitespace names nobody.
@@ -809,6 +949,28 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           open loop, or dated in the future -> no interaction; undated -> the
           note's day in the tenant calendar. Runs after B5, so a date B5
           refused is re-derived from the note, never from the model.
+      B15 One spelling per note — a slot naming a declared entity by another
+          case or spacing ("voicestack" beside the declared "Voicestack")
+          takes the declared spelling. Ingest keys the note's new entities by
+          spelling, so the variant used to fall through to a fresh resolve —
+          under the default kind, a second node.
+      B16 Typed relation ends — a name the extraction never declares, met
+          only as the far end of a relation that always ends in an org or a
+          place (RELATION_OBJECT_KINDS: "works at voicestack"), is declared
+          with that kind. Ingest's undeclared-name default is `person`, and
+          kinds never cross-match in ER, so the org named properly later was
+          a second node. A declared kind always wins (the model may know "I
+          work for Arjun" means a person); a name the note also uses any other
+          way stays undeclared (no evidence beats contradictory evidence).
+      B14 Bare roles — a person named by a role word alone ("Dad", "Boss")
+          is the note-taker's: `_link_bare_roles` adds the edge that name
+          states when the extraction has none between them.
+
+    `dates_licensed`: the dates came from structured data the ENGINE parsed
+    (a calendar file, a chat export's timestamps, a tapped date), not from a
+    model reading prose, so there is no phrase to license them and nothing
+    to hallucinate — B5 is skipped. Every other guard still runs (B13 still
+    makes a future meeting no touch).
     """
     ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
 
@@ -819,8 +981,148 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
             p.person = _strip_new_prefix(p.person)
 
     _drop_blank_names(ext)
+    _one_spelling(ext)
+    _type_relation_objects(ext)
 
-    _license_future_dates(ext, transcript, note_ts, tz)
+    if not dates_licensed:
+        _license_future_dates(ext, transcript, note_ts, tz)
+        _license_future_times(ext, transcript, note_ts, tz)
     _normalize_interactions(ext, note_ts, tz)
     _recover_quoted_nicknames(ext, transcript)
+    _link_bare_roles(ext)
     return ext
+
+
+# The far end of a relation that only ever ends in an organization or a place
+# ("A works_at B": B is an org). B16 types an undeclared name by it; the
+# person-to-person relations, and the ambiguous ones (member_of: a circle or
+# a club), are absent — no kind is better than a guessed one.
+RELATION_OBJECT_KINDS = {"works_at": "org", "studied_at": "org", "leads": "org",
+                         "located_in": "place"}
+
+
+def _one_spelling(ext: "Extraction") -> None:
+    """B15: every slot that names a declared entity uses its declared
+    spelling (case- and space-insensitive equality)."""
+    declared = {_casefold_name(e.mention): e.mention for e in ext.entities}
+
+    def same(name: str) -> str:
+        return declared.get(_casefold_name(name), name) if name else name
+
+    for f in ext.facts:
+        f.person = same(f.person)
+        for p in f.participants:
+            p.person = same(p.person)
+    for e in ext.edges:
+        e.a, e.b = same(e.a), same(e.b)
+    for c in ext.contacts:
+        c.person = same(c.person)
+    for g in ext.gifts:
+        g.person = same(g.person)
+    aliases: dict[str, list[str]] = {}
+    for name, nicks in ext.aliases.items():
+        bucket = aliases.setdefault(same(name), [])
+        bucket.extend(n for n in nicks if n not in bucket)
+    ext.aliases = aliases
+
+
+def _type_relation_objects(ext: "Extraction") -> None:
+    """B16: declare an undeclared name met only as the org/place end of a
+    typed relation, with that kind. The near end of a NESTED relation is no
+    other use: its values nest, so whatever is located somewhere may itself be
+    a place ("Technopark located_in Trivandrum" after "X located_in
+    Technopark" types Technopark a place, not a person)."""
+    declared = {_casefold_name(e.mention) for e in ext.entities}
+    kinds: dict[str, set[str]] = {}
+    spelled: dict[str, str] = {}
+    other: set[str] = set()                 # used some other way: no inference
+    for e in ext.edges:
+        rel = normalize_relation(e.relation)
+        kind = RELATION_OBJECT_KINDS.get(rel)
+        near = () if rel in NESTED_RELATIONS else ((e.a, None),)
+        for name, typed in (*near, (e.b, kind)):
+            key = _casefold_name(name)
+            if typed is None:
+                other.add(key)
+            else:
+                kinds.setdefault(key, set()).add(typed)
+                spelled.setdefault(key, name)
+    other |= {_casefold_name(p.person) for f in ext.facts for p in f.participants}
+    other |= {_casefold_name(c.person) for c in ext.contacts}
+    other |= {_casefold_name(g.person) for g in ext.gifts}
+    for key, found in kinds.items():
+        name = spelled[key]
+        if (key in declared or key in other or len(found) != 1
+                or is_self_mention(name) or is_pronoun_mention(name)
+                or is_role_phrase(name)):
+            continue
+        ext.entities.append(EntityOut(name, found.pop()))
+        declared.add(key)
+
+
+# Relations a bare role word can hold to the note-taker: person to person.
+# The org/place ones (works_at, leads, ...) have an organization at one end,
+# and "knows" is spelled by words ("met", "contact") that are not names.
+_SELF_ROLES = set(ROLE_WALK) - {"works_at", "studied_at", "member_of", "leads",
+                                "located_in", "knows"}
+
+
+def _casefold_name(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _link_bare_roles(ext: "Extraction") -> None:
+    """B14: a person NAMED by a bare role word ("Dad", "Amma", "Boss", "my
+    sister" said as "Sis") is the note-taker's — nobody calls someone else's
+    father "Dad" in their own notes; someone else's is a role phrase ("Riya's
+    mom", B1). The relationship is the whole content of such a name, so it
+    is written as the edge the name states, unless the extraction already
+    relates the two: live, "Dad has a cardiology appointment" stored a "Dad"
+    with no edge to the user, and "how is my father doing?" had nothing to
+    walk. The direction is role_walk's, with the note-taker as the base."""
+    linked = {frozenset((_casefold_name(e.a), _casefold_name(e.b)))
+              for e in ext.edges if is_self_mention(e.a) or is_self_mention(e.b)}
+    for ent in ext.entities:
+        rel = role_relation(ent.mention)
+        if ent.kind != "person" or rel not in _SELF_ROLES:
+            continue
+        if any(_casefold_name(ent.mention) in pair for pair in linked):
+            continue
+        a, b = (("user", ent.mention) if role_walk(ent.mention, rel) == "object"
+                else (ent.mention, "user"))
+        ext.edges.append(EdgeOut(a, rel, b))
+
+
+# ---- engine-authored notes --------------------------------------------------
+# A note the engine writes from a structured action (a /tag) carries a
+# transcript the engine can turn back into the SAME extraction, without any
+# model: answering a parked "which Arjun?" re-extracts the note's transcript,
+# and a model handed "(tagged: …)" would guess. Engine._extract consults this
+# before the configured extractor.
+
+_TAG_NOTE = re.compile(r"^\(tagged: (?P<members>.+) = (?P<circle>[^=]+)\)$")
+
+
+def tag_transcript(members: list[str], circle: str) -> str:
+    """"Arjun, Meera are in my college circle" as an engine-authored note."""
+    names = [" ".join(m.split()) for m in members]
+    circle = " ".join(circle.split())
+    if not circle or not names or any(not n or "," in n or "=" in n for n in names) \
+            or "=" in circle:
+        raise ValueError("tag: name the people (comma-separated) and one circle")
+    return f"(tagged: {', '.join(dict.fromkeys(names))} = {circle})"
+
+
+def synthetic_extraction(transcript: str) -> Extraction | None:
+    """The extraction of an engine-authored note, or None for anything else.
+    A circle is a `group` (a NAMED circle — invariant 10); each member is a
+    person (or SELF, by the usual self-mention rule) with a `member_of` edge."""
+    m = _TAG_NOTE.match(transcript.strip())
+    if m is None:
+        return None
+    circle = m.group("circle").strip()
+    members = [n.strip() for n in m.group("members").split(",") if n.strip()]
+    return Extraction(
+        entities=[EntityOut(circle, kind="group")]
+        + [EntityOut(n) for n in members if not is_self_mention(n)],
+        edges=[EdgeOut(n, "member_of", circle) for n in members])

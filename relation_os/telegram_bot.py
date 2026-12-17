@@ -9,6 +9,8 @@ Usage in chat:
   (voice/audio message)   -> transcribed (whisper-large-v3-turbo) and saved as note
   (photo + caption)       -> photo attached to the person named in the caption
   (.csv/.vcf attachment)  -> bulk contact import: ADDS people (one note per file)
+  (.ics attachment)       -> calendar import: ADDS meetings (attendees as contacts)
+  (.txt attachment)       -> WhatsApp chat export: the days you talked, as touches
   (.json attachment)      -> graph restore from an /export dump: REPLACES the
                              whole graph, so it always asks before it wipes
   /photo <person>         -> sends that person's latest photo
@@ -99,6 +101,10 @@ _HELP_TEXT = (
     "• Voice or audio -> I transcribe and remember it\n"
     "• Photo with a person's name in the caption -> attached to that person\n"
     "• A .csv/.vcf contact file -> I import those contacts\n"
+    "• A calendar .ics export -> I import your meetings (and brief you 30 min "
+    "before the next ones)\n"
+    "• A WhatsApp chat export (.txt) -> I log the days you talked (dates only, "
+    "never what was said)\n"
     "• A .json file from /export -> I restore that backup (I ask first: a "
     "restore replaces everything)\n"
     "\n"
@@ -122,6 +128,8 @@ _HELP_TEXT = (
     "/brief <person> - show the top-3 briefing for a person\n"
     "/entities [page] - list entities, 50 per page (/entities 2 for the next)\n"
     "/facts [person] - list active facts with ids (all, or one person's)\n"
+    "/me - what I know about you: what you told me, your people, how you "
+    "keep in touch lately, who is slipping\n"
     "/graph [person] - show nodes and active edges (with edge ids; all, "
     "or one person's connected neighborhood)\n"
     "/photo <person> - send that person's latest photo\n"
@@ -131,6 +139,9 @@ _HELP_TEXT = (
     "/alias <name> = <nickname> - teach me another name for someone "
     "(e.g. /alias Dishana = Disha)\n"
     "/done <fact_id> - resolve an open loop\n"
+    "/every <name> <2w|1m|90d|off> - keep in touch: nudge me when it's been longer\n"
+    "/tag <name>, <name> = <circle> - put people in a circle (/every <circle> "
+    "<2m> sets a rhythm for all of them)\n"
     "/forget <fact_id> - retract a fact I got wrong\n"
     "/delete-edge <edge_id> - retract a wrong relationship\n"
     "/briefings - what's coming up in the next few days\n"
@@ -154,6 +165,46 @@ class Reply:
 TOUCH_CHIPS = (("call", "📞"), ("met", "☕"), ("message", "💬"))
 
 
+_CATEGORY_WORDS = {"wrk": "work", "int": "interests", "fam": "family",
+                   "hea": "health", "pre": "preferences", "evt": "events"}
+
+
+def _render_profile(r: dict) -> str:
+    """Your own card (`/me`): the server's computed profile — and its grounded
+    summary when one is on — in a few glanceable lines. Every value is the
+    server's (counts, cadence phrases); nothing here is inferred."""
+    p, lines = r["profile"], ["👤 You"]
+    summary = r.get("summary")
+    if summary:
+        lines.append("✍️ " + " ".join(s["text"] for s in summary["sentences"]))
+    by_cat: dict[str, list[str]] = {}
+    for f in p["about"]:
+        by_cat.setdefault(f["category"], []).append(f["text"])
+    lines += [f"• {_CATEGORY_WORDS.get(c, c)}: {'; '.join(t)}"
+              for c, t in by_cat.items()]
+    if not by_cat:
+        lines.append("• nothing about you yet — tell me ('I work at …', "
+                     "'I love hiking')")
+    if p["relationships"]:
+        lines.append("people: " + ", ".join(
+            (f"{e['relation'].replace('_', ' ')} {e['name']}"
+             if e["direction"] == "out"
+             else f"your {e['relation'].replace('_', ' ')} {e['name']}")
+            for e in p["relationships"]))
+    pat = p["pattern"]
+    if pat["people"]:
+        mix = ", ".join(f"{n} {c}" for c, n in pat["channels"].items())
+        most = ", ".join(f"{t['name']} ({t['days']}d)" for t in pat["top"])
+        lines.append(f"last {pat['days']} days: {pat['people']} people · {mix}"
+                     f" · most: {most}")
+    else:
+        lines.append(f"last {pat['days']} days: no conversations logged")
+    for s in p["slipping"]:
+        lines.append(f"☕ {s['name']} — {s['days']} days (you aim for "
+                     f"{s['phrase']})")
+    return "\n".join(lines)
+
+
 def _touch_row(entity_id: int, name: str | None = None) -> list[dict]:
     """"I just called / met / messaged them" as one row of chips
     (`t:<entity_id>:<channel>`). `name` labels the row when a message carries
@@ -161,6 +212,38 @@ def _touch_row(entity_id: int, name: str | None = None) -> list[dict]:
     return [{"text": (f"{icon} {name}" if name else f"{icon} {channel}")[:64],
              "callback_data": f"t:{entity_id}:{channel}"}
             for channel, icon in TOUCH_CHIPS]
+
+
+# Keep-in-touch rhythm chips (days); 0 = none. One spelling with /every.
+CADENCE_CHIPS = (("2w", 14), ("1m", 30), ("3m", 90))
+_CADENCE_UNIT = {"d": 1, "w": 7, "m": 30, "y": 365}
+
+
+def _cadence_row(entity_id: int) -> list[dict]:
+    return [{"text": f"🔁 {label}", "callback_data": f"e:{entity_id}:{days}"}
+            for label, days in CADENCE_CHIPS]
+
+
+def _days_label(days: int) -> str:
+    """A rhythm chip's label: 14 -> '2 weeks', 30 -> 'month', 90 -> '3 months'."""
+    if days % 30 == 0:
+        n = days // 30
+        return "month" if n == 1 else f"{n} months"
+    if days == 365:
+        return "year"
+    if days % 7 == 0:
+        n = days // 7
+        return "week" if n == 1 else f"{n} weeks"
+    return f"{days} days"
+
+
+def _cadence_days(spec: str) -> int | None:
+    """'2w' -> 14, '1m' -> 30, '90d' -> 90, 'off' -> 0; else None."""
+    spec = spec.strip().lower()
+    if spec in ("off", "never", "none", "no"):
+        return 0
+    m = re.fullmatch(r"(\d{1,4})\s*([dwmy])", spec)
+    return int(m.group(1)) * _CADENCE_UNIT[m.group(2)] if m else None
 
 
 def chunk_text(text: str, limit: int = 4096) -> list[str]:
@@ -334,6 +417,11 @@ _BY_STATUS = {
     401: "🔒 I don't recognise you — this bot is restricted.",
     429: "⏳ I'm being rate-limited right now. Give it a moment and try again.",
     501: "⚙️ I need an LLM provider for that — set llm.provider in config.yaml.",
+    # The server's model-provider boundary: the request wrote nothing.
+    502: "⚙️ My language model refused that request — the server's LLM "
+         "settings need a look. Nothing was saved.",
+    503: "⏳ My language model is busy right now — nothing was saved. "
+         "Send it again in a minute.",
 }
 
 
@@ -394,6 +482,8 @@ class Bot:
         # A sent export waits here (per sender, not per chat — it is that user's
         # graph at stake) until they tap the warning. file_id, name, parked_at.
         self._pending_restore: dict[int, tuple[str, str, float]] = {}
+        # A chat export waiting for "which Meera?" — (file_id, name, parked_at).
+        self._pending_chat: dict[int, tuple[str, str, float]] = {}
         # Same idea for /clear and /deleteaccount: the tap, not the command, is
         # the decision. scope ("graph" | "account", the server's ClearIn.scope),
         # parked_at.
@@ -481,6 +571,8 @@ class Bot:
 
     CONTACT_EXTS = (".csv", ".vcf", ".vcard")
     GRAPH_EXTS = (".json",)
+    CALENDAR_EXTS = (".ics",)
+    CHAT_EXTS = (".txt",)
     RESTORE_TTL = 600.0            # seconds a parked restore stays tappable
 
     def handle_document(self, file_id: str, filename: str, user_id: int):
@@ -492,8 +584,13 @@ class Bot:
         name = filename or "upload"
         if name.lower().endswith(self.GRAPH_EXTS):
             return self._offer_restore(file_id, name, user_id)
+        if name.lower().endswith(self.CALENDAR_EXTS):
+            return self._import_calendar(file_id, name, user_id)
+        if name.lower().endswith(self.CHAT_EXTS):
+            return self._import_chat(file_id, name, user_id)
         if not name.lower().endswith(self.CONTACT_EXTS):
-            return ("send a .csv or .vcf to import contacts, or a .json from "
+            return ("send a .csv or .vcf to import contacts, an .ics calendar "
+                    "export, a WhatsApp chat export (.txt), or a .json from "
                     "/export to restore your whole graph "
                     "(other files aren't something I can read yet)")
         data = self._tg_file(file_id)
@@ -509,6 +606,50 @@ class Bot:
             lines.append(f"❓ is '{x['name']}' the same as {describe(x['target'])}? "
                          f"→ /merge {x['dup_id']} {x['target_id']}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _skipped(skipped: dict) -> str:
+        parts = [f"{n} {why}" for why, n in skipped.items() if n]
+        return f" · skipped: {', '.join(parts)}" if parts else ""
+
+    def _import_calendar(self, file_id: str, filename: str, user_id: int) -> str:
+        data = self._tg_file(file_id)
+        r = _http_multipart(f"{self.api}/import/calendar", {},
+                            {"file": (filename, data, "text/calendar")},
+                            headers=self.tenant_headers(user_id))
+        lines = [f"📅 imported {filename}: {r['events']} meeting(s) — "
+                 f"{len(r['created'])} new people, {len(r['merged'])} I already "
+                 f"knew{self._skipped(r['skipped'])}"]
+        for x in r["needs_review"]:
+            lines.append(f"❓ is '{x['name']}' the same as {describe(x['target'])}? "
+                         f"→ /merge {x['dup_id']} {x['target_id']}")
+        return "\n".join(lines)
+
+    def _import_chat(self, file_id: str, filename: str, user_id: int,
+                     entity_id: int | None = None):
+        """A WhatsApp export: the days you talked become touches. A chat
+        partner with namesakes is asked like /facts asks — the file is parked
+        (like a restore) until the tap names who it is."""
+        data = self._tg_file(file_id)
+        r = _http_multipart(f"{self.api}/import/chat",
+                            {} if entity_id is None else {"entity_id": str(entity_id)},
+                            {"file": (filename, data, "text/plain")},
+                            headers=self.tenant_headers(user_id))
+        amb = r.get("ambiguous")
+        if amb:
+            self._pending_chat[user_id] = (file_id, filename, time.time())
+            return Reply(f"❓ Which {amb['reference']} is this chat with?",
+                         [[{"text": f"• {describe(c)}"[:64],
+                            "callback_data": f"w:{c['id']}"}]
+                          for c in amb["candidates"]])
+        return (f"💬 {r['name']}: logged {r['days']} day(s) you talked"
+                f"{self._skipped(r['skipped'])}")
+
+    def _run_chat(self, user_id: int, entity_id: int) -> str:
+        pending = self._pending_chat.pop(user_id, None)
+        if pending is None or time.time() - pending[2] > self.RESTORE_TTL:
+            return "✋ that import isn't open any more — send the chat again."
+        return self._import_chat(pending[0], pending[1], user_id, entity_id)
 
     def _offer_restore(self, file_id: str, filename: str, user_id: int) -> Reply:
         """Park a sent export and ask first. A restore deletes everything this user
@@ -644,12 +785,59 @@ class Bot:
                 f"no active facts for {who}" if who else "no active facts")
         if r.get("entity_id") is None:          # the whole graph's listing
             return text
+        if r.get("profile") is not None:         # "/facts me": your own card
+            return _render_profile(r)
         # One person's listing is their card: when you last talked, and the
         # one-tap log of the next time.
         touch = r.get("last_touch")
         head = (f"last touch: {touch['channel']} {touch['ago']}" if touch
                 else "no conversation logged yet")
         return Reply(f"{head}\n{text}", [_touch_row(r["entity_id"])])
+
+    def _set_cadence(self, entity_id: int, days: int, th: dict) -> str:
+        r = _http("PUT", f"{self.api}/entities/{entity_id}/cadence",
+                  {"every_days": days or None}, headers=th)
+        if r.get("every_days") is None:
+            return "🔕 no keep-in-touch rhythm for them"
+        return f"🔁 I'll nudge you when it's been longer than {r['span']}"
+
+    def _every(self, arg: str, th: dict):
+        """/every <name> <2w|1m|90d|off>: a rhythm for one person, the name
+        resolved exactly like /facts (an ambiguous one asks first)."""
+        name, _, spec = arg.strip().rpartition(" ")
+        days = _cadence_days(spec)
+        if not name.strip() or days is None:
+            return "usage: /every <name> <2w|1m|90d|off>"
+        try:
+            r = _http("GET", f"{self.api}/facts?"
+                      + urllib.parse.urlencode({"person": name.strip()}),
+                      headers=th)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            # Not a person: a circle's rhythm reaches all its members.
+            r = _http("GET", f"{self.api}/facts?" + urllib.parse.urlencode(
+                {"person": name.strip(), "kind": "group"}), headers=th)
+        amb = r.get("ambiguous")
+        if amb:
+            return Reply(f"❓ Which {amb['reference']} did you mean?",
+                         [[{"text": f"• {describe(c)}"[:64],
+                            "callback_data": f"e:{c['id']}:{days}"}]
+                          for c in amb["candidates"]])
+        return self._set_cadence(r["entity_id"], days, th)
+
+    def _tag(self, arg: str, th: dict, key: str | None):
+        """/tag Arjun, Meera = college — saved as the note that says it, so a
+        name resolves (and asks) like any note's and the receipt shows the
+        links."""
+        names, sep, circle = arg.partition("=")
+        members = [n.strip() for n in names.split(",") if n.strip()]
+        if not sep or not members or not circle.strip():
+            return "usage: /tag <name>, <name> = <circle>"
+        return self._render_note(_http(
+            "POST", f"{self.api}/circles/tag",
+            {"members": members, "circle": circle.strip()},
+            headers={**th, **_key_header(key)}))
 
     @staticmethod
     def _render_touch(r: dict) -> str:
@@ -814,7 +1002,25 @@ class Bot:
     # ---- proactive briefings (Phase 4.1) ----
     @staticmethod
     def _due_text(entity: dict) -> str:
-        lines = [f"🔔 {entity['entity']} — coming up:"]
+        reason = entity.get("reason", "date")
+        if reason == "reminder":
+            f = entity["briefing"][0]
+            return f"⏰ {entity['lead']}{event_suffix(f)}"
+        if reason == "suggest":
+            return f"💡 {entity['lead']}"
+        if reason == "meeting":                   # the meeting, then its briefing
+            return "\n".join([f"📅 {entity['lead']}"]
+                             + [("🔁 " if f["is_loop"] else "• ") + f["text"]
+                                + event_suffix(f) for f in entity["briefing"][1:]])
+        if reason in ("overdue", "followup"):
+            facts = entity["briefing"][reason == "followup":]   # a follow-up's lead names its first
+            lines = [("☕ " if reason == "overdue" else "💬 ") + entity["lead"]]
+            lines += [("🔁 " if f["is_loop"] else "• ") + f["text"]
+                      + event_suffix(f) for f in facts]
+            if entity.get("opener"):
+                lines.append(f"✍️ {entity['opener']}")
+            return "\n".join(lines)
+        lines = [f"🔔 {entity.get('lead') or entity['entity'] + ' — coming up'}:"]
         for f in entity["briefing"]:
             d = f["days_until"]
             when = "today" if d == 0 else f"in {d} day{'s' if d != 1 else ''}"
@@ -824,19 +1030,52 @@ class Bot:
 
     @classmethod
     def _render_due(cls, entity: dict) -> Reply:
-        """One person's push: what is coming up, and the one-tap log of the
-        conversation it prompts."""
-        return Reply(cls._due_text(entity), [_touch_row(entity["entity_id"])])
+        """One push, by why it was made: a dated briefing or a keep-in-touch
+        nudge carries the one-tap log of the conversation it prompts (the
+        nudge also a "not now"); a reminder carries done / snooze; a rhythm
+        suggestion its yes / no thanks (the `e:` cadence callback — "no" sets
+        none, and the offer is never repeated)."""
+        reason = entity.get("reason", "date")
+        if reason == "suggest":
+            eid = entity["entity_id"]
+            return Reply(cls._due_text(entity), [[
+                {"text": f"🔁 yes, every {_days_label(entity['every_days'])}",
+                 "callback_data": f"e:{eid}:{entity['every_days']}"},
+                {"text": "no thanks", "callback_data": f"e:{eid}:0"}]])
+        if reason == "meeting":                   # a heads-up: nothing to tap yet
+            return Reply(cls._due_text(entity))
+        if reason == "reminder":
+            fid = entity["briefing"][0]["fact_id"]
+            return Reply(cls._due_text(entity), [[
+                {"text": "✅ done", "callback_data": f"d:{fid}"},
+                {"text": "⏰ 1h", "callback_data": f"z:{fid}:1h"},
+                {"text": "⏰ tomorrow", "callback_data": f"z:{fid}:tomorrow"}]])
+        rows = [_touch_row(entity["entity_id"])]
+        if reason == "overdue":
+            rows.append([{"text": "⏰ not this week",
+                          "callback_data": f"q:{entity['entity_id']}"}])
+        return Reply(cls._due_text(entity), rows)
 
     def push_due_briefings(self, user_id: int) -> int:
         """Claim and push this user's due briefings, one message per person. Uses
         the CLAIM endpoint (records to notification_log), so repeated polls never
         re-notify. For a private chat the chat_id equals the Telegram user_id."""
-        r = _http("POST", f"{self.api}/due-briefings/claim",
-                  headers=self.tenant_headers(user_id))
-        for entity in r.get("due", []):
-            self.send(user_id, self._render_due(entity))
-        return len(r.get("due", []))
+        th = self.tenant_headers(user_id)
+        r = _http("POST", f"{self.api}/due-briefings/claim", headers=th)
+        delivered, sent = [], 0
+        for item in r.get("due", []):
+            try:
+                self.send(user_id, self._render_due(item))
+            except Exception as e:                             # noqa: BLE001
+                # Not acknowledged: the server offers it again after the lease.
+                print(f"push failed for {user_id}: {e}")
+                continue
+            sent += 1
+            delivered += item.get("ledger_ids", [])
+        if delivered:
+            _http("POST", f"{self.api}/notifications/ack", {"ids": delivered},
+                  headers=th)
+        return sent
 
     def push_roster(self) -> list[int]:
         """Who proactive briefings go to: the allow-list when there is one,
@@ -922,6 +1161,8 @@ class Bot:
                                  f"({r['total']} total)")
                 footer = _page_footer(r, len(lines), page, "/entities")
                 return "\n".join(lines + ([footer] if footer else []))
+            if text == "/me" or text.startswith("/me "):
+                text = "/facts me"     # your card: the same read, the same renderer
             if text.startswith("/facts"):
                 who = text[len("/facts"):].strip()
                 url = f"{self.api}/facts"
@@ -945,6 +1186,10 @@ class Bot:
                 _http("POST", f"{self.api}/confirm",
                       {"dup_id": dup, "target_id": target}, headers=th)
                 return f"merged #{dup} → #{target}"
+            if text.startswith("/every"):
+                return self._every(text[len("/every"):], th)
+            if text.startswith("/tag"):
+                return self._tag(text[len("/tag"):], th, key)
             if text.startswith("/done "):
                 fid = int(text.split()[1])
                 _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
@@ -1106,7 +1351,28 @@ class Bot:
                 r = _http("POST", f"{self.api}/entities/{entity_id}/touch",
                           {"channel": channel},
                           headers={**th, **_key_header(key)})
-                return self._render_touch(r)
+                text = self._render_touch(r)
+                if r.get("every_days") is None and not r.get("replayed"):
+                    # Someone with no rhythm yet: offer one, never set one.
+                    return Reply(text + "\nkeep in touch with them every…",
+                                 [_cadence_row(entity_id)])
+                return text
+            if parts[0] == "e":                    # a keep-in-touch rhythm chosen
+                return self._set_cadence(int(parts[1]), int(parts[2]), th)
+            if parts[0] == "d":                    # a reminder done
+                fid = int(parts[1])
+                _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
+                return "✅ done"
+            if parts[0] == "z":                    # a reminder snoozed
+                r = _http("POST", f"{self.api}/facts/{int(parts[1])}/snooze",
+                          {"by": parts[2]}, headers=th)
+                return f"⏰ moved to{event_suffix(r)}"
+            if parts[0] == "q":                    # a nudge: not now
+                _http("POST", f"{self.api}/entities/{int(parts[1])}/snooze",
+                      {"days": 7}, headers=th)
+                return "⏰ ok — no nudge about them for a week"
+            if parts[0] == "w":                    # which person a chat export is with
+                return self._run_chat(uid, int(parts[1]))
             if parts[0] == "gi":                   # confirmed: replace the graph
                 return self._run_restore(uid)
             if parts[0] == "gx":
@@ -1158,6 +1424,13 @@ class Bot:
         allowed = set(self.cfg.telegram.allowed_user_ids)
         print("bot up; allowed users: "
               + ("ALL" if not allowed else str(sorted(allowed))))
+        menu = self.cfg.telegram.menu_button()   # a bad URL fails the start
+        if menu is not None:
+            try:
+                _http("POST", f"{self.tg}/setChatMenuButton", {"menu_button": menu})
+                print(f"mini app: {self.cfg.telegram.webapp_url}")
+            except Exception as exc:              # the chat works without it
+                print(f"could not set the Mini App menu button: {exc}")
         if self.cfg.briefing.enabled:
             threading.Thread(target=self._briefing_loop, daemon=True).start()
             print(f"proactive briefings on (every {self.cfg.briefing.poll_seconds}s, "

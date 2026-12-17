@@ -20,7 +20,6 @@ import json
 import math
 import re
 import struct
-import urllib.parse
 
 from .db import EMBED_DIM
 
@@ -93,11 +92,12 @@ class HashEmbedder(Embedder):
 
 class GeminiEmbedder(Embedder):
     """gemini-embedding-001 truncated to EMBED_DIM via Matryoshka
-    (outputDimensionality) and L2-normalized client-side, so every stored blob
+    (`dimensions`) and L2-normalized client-side, so every stored blob
     format stays identical to the hash space — only `tag` differs. Reuses
     llm.post() so provider retry/backoff comes free (invariant 14)."""
 
     tag = "gemini-embedding-001-256"
+    BATCH = 100        # texts per request: a re-embed is N/100 calls, not N
 
     def __init__(self, api_key: str = "", model: str = "gemini-embedding-001"):
         self.api_key = api_key
@@ -108,18 +108,20 @@ class GeminiEmbedder(Embedder):
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         from . import llm
-        model = urllib.parse.quote(self.model, safe="-_.")
-        key = urllib.parse.quote(self.api_key, safe="")
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:embedContent?key={key}")
         out: list[list[float]] = []
-        for t in texts:
-            data = llm.post(url, json.dumps({
-                "model": f"models/{self.model}",
-                "content": {"parts": [{"text": t}]},
-                "outputDimensionality": EMBED_DIM,
-            }).encode(), {"Content-Type": "application/json"})
-            out.append(_l2(data["embedding"]["values"]))
+        for i in range(0, len(texts), self.BATCH):
+            chunk = texts[i:i + self.BATCH]
+            data = llm.post(f"{llm.GEMINI_OPENAI_BASE}/embeddings", json.dumps({
+                "model": self.model, "input": chunk, "dimensions": EMBED_DIM,
+            }).encode(), {"Content-Type": "application/json",
+                          **llm.bearer(self.api_key)})
+            # The response omits a zero `index` (proto3 default elision), so
+            # order by index with 0 as the default rather than trusting order.
+            rows = sorted(data["data"], key=lambda r: r.get("index", 0))
+            if len(rows) != len(chunk):
+                raise ValueError(f"embedder returned {len(rows)} vectors "
+                                 f"for {len(chunk)} texts")
+            out.extend(_l2(r["embedding"]) for r in rows)
         return out
 
 

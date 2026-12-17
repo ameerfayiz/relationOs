@@ -36,7 +36,7 @@ relation-os = "relation_os.cli:main"
 packages = ["relation_os"]
 
 [tool.setuptools.package-data]
-relation_os = ["config.example.yaml"]
+relation_os = ["config.example.yaml", "webapp/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "relation_os.__version__" }

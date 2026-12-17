@@ -231,7 +231,7 @@ class _FakeLLM:
     def __init__(self, reply):
         self.reply = reply
 
-    def complete(self, prompt, temperature=0.0, max_tokens=None):
+    def complete(self, prompt, temperature=0.0, max_tokens=None, json_mode=False):
         return self.reply
 
 

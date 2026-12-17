@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from fastapi.testclient import TestClient
 
 import relation_os.telegram_bot as tb
-from relation_os.config import Config
+from relation_os.config import BriefingConfig, Config
 from relation_os.server import create_app
 from tests.conftest import make_engine, tenant_headers
 
@@ -26,7 +26,7 @@ def test_due_briefings_picks_upcoming_and_caps_at_three():
     e.ingest(f"person: Arjun; int: gym @{at(0)}")              # today
     e.ingest(f"person: Arjun; pre: dinner @{at(3)}")           # 4th due -> capped out
 
-    due = e.due_briefings(within_days=3, today=ts)
+    due = [d.as_dict() for d in e.due_items(within_days=3, now=ts)]
     arjun = next(d for d in due if d["entity"] == "Arjun")
     texts = [f["text"] for f in arjun["briefing"]]
     assert len(arjun["briefing"]) == 3                         # invariant 4 hard cap
@@ -40,18 +40,20 @@ def test_due_briefings_yearly_uses_nearest_occurrence():
     tomorrow = e.today_date(ts) + timedelta(days=1)
     bday = f"2000-{tomorrow.month:02d}-{tomorrow.day:02d}"     # years ago, recurs yearly
     e.ingest(f"person: Meera; fam: birthday @{bday} !yearly")
-    due = e.due_briefings(within_days=3, today=ts)
+    due = [d.as_dict() for d in e.due_items(within_days=3, now=ts)]
     meera = next(d for d in due if d["entity"] == "Meera")
     assert meera["briefing"][0]["days_until"] == 1             # nearest occurrence, not 25 years
 
 
-def test_mark_notified_is_idempotent_per_day():
+def test_a_lease_is_granted_once_per_day():
     e = make_engine()
     e.ingest("person: Arjun; hea: surgery @2026-07-17")
     fid = e.con.execute("SELECT id FROM fact").fetchone()["id"]
-    assert e.mark_notified(fid, "2026-07-16") is True          # first push
-    assert e.mark_notified(fid, "2026-07-16") is False         # deduped same day
-    assert e.mark_notified(fid, "2026-07-17") is True          # a new day resets
+    first = e._lease("date", "2026-07-16", fact_id=fid, now=1000.0)
+    assert first is not None                                    # first push
+    e.ack_notifications([first], now=1001.0)
+    assert e._lease("date", "2026-07-16", fact_id=fid, now=5000.0) is None
+    assert e._lease("date", "2026-07-17", fact_id=fid, now=5000.0)  # a new day
 
 
 def _seed_due(c, h):
@@ -60,9 +62,14 @@ def _seed_due(c, h):
            headers=h)
 
 
+# Pushes open at any hour: these tests are about the ledger, not the clock.
+ALWAYS = BriefingConfig(hour=0, quiet_start=0, quiet_end=0)
+
+
 def test_get_due_briefings_is_a_pure_read(tmp_path):
     """The manual peek must never consume that day's proactive push."""
-    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"),
+                                     briefing=ALWAYS)))
     h = tenant_headers()
     _seed_due(c, h)
     first = c.get("/v1/due-briefings", headers=h).json()["due"]
@@ -75,11 +82,14 @@ def test_get_due_briefings_is_a_pure_read(tmp_path):
 
 
 def test_claim_due_briefings_dedups_within_a_day(tmp_path):
-    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"))))
+    c = TestClient(create_app(Config(db_path=str(tmp_path / "t.db"),
+                                     briefing=ALWAYS)))
     h = tenant_headers()
     _seed_due(c, h)
     first = c.post("/v1/due-briefings/claim", headers=h).json()["due"]
     assert first and first[0]["entity"] == "Arjun"
+    c.post("/v1/notifications/ack", json={"ids": first[0]["ledger_ids"]},
+           headers=h)
     # a second claim the same day returns nothing (already notified)
     assert c.post("/v1/due-briefings/claim", headers=h).json()["due"] == []
     # but the pure read still shows it

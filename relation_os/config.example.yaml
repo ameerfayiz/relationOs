@@ -39,16 +39,31 @@ server:
   # Dev only: start with no token. Honored only when host is a loopback
   # address, and only safe when no reverse proxy forwards to this port.
   allow_unauthenticated: false
+  # Debugging only: also log the text sent to the model (users' facts, names,
+  # questions). Sizes are always logged; contents never are unless this is on.
+  log_prompts: false
 
 telegram:
   bot_token: ""           # from @BotFather
   allowed_user_ids: []    # Telegram numeric user ids; empty = allow everyone (each gets own graph)
   server_url: http://127.0.0.1:8321
   poll_timeout: 30
+  webapp_url: ""          # the Mini App: https://<your host>/app/ (the server serves it);
+                          # "" = no menu button. Needs bot_token on the SERVER too
 
 briefing:
   enabled: false          # proactive push of upcoming dated facts/loops — to
                           # allowed_user_ids, or to every user when that list is empty
   within_days: 3          # look-ahead window
-  hour: 8                 # intended local push hour (tenant timezone)
-  poll_seconds: 3600      # how often the bot polls /due-briefings
+  hour: 8                 # digests (what's coming up, keep-in-touch) wait for
+                          # this local hour (the user's timezone)
+  quiet_start: 22         # quiet hours [start, end), local: only reminders the
+  quiet_end: 7            # user timed push inside them; equal values = none
+  poll_seconds: 60        # how often the bot asks; the server decides timing
+  opener: false           # add a one-line suggested message to keep-in-touch
+                          # pushes (one LLM call each; needs llm.provider)
+
+profile:
+  summary: false          # /me: add a few model-phrased sentences about you,
+                          # each citing the facts it rests on (re-phrased at most
+                          # weekly, only when they changed; needs llm.provider)

@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sqlite3
+import statistics
 import time
 import zoneinfo
 from dataclasses import dataclass, field
@@ -17,12 +18,12 @@ from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
-                      INTERACTIONS, KINDS, ROLE_REF,
-                      Extraction, FactOut,
+                      INTERACTIONS, KINDS, NESTED_RELATIONS, ROLE_REF,
+                      Extraction, FactOut, FactParticipantOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
                       normalize_interaction, normalize_relation, role_relation,
-                      role_walk)
+                      role_walk, synthetic_extraction)
 
 RRF_K = 60
 # The shape of `Engine.export()` — the portable backup/restore format, which
@@ -40,6 +41,79 @@ DATE_TAU_DAYS = 14.0
 # graph, and "your knows" reads badly besides. describe_entity prefers a real
 # fact over it, and only falls back to it when there is nothing else to say.
 _GENERIC_SELF_RELATIONS = {"knows"}
+
+# Proactive pushes.
+LEASE_S = 600                  # a claimed, unacknowledged push is retried after this
+REMINDER_GRACE_S = 6 * 3600    # a reminder this late is stale, not urgent
+OVERDUE_CAP = 3                # keep-in-touch nudges per day (glanceable, invariant 4)
+DUE_SCAN_CAP = 200             # dated facts one look-ahead reads
+MAX_CADENCE_DAYS = 3650
+SNOOZES = ("1h", "tomorrow")
+MEETING_LEAD_S = 30 * 60       # a pre-meeting briefing this long before the event
+IMPORT_HISTORY_DAYS = 365      # how far back an imported history reaches
+CALENDAR_AHEAD_DAYS = 90
+# The People list's views (list_entities): by name; people you talked to in
+# the last RECENT_DAYS, latest first; people past their rhythm, furthest first.
+ENTITY_VIEWS = ("name", "recent", "overdue")
+RECENT_DAYS = 365
+OPEN_QUESTIONS_CAP = 50   # parked references a Review screen lists at once
+# The note-taker's own profile (Engine.profile): what they said about
+# themselves, their relationships, and how they keep in touch lately.
+PROFILE_DAYS = 90              # the contact-pattern window
+PROFILE_ABOUT_CAP = 3          # self facts shown per category, newest first
+PROFILE_EDGES_CAP = 12         # relationships shown, named relations before "knows"
+PROFILE_TOP = 5                # people you talked to on the most days
+PROFILE_SLIPPING = 3           # people furthest past their rhythm
+NEST_DEPTH = 8                 # containment levels read (desk → campus → city → state …)
+PROFILE_CATEGORIES = ("wrk", "int", "pre", "fam", "hea", "evt")  # display order       # and a calendar import forward
+FOLLOWUP_CAP = 3               # "ask how it went" pushes per day
+FOLLOWUP_DAYS = (1, 3)         # a one-shot event this many days ago is worth asking about
+FOLLOWUP_CATEGORIES = ("hea", "evt", "fam")
+SUGGEST_CAP = 1                # rhythm suggestions per day — an offer, not a feed
+SUGGEST_RECENT_DAYS = 14       # only someone touched lately is worth an offer
+SUGGEST_MIN_TOUCHES = 3        # distinct days of contact before a rhythm is a rhythm
+CADENCE_PRESETS = (7, 14, 30, 60, 90, 180, 365)
+_TOUCH_VERB = {"met": "you met", "call": "you called", "message": "you messaged",
+               "video": "your video call with", "email": "you emailed"}
+
+
+def cadence_phrase(days: int) -> str:
+    """A rhythm in words, precomputed for the push (invariant 11)."""
+    return {1: "daily", 7: "weekly", 14: "every 2 weeks", 30: "monthly",
+            60: "every 2 months", 90: "every 3 months", 180: "every 6 months",
+            365: "yearly"}.get(days, f"every {days} days")
+
+
+def cadence_span(days: int) -> str:
+    """A rhythm as a stretch of time ("longer than a month")."""
+    return {7: "a week", 14: "2 weeks", 30: "a month", 60: "2 months",
+            90: "3 months", 180: "6 months", 365: "a year"}.get(days, f"{days} days")
+
+
+def gap_phrase(days: float) -> str:
+    """A typical gap between touches, in words ("every 3 weeks")."""
+    if days <= 1:
+        return "every day"
+    if days < 14:
+        return f"every {round(days)} days"
+    if days < 60:
+        n = round(days / 7)
+        return "every week" if n == 1 else f"every {n} weeks"
+    n = round(days / 30.44)
+    return "every month" if n == 1 else f"every {n} months"
+
+
+def suggest_cadence(dates) -> tuple[float, int] | None:
+    """(median gap in days, suggested rhythm) from the days someone was in
+    touch, or None below SUGGEST_MIN_TOUCHES distinct days. Pure arithmetic —
+    the "intelligence" is the user's own history: 1.5 × the median gap (room
+    for a normal late week), snapped to the nearest preset by ratio."""
+    days = sorted({_dt.date.fromisoformat(d) for d in dates if d})
+    if len(days) < SUGGEST_MIN_TOUCHES:
+        return None
+    gap = statistics.median((b - a).days for a, b in zip(days, days[1:]))
+    target = 1.5 * gap
+    return gap, min(CADENCE_PRESETS, key=lambda p: abs(math.log(p / target)))
 
 
 def _event_epoch(event_date, recurrence: str | None = None,
@@ -157,6 +231,63 @@ class PreparedNote:
     # person by id): analysis starts from them and never re-scores them, and
     # defer_or_ingest re-checks each id under the lock.
     bindings: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PushPolicy:
+    """When pushes may go out, in the TENANT's local hours (config.briefing).
+    Digests wait for `hour`; quiet hours [quiet_start, quiet_end) hold them —
+    equal ends mean none. A reminder ignores both: the user chose its time."""
+    hour: int = 8
+    quiet_start: int = 22
+    quiet_end: int = 7
+
+    def quiet(self, hour: int) -> bool:
+        a, b = self.quiet_start, self.quiet_end
+        if a == b:
+            return False
+        return a <= hour < b if a < b else (hour >= a or hour < b)
+
+    def digest_open(self, local: _dt.datetime) -> bool:
+        return local.hour >= self.hour and not self.quiet(local.hour)
+
+
+@dataclass
+class DueItem:
+    """One push: why (`reason`: date | reminder | meeting | followup |
+    overdue | suggest), about whom, its precomputed headline, ≤3 facts (invariant 4),
+    and for a suggestion the rhythm offered."""
+    reason: str
+    entity_id: int
+    entity: str
+    lead: str
+    facts: list[dict]
+    every_days: int | None = None
+
+    def as_dict(self) -> dict:
+        out = {"reason": self.reason, "entity_id": self.entity_id,
+               "entity": self.entity, "lead": self.lead,
+               "briefing": self.facts}
+        if self.every_days is not None:
+            out["every_days"] = self.every_days
+        return out
+
+
+@dataclass
+class ImportPlan:
+    """A history import's one note: its transcript, the facts, the people
+    already bound to them, and what was left out (and why)."""
+    transcript: str
+    extraction: Extraction
+    bindings: dict[str, int]
+    count: int
+    skipped: dict[str, int]
+
+
+def _attendee_key(attendee: dict) -> str:
+    """An attendee's identity within one import: the email, else the name."""
+    email = (attendee.get("email") or "").strip().lower()
+    return email or " ".join((attendee.get("name") or "").split())
 
 
 @dataclass
@@ -402,18 +533,29 @@ class Engine:
         compatible; normalize_extraction is pure, so it is safe outside the lock
         (invariant 16)."""
         tz = self._tzinfo()
-        if extraction is not None:      # built by the engine itself (a touch)
+        # An extraction the caller built (a touch, an import) carries dates
+        # the engine parsed from structured data: licensed by construction.
+        licensed = extraction is not None
+        if extraction is None:          # a note the engine authored (a /tag)
+            extraction = synthetic_extraction(transcript)
+        if extraction is not None:      # built by the engine itself
             ext = extraction
         elif tz is not None:
             ext = self.extractor.extract(transcript, ts, tz=tz)
         else:
             ext = self.extractor.extract(transcript, ts)
-        return normalize_extraction(ext, transcript, ts, tz)
+        return normalize_extraction(ext, transcript, ts, tz,
+                                    dates_licensed=licensed)
 
     def _owns_entity(self, pid: int) -> bool:
         return self.con.execute(
             "SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
             (pid, self.tenant_id)).fetchone() is not None
+
+    def _kind_of(self, entity_id: int) -> str | None:
+        row = self.con.execute("SELECT kind FROM entity WHERE id=? AND tenant_id=?",
+                               (entity_id, self.tenant_id)).fetchone()
+        return None if row is None else row["kind"]
 
     def _owns_fact(self, fact_id: int) -> bool:
         return self.con.execute(
@@ -469,11 +611,126 @@ class Engine:
             if day > self.today_date(ts).isoformat():
                 raise ValueError("a touch is something that happened — "
                                  f"{day} is in the future")
-        text = INTERACTION_TEXT[channel]
-        ext = Extraction(facts=[FactOut(name, text, "evt", event_date=day,
-                                        interaction=channel)])
-        return self.prepare_note(f"(logged: {text} {name})", ts, extraction=ext,
+        ext = Extraction(facts=self._touch_facts(name, channel, [day]))
+        return self.prepare_note(f"(logged: {INTERACTION_TEXT[channel]} {name})",
+                                 ts, extraction=ext,
                                  bindings={self._reference_key(name): entity_id})
+
+    @staticmethod
+    def _touch_facts(name: str, channel: str, days) -> list[FactOut]:
+        """The fact a note saying "I called Arjun (on D)" extracts — one per
+        day. The touch's ONE shape: a tap, an imported chat history."""
+        return [FactOut(name, INTERACTION_TEXT[channel], "evt", event_date=d,
+                        interaction=channel) for d in days]
+
+    # ---------------- history imports (calendar, chat) ----------------
+    # An import is ONE note carrying many facts whose people are already
+    # bound (`ImportPlan.bindings`), so it goes through the one write path —
+    # prepare_note outside the lock (one embedding batch for the file),
+    # defer_or_ingest under it — never asks "which Arjun?", and re-importing
+    # the same file writes nothing new (a fact already stored is skipped).
+
+    def calendar_events(self, text: str) -> dict:
+        """An .ics export's events in this tenant's clock and import window
+        (`importer.ics_events`). NO DB access — it runs outside the lock."""
+        from .importer import ics_events
+        return ics_events(text, self._tzinfo(), self.today_date(),
+                          IMPORT_HISTORY_DAYS, CALENDAR_AHEAD_DAYS)
+
+    def plan_calendar(self, events: list[dict], entries: list[dict],
+                      entity_ids: list[int | None], source: str) -> "ImportPlan":
+        """Calendar events (importer.ics_events, already in the tenant's clock)
+        as one note's facts. `entries`/`entity_ids` are the attendees as
+        import_contacts resolved them (an email is a hard identifier), in the
+        same order. Each meeting is an `evt` fact about its first attendee
+        with the rest as participants; a past one is a touch (`video` when it
+        was online, else `met` — B13 drops it from a future one). SELF never
+        attends its own meetings; an event nobody else is left in, or one
+        already stored, is skipped."""
+        who = {_attendee_key(e): pid for e, pid in zip(entries, entity_ids)
+               if pid is not None and pid != self.self_id}
+        known = self._dated_facts([e["date"] for e in events])
+        facts, bindings, skipped = [], {}, {"no one else": 0, "already saved": 0}
+        for ev in events:
+            people = list(dict.fromkeys(
+                k for k in (_attendee_key(a) for a in ev["attendees"]) if k in who))
+            if not people:
+                skipped["no one else"] += 1
+                continue
+            text = ev["summary"] or "meeting"
+            if (who[people[0]], ev["date"], text.casefold()) in known:
+                skipped["already saved"] += 1
+                continue
+            known.add((who[people[0]], ev["date"], text.casefold()))
+            for k in people:
+                bindings[self._reference_key(k)] = who[k]
+            facts.append(FactOut(
+                people[0], text, "evt", event_date=ev["date"],
+                event_time=ev.get("time"),
+                recurrence="yearly" if ev.get("yearly") else None,
+                interaction="video" if ev.get("online") else "met",
+                participants=[FactParticipantOut(k) for k in people[1:]]))
+        return ImportPlan(f"(calendar import: {source}; {len(facts)} events)",
+                          Extraction(facts=facts), bindings, len(facts), skipped)
+
+    def _dated_facts(self, dates) -> set[tuple[int, str, str]]:
+        """(subject, date, casefolded text) of the live dated facts across
+        `dates`' span — one read on fact_dated per recurrence class."""
+        dates = sorted(d for d in dates if d)
+        if not dates:
+            return set()
+        out = set()
+        for r in self.con.execute(
+                "SELECT entity_id, event_date, text FROM fact WHERE tenant_id=? "
+                "AND status='active' AND recurrence IS NULL "
+                "AND event_date IS NOT NULL AND event_date BETWEEN ? AND ? "
+                "UNION ALL SELECT entity_id, event_date, text FROM fact "
+                "WHERE tenant_id=? AND status='active' AND recurrence='yearly' "
+                "AND event_date IS NOT NULL",
+                (self.tenant_id, dates[0], dates[-1], self.tenant_id)):
+            out.add((r["entity_id"], r["event_date"], r["text"].casefold()))
+        return out
+
+    def plan_history(self, entity_id: int, channel: str, days,
+                     source: str, now: float | None = None) -> "ImportPlan":
+        """A conversation history (the DAYS someone was in touch — never what
+        was said) as one note of touches: the last IMPORT_HISTORY_DAYS, one
+        per day, skipping days already logged on that channel — so the
+        last-talked and rhythm features work from the first day."""
+        if channel not in INTERACTIONS:
+            raise ValueError(f"unknown channel {channel!r}")
+        name = self.touch_subject(entity_id)
+        today = self.today_date(now)
+        lo = (today - _dt.timedelta(days=IMPORT_HISTORY_DAYS)).isoformat()
+        have = {r["event_date"] for r in self._touch_rows([entity_id])
+                if r["interaction"] == channel}
+        window = sorted({d for d in days if lo <= d <= today.isoformat()})
+        new = [d for d in window if d not in have]
+        skipped = {"already saved": len(window) - len(new),
+                   "out of range": len(set(days)) - len(window)}
+        return ImportPlan(
+            f"(chat import: {source}; {INTERACTION_TEXT[channel]} {name} "
+            f"on {len(new)} days)",
+            Extraction(facts=self._touch_facts(name, channel, new)),
+            {self._reference_key(name): entity_id}, len(new), skipped)
+
+    def resolve_partner(self, partner: str, note_vec: list[float] | None = None
+                        ) -> tuple[str, int | None, list[int]]:
+        """Who an exported chat is with, as the read path resolves a name
+        (bind / ask / new — never parks): a phone number (WhatsApp names an
+        unsaved contact by it) by the contact identifier, else the name
+        through resolve_lookup."""
+        key = _norm_ident("phone", partner) \
+            if re.fullmatch(r"[+\d\s().-]{7,}", partner.strip()) else None
+        if key is None:
+            return self.resolve_lookup(partner, note_vec=note_vec)
+        holders = sorted({r["entity_id"] for r in self.con.execute(
+            "SELECT entity_id, value FROM contact WHERE tenant_id=? "
+            "AND channel='phone' AND status='active'", (self.tenant_id,))
+            if _norm_ident("phone", r["value"]) == key})
+        if len(holders) == 1:
+            return self.BIND, holders[0], []
+        return (self.ASK, None, holders) if holders else (self.NEW, None, [])
 
     def _new_note(self, transcript: str, ts: float,
                   request: ClientRequest | None = None,
@@ -535,17 +792,34 @@ class Engine:
             "SELECT id, reference, kind, candidate_ids FROM pending_reference "
             "WHERE note_id=? AND tenant_id=? AND status='pending' "
             "ORDER BY id DESC LIMIT 1", (nid, self.tenant_id)).fetchone()
-        pending = None
-        if ref is not None:
-            pronoun = is_pronoun_mention(ref["reference"])
-            pending = PendingReference(
-                ref["id"], nid, ref["reference"], json.loads(ref["candidate_ids"]),
-                ref["kind"], pronoun=pronoun,
-                # the same rule the ask was built with: a role phrase or a
-                # pronoun can only mean someone the graph already holds
-                allow_new=not (pronoun or self._is_role_reference(ref["reference"])))
+        pending = None if ref is None else self._parked(ref, nid)
         return {**base, "pending_confirms": [], "pending_reference": pending,
                 "applied_aliases": []}
+
+    def _parked(self, ref: sqlite3.Row, note_id: int) -> PendingReference:
+        """A stored question, rebuilt as it was asked (a replay, the Review
+        list). Not recoverable: the render-only suspected_new/conflict."""
+        pronoun = is_pronoun_mention(ref["reference"])
+        return PendingReference(
+            ref["id"], note_id, ref["reference"], json.loads(ref["candidate_ids"]),
+            ref["kind"], pronoun=pronoun,
+            # the same rule the ask was built with: a role phrase or a
+            # pronoun can only mean someone the graph already holds
+            allow_new=not (pronoun or self._is_role_reference(ref["reference"])))
+
+    def open_questions(self, limit: int = OPEN_QUESTIONS_CAP
+                       ) -> list[tuple[PendingReference, str]]:
+        """Every note still waiting on "which X did you mean?", newest first,
+        with its transcript — the Review screen. A chip that scrolled away in
+        a chat is still answerable here, through the same select path. One
+        seek on pending_reference_tenant, at most `limit` rows."""
+        return [(self._parked(r, r["note_id"]), r["raw_transcript"])
+                for r in self.con.execute(
+                    "SELECT r.id, r.note_id, r.reference, r.kind, r.candidate_ids, "
+                    "n.raw_transcript FROM pending_reference r "
+                    "JOIN note n ON n.id=r.note_id WHERE r.tenant_id=? "
+                    "AND r.status='pending' ORDER BY r.id DESC LIMIT ?",
+                    (self.tenant_id, max(1, min(int(limit), OPEN_QUESTIONS_CAP))))]
 
     def record_receipt(self, note_id: int | None, receipt: dict) -> None:
         """Keep the answer of a keyed request whose outcome is not provenance
@@ -1213,6 +1487,37 @@ class Engine:
                 (self.tenant_id, eid, relation))
         return [r["id"] for r in rows]
 
+    def _within(self, place: int) -> set[int]:
+        """Every place `place` lies in, through active `located_in` edges —
+        the containment chain Technopark → Trivandrum → Kerala. Bounded BFS,
+        one seek on the edge's own UNIQUE(entity_a…) index per level (the
+        unary `+` keeps `edge_tenant` out of the plan; pinned)."""
+        seen: set[int] = set()
+        frontier = {place}
+        for _ in range(NEST_DEPTH):
+            if not frontier:
+                break
+            marks = ",".join("?" * len(frontier))
+            frontier = {r[0] for r in self.con.execute(
+                f"SELECT entity_b FROM edge WHERE +tenant_id=? "
+                f"AND entity_a IN ({marks}) AND relation='located_in' "
+                f"AND +status='active'", (self.tenant_id, *frontier))} - seen - {place}
+            seen |= frontier
+        return seen
+
+    def _contradicts(self, relation: str, held: int, claimed: int | None) -> bool:
+        """Is `claimed` a different value of a one-value slot whose current
+        value is `held`? For a NESTED relation (`extract.NESTED_RELATIONS`),
+        a value that contains the other or lies inside it is the same answer
+        at another grain — "in Trivandrum" restates "in Technopark" — never a
+        move, never a namesake. The one predicate the conflict ask, ingest's
+        supersession and the corrector's retraction all apply."""
+        if claimed is None or held == claimed:
+            return claimed is None
+        if relation not in NESTED_RELATIONS:
+            return True
+        return claimed not in self._within(held) and held not in self._within(claimed)
+
     def _functional_conflict(self, ext: Extraction, bindings: dict[str, int],
                              fresh: set[str]
                              ) -> tuple[str, list[int], dict] | None:
@@ -1251,7 +1556,7 @@ class Engine:
                 if oth == own:
                     continue
                 holders = [h for h in self._slot_holders(own, rel)
-                           if oth is None or h != oth]
+                           if self._contradicts(rel, h, oth)]
                 if not holders:
                     continue
                 if (self._reference_key(owner_m) in fresh
@@ -1654,12 +1959,17 @@ class Engine:
                 (note_id, self.tenant_id, note_id,
                  pa, pb, pa, pb, pb, pa, pb, pa))
         else:
-            self.con.execute(
-                "UPDATE edge SET status='stale', retracted_note_id=? "
-                "WHERE tenant_id=? AND relation=? AND status='active' "
-                "AND (source_note_id IS NULL OR source_note_id<>?) "
-                "AND entity_a=? AND entity_b!=?",
-                (note_id, self.tenant_id, relation, note_id, pa, pb))
+            for old in self.con.execute(
+                    "SELECT entity_b FROM edge WHERE tenant_id=? AND entity_a=? "
+                    "AND relation=? AND status='active' AND entity_b!=? "
+                    "AND (source_note_id IS NULL OR source_note_id<>?)",
+                    (self.tenant_id, pa, relation, pb, note_id)).fetchall():
+                if self._contradicts(relation, old[0], pb):
+                    self.con.execute(
+                        "UPDATE edge SET status='stale', retracted_note_id=? "
+                        "WHERE tenant_id=? AND entity_a=? AND entity_b=? "
+                        "AND relation=? AND status='active'",
+                        (note_id, self.tenant_id, pa, old[0], relation))
 
     def retract_edge(self, entity_a: int, entity_b: int, relation: str,
                      note_id: int | None = None) -> bool:
@@ -1688,13 +1998,28 @@ class Engine:
                           note_id=note_id)
         return row
 
+    def facts_held(self, entity_ids, col: str = "f.id") -> tuple[str, tuple]:
+        """(SQL predicate, args): the fact `col` is about one of `entity_ids` —
+        their subject OR a participant, the ownership rule every per-person
+        read shares. Written as two index searches (fact_tenant_entity ∪
+        fact_participant_entity), never as `entity_id=? OR EXISTS(…)`: that
+        form made the planner walk EVERY active fact of the tenant with a
+        correlated probe per row — a person's card, briefing or retrieval
+        cost the whole graph. The participant arm carries no status; every
+        caller filters the outer row on it."""
+        ids = list(entity_ids)
+        ph = ",".join("?" * len(ids))
+        return (f"{col} IN (SELECT id FROM fact WHERE tenant_id=? AND entity_id "
+                f"IN ({ph}) AND status='active' UNION SELECT fact_id FROM "
+                f"fact_participant WHERE tenant_id=? AND entity_id IN ({ph}))",
+                (self.tenant_id, *ids, self.tenant_id, *ids))
+
     def active_facts(self, entity_id: int) -> list[sqlite3.Row]:
+        held, args = self.facts_held([entity_id])
         return self.con.execute(
             "SELECT f.* FROM fact f WHERE f.tenant_id=? AND f.status='active' "
-            "AND (f.entity_id=? OR EXISTS ("
-            "SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-            "AND fp.fact_id=f.id AND fp.entity_id=?)) ORDER BY f.created_at DESC",
-            (self.tenant_id, entity_id, entity_id)).fetchall()
+            f"AND {held} ORDER BY f.created_at DESC",
+            (self.tenant_id, *args)).fetchall()
 
     # ---------------- graph traversal ----------------
     def _adjacency(self) -> dict[int, list[tuple[int, str, bool]]]:
@@ -1787,10 +2112,16 @@ class Engine:
         user idly listed a name and never tapped — the junk accumulation
         invariant 3 exists to prevent.
 
+        A self mention ("me", "myself") is the reserved SELF node (invariant
+        10), never scored — the same routing ingest applies — so "/facts me"
+        is the note-taker's own card, with its `profile`.
+
         The mention IS the whole query here, so `transcript=name`: there is no
         surrounding note for s_ctx to score against. Pass `note_vec` to keep the
         embed outside the DB lock (invariant 16).
         """
+        if is_self_mention(name):            # "me": the one reserved node
+            return self.BIND, self.self_id, [self.self_id]
         kind = kind if kind in KINDS else "person"
         return self._resolve_mention(
             name, kind, name, note_vec,
@@ -1892,6 +2223,17 @@ class Engine:
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM edge WHERE tenant_id=? AND (entity_a=? OR entity_b=?)",
                   (tid, dup_id, dup_id))
+        # A keep-in-touch rhythm set on the dup survives when the target has
+        # none; the dup's ledger rows (nudges, snoozes) follow it — a row the
+        # target already holds for that day is the same push, and dropped.
+        c.execute("UPDATE entity SET (touch_every_days, touch_every_since) = ("
+                  "SELECT touch_every_days, touch_every_since FROM entity "
+                  "WHERE id=? AND tenant_id=?) WHERE id=? AND tenant_id=? "
+                  "AND touch_every_days IS NULL", (dup_id, tid, target_id, tid))
+        c.execute("UPDATE OR IGNORE notification_log SET entity_id=? "
+                  "WHERE entity_id=? AND tenant_id=?", (target_id, dup_id, tid))
+        c.execute("DELETE FROM notification_log WHERE entity_id=? AND tenant_id=?",
+                  (dup_id, tid))
         c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
 
@@ -2136,11 +2478,9 @@ class Engine:
             r = er.resolve(self.con, person, query, tenant_id=self.tenant_id,
                            embedder=self.embedder, note_vec=query_vec)
             pid = r.entity_id
-        pfilter = (
-            "AND (f.entity_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
-            "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.entity_id=?))"
-            if pid is not None else "")
-        pargs = (self.tenant_id, *((pid, pid) if pid is not None else ()))
+        held, hargs = self.facts_held([pid]) if pid is not None else ("", ())
+        pfilter = f"AND {held}" if held else ""
+        pargs = (self.tenant_id, *hargs)
 
         # Retriever 1: BM25 via FTS5. Build the MATCH query from word tokens only
         # — never pass raw user text (an apostrophe or "?" is FTS5 syntax and
@@ -2215,13 +2555,8 @@ class Engine:
         model copies "in 3w", it never subtracts dates). None for told-only
         rows, whose _fact_line already carries the saved age. Event rows come
         soonest-first, told-only rows newest-first."""
-        pfilter = (
-            "AND (f.entity_id IN ({ids}) OR EXISTS (SELECT 1 FROM "
-            "fact_participant fp WHERE fp.tenant_id=f.tenant_id "
-            "AND fp.fact_id=f.id AND fp.entity_id IN ({ids})))".format(
-                ids=",".join("?" * len(entity_ids)))
-            if entity_ids else "")
-        pargs = tuple(entity_ids) * 2 if entity_ids else ()
+        held, pargs = self.facts_held(entity_ids) if entity_ids else ("", ())
+        pfilter = f"AND {held}" if held else ""
         base = (f"SELECT f.*, p.canonical_name FROM fact f "
                 f"JOIN entity p ON p.id=f.entity_id "
                 f"WHERE f.tenant_id=? AND f.status='active' {pfilter} ")
@@ -2254,7 +2589,7 @@ class Engine:
         dated.sort(key=lambda dr: (dr[0], dr[1]["id"]))
 
         told: list[sqlite3.Row] = []
-        if start_d <= self.today_date():
+        if start_d <= self.today_date() and told_cap != 0:
             tz = self._tzinfo()
             lo = _dt.datetime.combine(start_d, _dt.time.min, tz).timestamp()
             hi = _dt.datetime.combine(
@@ -2287,25 +2622,32 @@ class Engine:
         is missing — fact_participant_entity + the fact primary key for
         participants). Latest = the latest date; same-day ties go to the later
         fact. An entity never touched is absent."""
+        best = {}
+        for r in self._touch_rows(entity_ids):
+            rank = (r["event_date"] or "", r["id"])
+            if r["eid"] not in best or rank > best[r["eid"]][0]:
+                best[r["eid"]] = (rank, (r["event_date"], r["interaction"]))
+        return {eid: touch for eid, (_, touch) in best.items()}
+
+    def _touch_rows(self, entity_ids):
+        """Every live interaction each entity took part in — rows of (eid, id,
+        event_date, interaction) — the ONE interaction read: last_touch takes
+        the latest, a rhythm suggestion the gaps."""
         ids = list(dict.fromkeys(entity_ids))
-        tid, best = self.tenant_id, {}
+        tid = self.tenant_id
         for i in range(0, len(ids), 400):          # stay under SQLite's bind cap
             chunk = ids[i:i + 400]
             marks = ",".join("?" * len(chunk))
-            for r in self.con.execute(
-                    "SELECT f.entity_id AS eid, f.id, f.event_date, f.interaction "
-                    f"FROM fact f WHERE f.tenant_id=? AND f.entity_id IN ({marks}) "
-                    "AND f.interaction IS NOT NULL AND f.status='active' "
-                    "UNION SELECT fp.entity_id, f.id, f.event_date, f.interaction "
-                    "FROM fact_participant fp JOIN fact f ON f.id=fp.fact_id "
-                    f"WHERE fp.tenant_id=? AND fp.entity_id IN ({marks}) "
-                    "AND f.tenant_id=? AND f.interaction IS NOT NULL "
-                    "AND f.status='active'",
-                    (tid, *chunk, tid, *chunk, tid)):
-                rank = (r["event_date"] or "", r["id"])
-                if r["eid"] not in best or rank > best[r["eid"]][0]:
-                    best[r["eid"]] = (rank, (r["event_date"], r["interaction"]))
-        return {eid: touch for eid, (_, touch) in best.items()}
+            yield from self.con.execute(
+                "SELECT f.entity_id AS eid, f.id, f.event_date, f.interaction "
+                f"FROM fact f WHERE f.tenant_id=? AND f.entity_id IN ({marks}) "
+                "AND f.interaction IS NOT NULL AND f.status='active' "
+                "UNION SELECT fp.entity_id, f.id, f.event_date, f.interaction "
+                "FROM fact_participant fp JOIN fact f ON f.id=fp.fact_id "
+                f"WHERE fp.tenant_id=? AND fp.entity_id IN ({marks}) "
+                "AND f.tenant_id=? AND f.interaction IS NOT NULL "
+                "AND f.status='active'",
+                (tid, *chunk, tid, *chunk, tid)).fetchall()
 
     def briefing(self, person: str, top: int = 3,
                  today: float | None = None) -> list[tuple[float, sqlite3.Row]]:
@@ -2325,12 +2667,11 @@ class Engine:
             return []
         imp = row[0]
         out = []
+        held, args = self.facts_held([entity_id])
         for f in self.con.execute(
                 "SELECT f.*, p.canonical_name FROM fact f JOIN entity p ON p.id=f.entity_id "
-                "WHERE f.tenant_id=? AND f.status='active' AND "
-                "(f.entity_id=? OR EXISTS (SELECT 1 FROM fact_participant fp "
-                "WHERE fp.tenant_id=f.tenant_id AND fp.fact_id=f.id AND fp.entity_id=?))",
-                (self.tenant_id, entity_id, entity_id)):
+                f"WHERE f.tenant_id=? AND f.status='active' AND {held}",
+                (self.tenant_id, *args)):
             dt_days = max(0.0, (today - f["created_at"]) / 86400.0)
             score = W_LOOP * f["is_loop"] + W_REC * math.exp(-LAMBDA * dt_days) + W_IMP * imp
             ed = _event_epoch(f["event_date"], f["recurrence"], today, self._tzinfo())
@@ -2340,42 +2681,796 @@ class Engine:
         out.sort(key=lambda x: -x[0])
         return out[:top]
 
-    # ---------------- proactive briefings (Phase 4.1) ----------------
-    def due_briefings(self, within_days: int = 3,
-                      today: float | None = None) -> list[dict]:
-        """Dated facts and open loops whose (nearest) occurrence is in
-        [today, today+within_days], grouped by person and hard-capped at 3 each
-        (invariant 4). Recurrence='yearly' uses the nearest occurrence, so a
-        birthday surfaces every year. Days are counted in the tenant's timezone."""
-        today = today or time.time()
-        tz = self._tzinfo()
-        today_d = self.today_date(today)
-        groups: dict[int, dict] = {}
-        for f in self.con.execute(
-                "SELECT f.*, p.canonical_name FROM fact f "
-                "JOIN entity p ON p.id=f.entity_id "
-                "WHERE f.tenant_id=? AND f.status='active' AND f.event_date IS NOT NULL",
-                (self.tenant_id,)):
-            ed = _event_epoch(f["event_date"], f["recurrence"], today, tz)
-            if ed is None:
-                continue
-            delta = (self.today_date(ed) - today_d).days
-            if not 0 <= delta <= within_days:
-                continue
-            g = groups.setdefault(f["entity_id"], {
-                "entity_id": f["entity_id"], "entity": f["canonical_name"], "facts": []})
-            g["facts"].append((delta, f))
+    # ---------------- proactive pushes (due items + delivery ledger) ----------
+    # One pipeline, several triggers (OCP: a new reason is a new _due_* arm, not
+    # a new endpoint). GET peeks (due_items: no ledger, no clock gates); the
+    # pusher claims (claim_due: gates, leases) and acknowledges (ack).
+
+    def due_items(self, within_days: int = 3,
+                  now: float | None = None) -> list["DueItem"]:
+        """Everything due now, for a side-effect-free peek: dated facts in the
+        look-ahead window, reminders whose minute has come, events worth a
+        follow-up, people past their keep-in-touch rhythm, a rhythm worth
+        offering."""
+        now = time.time() if now is None else now
+        today = self.today_date(now)
+        return (self._due_dated(today, within_days) + self._due_reminders(now)
+                + self._due_meetings(now)
+                + self._due_followups(today, FOLLOWUP_CAP, now)
+                + self._due_overdue(today, OVERDUE_CAP, now)
+                + self._due_suggest(today, SUGGEST_CAP))
+
+    def claim_due(self, policy: "PushPolicy", within_days: int = 3,
+                  now: float | None = None) -> list[dict]:
+        """What to push NOW, each item leased in the ledger (`ledger_ids`; the
+        client acks them after a successful send). The server decides timing,
+        in the tenant's clock: digests (date, overdue) only once the local hour
+        reaches `policy.hour` and never in quiet hours; a reminder at its
+        minute, quiet hours or not — the user chose that time. What one ledger
+        row is about is `_LEASE_GRAIN`; a row's day is the day it was pushed,
+        except a reminder's (its own date: once). A follow-up and a suggestion
+        are once EVER — their triggers skip one already delivered — and the
+        per-day caps count what was delivered today."""
+        now = time.time() if now is None else now
+        today = self.today_date(now)
+        day = today.isoformat()
+        items = self._due_reminders(now) + self._due_meetings(now)
+        if policy.digest_open(self.local_now(now)):
+            def left(reason: str, cap: int) -> int:
+                return cap - self._sent_today(reason, day)
+            items = (self._due_dated(today, within_days) + items
+                     + self._due_followups(today, left("followup", FOLLOWUP_CAP), now)
+                     + self._due_overdue(today, left("overdue", OVERDUE_CAP), now)
+                     + self._due_suggest(today, left("suggest", SUGGEST_CAP)))
         out = []
-        for g in groups.values():
-            g["facts"].sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
-            out.append({
-                "entity_id": g["entity_id"], "entity": g["entity"],
-                "briefing": [{"fact_id": f["id"], "text": f["text"],
-                              "is_loop": bool(f["is_loop"]), "days_until": delta,
-                              "event_date": f["event_date"], "event_time": f["event_time"]}
-                             for delta, f in g["facts"][:3]]})
-        out.sort(key=lambda x: x["briefing"][0]["days_until"])
+        for item in items:
+            grain = self._LEASE_GRAIN[item.reason]
+            if grain == "entity":
+                ids = [self._lease(item.reason, day, entity_id=item.entity_id,
+                                   now=now)]
+            else:
+                # "first": the item IS its first fact (a reminder, a meeting —
+                # the rest is briefing), pushed once for that fact's date;
+                # "facts": every fact is its own row, once per push day.
+                targets = item.facts[:1] if grain == "first" else item.facts
+                leased = [(self._lease(item.reason, f["event_date"]
+                                       if grain == "first" else day,
+                                       fact_id=f["fact_id"], now=now), f)
+                          for f in targets]
+                ids = [lid for lid, _ in leased]
+                if grain == "facts":
+                    facts = [f for lid, f in leased if lid is not None]
+                    if facts:
+                        item = DueItem(item.reason, item.entity_id, item.entity,
+                                       item.lead, facts, item.every_days)
+            ids = [i for i in ids if i is not None]
+            if ids:
+                out.append({**item.as_dict(), "ledger_ids": ids})
+        self.con.commit()
         return out
+
+    # What one ledger row is about, per reason: each fact of the push, the
+    # push's own (first) fact, or the person.
+    _LEASE_GRAIN = {"date": "facts", "followup": "facts", "reminder": "first",
+                    "meeting": "first", "overdue": "entity", "suggest": "entity"}
+
+    def _sent_today(self, reason: str, day: str) -> int:
+        return self.con.execute(
+            "SELECT count(*) FROM notification_log WHERE tenant_id=? "
+            "AND sent_date=? AND reason=? AND delivered_at IS NOT NULL",
+            (self.tenant_id, day, reason)).fetchone()[0]
+
+    def _delivered(self, reason: str, ids) -> set[int]:
+        """The facts — or, for a person-grained reason, the people — a
+        `reason` push was ever delivered about (the once-ever reasons). One
+        seek of notification_once per batch, by its own expressions."""
+        ids, out = list(ids), set()
+        key = ("coalesce(entity_id, 0)" if self._LEASE_GRAIN[reason] == "entity"
+               else "coalesce(fact_id, 0)")
+        lead = "" if key.startswith("coalesce(fact") else "coalesce(fact_id, 0)=0 AND "
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            out.update(r[0] for r in self.con.execute(
+                f"SELECT {key} FROM notification_log WHERE tenant_id=? "
+                f"AND reason=? AND {lead}{key} IN ({','.join('?' * len(chunk))}) "
+                "AND delivered_at IS NOT NULL",
+                (self.tenant_id, reason, *chunk)))
+        return out
+
+    def ack_notifications(self, ids, now: float | None = None) -> int:
+        """The client delivered these pushes: their leases become permanent.
+        Another tenant's ids match nothing."""
+        ids = [int(i) for i in ids][:500]
+        if not ids:
+            return 0
+        n = self.con.execute(
+            "UPDATE notification_log SET delivered_at=? WHERE tenant_id=? "
+            f"AND delivered_at IS NULL AND id IN ({','.join('?' * len(ids))})",
+            (time.time() if now is None else now, self.tenant_id, *ids)).rowcount
+        self.con.commit()
+        return n
+
+    def _lease(self, reason: str, sent_date: str, fact_id: int | None = None,
+               entity_id: int | None = None, now: float | None = None,
+               delivered: bool = False) -> int | None:
+        """The ONE ledger writer. A new (reason, fact, entity, day) row is a
+        fresh lease; an existing one is re-leased only when it was claimed
+        more than LEASE_S ago and never acknowledged — a push that failed after
+        its claim is retried, never lost and never doubled. None = not yours
+        to push. `delivered` records a settled row (a snooze is no push)."""
+        now = time.time() if now is None else now
+        cur = self.con.execute(
+            "INSERT OR IGNORE INTO notification_log(tenant_id, reason, fact_id, "
+            "entity_id, sent_date, created_at, delivered_at) VALUES(?,?,?,?,?,?,?)",
+            (self.tenant_id, reason, fact_id, entity_id, sent_date, now,
+             now if delivered else None))
+        if cur.rowcount:
+            return cur.lastrowid
+        row = self.con.execute(
+            "SELECT id FROM notification_log WHERE tenant_id=? AND reason=? "
+            "AND coalesce(fact_id, 0)=? AND coalesce(entity_id, 0)=? "
+            "AND sent_date=? AND delivered_at IS NULL AND created_at<=?",
+            (self.tenant_id, reason, fact_id or 0, entity_id or 0, sent_date,
+             now - LEASE_S)).fetchone()
+        if row is None:
+            return None
+        self.con.execute("UPDATE notification_log SET created_at=? WHERE id=?",
+                         (now, row["id"]))
+        return row["id"]
+
+    @staticmethod
+    def _due_fact(f, days_until: int) -> dict:
+        return {"fact_id": f["id"], "text": f["text"],
+                "is_loop": bool(f["is_loop"]), "days_until": days_until,
+                "event_date": f["event_date"], "event_time": f["event_time"]}
+
+    def _due_dated(self, today: _dt.date, within_days: int) -> list["DueItem"]:
+        """Dated facts and loops whose (next) occurrence is in [today,
+        today+within_days], per person, ≤3 each (invariant 4). The date window
+        is facts_in_window's — one read of dated facts, birthdays by occurrence
+        (invariant 13), on the fact_dated index. A touch is not coming up: it
+        happened (an interaction is dated the day it took place), so the call
+        you logged this morning is never announced back to you as an event."""
+        end = today + _dt.timedelta(days=within_days)
+        groups: dict[int, list] = {}
+        for f, wd in self.facts_in_window(today.isoformat(), end.isoformat(),
+                                          cap=DUE_SCAN_CAP, told_cap=0):
+            if f["interaction"] is not None:
+                continue
+            groups.setdefault(f["entity_id"], []).append(
+                ((_dt.date.fromisoformat(wd) - today).days, f))
+        out = []
+        for eid, facts in groups.items():
+            facts.sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
+            name = facts[0][1]["canonical_name"]
+            out.append(DueItem("date", eid, name, f"{name} — coming up",
+                               [self._due_fact(f, d) for d, f in facts[:3]]))
+        out.sort(key=lambda x: x.facts[0]["days_until"])
+        return out
+
+    def _due_reminders(self, now: float) -> list["DueItem"]:
+        """Open loops with a time whose minute has come (within
+        REMINDER_GRACE_S: a reminder the pusher could not deliver for hours is
+        stale, not urgent). Times are the tenant's wall clock."""
+        tz = self._tzinfo()
+        lo = self.today_date(now - REMINDER_GRACE_S).isoformat()
+        out = []
+        for f in self.con.execute(
+                "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
+                "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
+                "AND f.event_date BETWEEN ? AND ? AND f.is_loop=1 "
+                "AND f.event_time IS NOT NULL ORDER BY f.event_date, f.event_time",
+                (self.tenant_id, lo, self.today_date(now).isoformat())):
+            try:
+                at = _dt.datetime.combine(
+                    _dt.date.fromisoformat(f["event_date"]),
+                    _dt.time.fromisoformat(f["event_time"]), tz).timestamp()
+            except ValueError:
+                continue
+            if now - REMINDER_GRACE_S < at <= now:
+                out.append(DueItem("reminder", f["entity_id"],
+                                   f["canonical_name"], f["text"],
+                                   [self._due_fact(f, 0)]))
+        return out
+
+    def _due_meetings(self, now: float) -> list["DueItem"]:
+        """A pre-meeting briefing MEETING_LEAD_S before a timed event (a
+        calendar meeting, "dinner with Arjun at 8"): the event, who else is
+        there, and the subject's top facts — on the reminder machinery,
+        pushed whatever the hour (its time was chosen, like a reminder's),
+        once per event. Not a loop (that is a reminder) and never SELF's own
+        appointment; once it has started it is no longer ahead of you."""
+        tz = self._tzinfo()
+        lo = self.today_date(now).isoformat()
+        hi = self.today_date(now + MEETING_LEAD_S).isoformat()
+        out = []
+        for f in self.con.execute(
+                "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
+                "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
+                "AND f.event_date BETWEEN ? AND ? AND f.is_loop=0 "
+                "AND f.event_time IS NOT NULL AND p.kind!='self' "
+                "ORDER BY f.event_date, f.event_time", (self.tenant_id, lo, hi)):
+            try:
+                at = _dt.datetime.combine(
+                    _dt.date.fromisoformat(f["event_date"]),
+                    _dt.time.fromisoformat(f["event_time"]), tz).timestamp()
+            except ValueError:
+                continue
+            if not at - MEETING_LEAD_S <= now < at:
+                continue
+            others = [r[0] for r in self.con.execute(
+                "SELECT p.canonical_name FROM fact_participant fp JOIN entity p "
+                "ON p.id=fp.entity_id WHERE fp.fact_id=? AND fp.tenant_id=? "
+                "AND fp.entity_id NOT IN (?, ?) ORDER BY p.canonical_name",
+                (f["id"], self.tenant_id, f["entity_id"], self.self_id))]
+            mins = max(1, round((at - now) / 60))
+            name = f["canonical_name"]
+            lead = (f"{f['text']} with {', '.join([name, *others])} at "
+                    f"{f['event_time']} — in {mins} min")
+            brief = [self._due_fact(b, 0) for _, b in
+                     self.briefing_by_id(f["entity_id"], top=3, today=now)
+                     if b["id"] != f["id"]][:2]
+            out.append(DueItem("meeting", f["entity_id"], name, lead,
+                               [self._due_fact(f, 0), *brief]))
+        return out
+
+    def _due_followups(self, today: _dt.date, limit: int,
+                       now: float | None = None) -> list["DueItem"]:
+        """"Sahal — knee surgery, 2d ago · ask how it went?": a one-shot
+        health/event/family fact about a person dated FOLLOWUP_DAYS ago, not a
+        loop (a plan is a reminder) nor itself a touch, asked about once ever
+        and only while nothing was logged with them since (a touch on or after
+        the day means you already asked). fact_dated serves the read; at most
+        `limit` people, the most recent event first."""
+        if limit <= 0:
+            return []
+        lo = (today - _dt.timedelta(days=FOLLOWUP_DAYS[1])).isoformat()
+        hi = (today - _dt.timedelta(days=FOLLOWUP_DAYS[0])).isoformat()
+        cats = ",".join("?" * len(FOLLOWUP_CATEGORIES))
+        rows = self.con.execute(
+            "SELECT f.*, p.canonical_name, p.importance FROM fact f "
+            "JOIN entity p ON p.id=f.entity_id WHERE f.tenant_id=? "
+            "AND f.status='active' AND f.recurrence IS NULL "
+            "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
+            f"AND f.is_loop=0 AND f.interaction IS NULL AND f.category IN ({cats}) "
+            "AND p.kind='person' ORDER BY f.event_date DESC, f.id LIMIT ?",
+            (self.tenant_id, lo, hi, *FOLLOWUP_CATEGORIES, DUE_SCAN_CAP)).fetchall()
+        if not rows:
+            return []
+        done = self._delivered("followup", [f["id"] for f in rows])
+        touches = self.last_touch({f["entity_id"] for f in rows})
+        groups: dict[int, list] = {}
+        for f in rows:
+            touch = touches.get(f["entity_id"])
+            if f["id"] in done or (touch and touch[0] and touch[0] >= f["event_date"]):
+                continue
+            groups.setdefault(f["entity_id"], []).append(f)
+        out = []
+        for eid, facts in list(groups.items())[:limit]:
+            first, name = facts[0], facts[0]["canonical_name"]
+            ago = self.day_delta_phrase(first["event_date"], today)
+            out.append(DueItem(
+                "followup", eid, name,
+                f"{name} — {first['text']}, {ago} · ask how it went?",
+                [self._due_fact(f, (_dt.date.fromisoformat(f["event_date"])
+                                    - today).days) for f in facts[:3]]))
+        return out
+
+    def _due_suggest(self, today: _dt.date, limit: int) -> list["DueItem"]:
+        """"You talk to Meera about every 3 weeks — nudge you if it's been
+        longer than a month?": for a person touched in the last
+        SUGGEST_RECENT_DAYS with no rhythm yet and SUGGEST_MIN_TOUCHES days of
+        contact, the rhythm their own history implies (`suggest_cadence` —
+        arithmetic, no model). Offered once ever. Candidates come from recent
+        touches only (fact_dated: every touch is dated), so the cost is the
+        last two weeks' contacts, never the graph."""
+        if limit <= 0:
+            return []
+        lo = (today - _dt.timedelta(days=SUGGEST_RECENT_DAYS)).isoformat()
+        recent = [r[0] for r in self.con.execute(
+            "SELECT id FROM fact WHERE tenant_id=? AND status='active' "
+            "AND recurrence IS NULL AND event_date IS NOT NULL "
+            "AND event_date BETWEEN ? AND ? AND interaction IS NOT NULL "
+            "ORDER BY event_date DESC LIMIT ?",
+            (self.tenant_id, lo, today.isoformat(), DUE_SCAN_CAP))]
+        if not recent:
+            return []
+        marks = ",".join("?" * len(recent))
+        eids = [r[0] for r in self.con.execute(
+            "SELECT entity_id FROM fact WHERE id IN (" + marks + ") "
+            "UNION SELECT entity_id FROM fact_participant WHERE tenant_id=? "
+            f"AND fact_id IN ({marks})", (*recent, self.tenant_id, *recent))]
+        people = self.con.execute(
+            "SELECT id, canonical_name, importance FROM entity WHERE tenant_id=? "
+            f"AND id IN ({','.join('?' * len(eids))}) AND kind='person' "
+            "AND touch_every_days IS NULL", (self.tenant_id, *eids)).fetchall()
+        skip = self._delivered("suggest", [p["id"] for p in people]) \
+            | set(self._rhythms())           # a circle's rhythm already covers them
+        people = [p for p in people if p["id"] not in skip]
+        dates: dict[int, set] = {}
+        for r in self._touch_rows([p["id"] for p in people]):
+            dates.setdefault(r["eid"], set()).add(r["event_date"])
+        ranked = []
+        for p in people:
+            found = suggest_cadence(dates.get(p["id"], ()))
+            if found:
+                ranked.append((-len(dates[p["id"]]), -p["importance"], p["id"],
+                               p, found))
+        ranked.sort(key=lambda x: x[:3])
+        out = []
+        for *_, p, (gap, every) in ranked[:limit]:
+            name = p["canonical_name"]
+            out.append(DueItem(
+                "suggest", p["id"], name,
+                f"You talk to {name} about {gap_phrase(gap)} — nudge you if "
+                f"it's been longer than {cadence_span(every)}?", [], every))
+        return out
+
+    def _due_overdue(self, today: _dt.date, limit: int,
+                     now: float | None = None) -> list["DueItem"]:
+        """People past the rhythm the USER set for them (touch_every_days —
+        never a default: an imported address book is not a to-do list).
+        Days since the last touch, or since the rhythm was set for someone
+        never touched; ranked by how far past it they are × importance; at
+        most `limit`. Not re-nudged within max(3, cadence/4) days of the last
+        delivered nudge, nor while snoozed. The body is the person's briefing:
+        a nudge with a reason to call. A circle's rhythm reaches its members
+        (`_rhythms`)."""
+        if limit <= 0:
+            return []
+        past = self._past_rhythm(today)
+        if not past:
+            return []
+        ids = list(past)
+        people = self._people(ids)
+        marks = self._nudge_marks(ids, today)
+        day = today.isoformat()
+        ranked = []
+        for pid, (days, cadence, _, _) in past.items():
+            if pid not in people:
+                continue
+            snoozed, nudged = marks.get(pid, (None, None))
+            if snoozed and snoozed >= day:
+                continue
+            if nudged and (today - _dt.date.fromisoformat(nudged)).days \
+                    < max(3, cadence // 4):
+                continue
+            ranked.append((days / cadence * people[pid]["importance"], pid))
+        ranked.sort(key=lambda x: (-x[0], x[1]))
+        out = []
+        for _, pid in ranked[:limit]:
+            name = people[pid]["canonical_name"]
+            days, cadence, circle, touch = past[pid]
+            since = (f"{days} days since {_TOUCH_VERB.get(touch[1], 'you talked to')} "
+                     f"{name}" if touch else
+                     f"{days} days and nothing logged with {name}")
+            aim = cadence_phrase(cadence) + (f" with {circle}" if circle else "")
+            facts = [self._due_fact(f, 0) for _, f in
+                     self.briefing_by_id(pid, top=3, today=now)]
+            out.append(DueItem("overdue", pid, name, f"{since} (you aim for {aim})",
+                               facts))
+        return out
+
+    def _past_rhythm(self, today: _dt.date
+                     ) -> dict[int, tuple[int, int, str | None, tuple | None]]:
+        """{person: (days since, every_days, circle, last touch)} for everyone
+        past their effective rhythm (`_rhythms`) — the ONE overdue computation:
+        the nudge pipeline gates it (snooze, re-nudge gap, daily cap), the
+        People list's `overdue` view shows it whole. Days count from the last
+        touch, else from when the rhythm began. Bounded by the opt-in rhythms."""
+        rhythms = self._rhythms()
+        touches = self.last_touch(list(rhythms)) if rhythms else {}
+        out = {}
+        for pid, (cadence, since, circle) in rhythms.items():
+            touch = touches.get(pid)
+            start = touch[0] if touch and touch[0] else since
+            if not start:
+                continue
+            days = (today - _dt.date.fromisoformat(start)).days
+            if days >= cadence:
+                out[pid] = (days, cadence, circle, touch)
+        return out
+
+    def _people(self, ids) -> dict[int, sqlite3.Row]:
+        """{id: (id, canonical_name, kind, importance)} — primary-key reads in
+        batches."""
+        ids, out = list(ids), {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            out.update((r["id"], r) for r in self.con.execute(
+                "SELECT id, canonical_name, kind, importance FROM entity WHERE "
+                f"tenant_id=? AND id IN ({','.join('?' * len(chunk))})",
+                (self.tenant_id, *chunk)))
+        return out
+
+    def _rhythms(self) -> dict[int, tuple[int, str | None, str | None]]:
+        """{person: (every_days, counted from, circle name | None)} — the
+        EFFECTIVE keep-in-touch rhythm: a person's own, else the tightest of
+        their circles' ("college friends every 2 months" is one setting). A
+        member is counted from the later of the circle's rhythm and the day
+        they joined it, so tagging someone never makes them overdue on the
+        spot. Opt-in only: no rhythm anywhere, no entry. Reads the
+        entity_cadence partial index and the circles' members on edge_target."""
+        out: dict[int, tuple[int, str | None, str | None]] = {}
+        circles = {}
+        for r in self.con.execute(
+                "SELECT id, kind, canonical_name, touch_every_days, "
+                "touch_every_since FROM entity WHERE tenant_id=? "
+                "AND touch_every_days IS NOT NULL", (self.tenant_id,)):
+            if r["kind"] == "person":
+                out[r["id"]] = (r["touch_every_days"], r["touch_every_since"], None)
+            elif r["kind"] == "group":
+                circles[r["id"]] = r
+        ids = list(circles)
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            for m in self.con.execute(
+                    "SELECT e.entity_a, e.entity_b, e.created_at FROM edge e "
+                    "JOIN entity p ON p.id=e.entity_a WHERE e.tenant_id=? "
+                    f"AND e.entity_b IN ({','.join('?' * len(chunk))}) "
+                    "AND e.relation='member_of' AND e.status='active' "
+                    "AND p.kind='person'", (self.tenant_id, *chunk)):
+                c = circles[m["entity_b"]]
+                joined = (self.today_date(m["created_at"]).isoformat()
+                          if m["created_at"] else None)
+                since = max(filter(None, (c["touch_every_since"], joined)),
+                            default=None)
+                mine = out.get(m["entity_a"])
+                if mine is None or c["touch_every_days"] < mine[0]:
+                    out[m["entity_a"]] = (c["touch_every_days"], since,
+                                          c["canonical_name"])
+        return out
+
+    def _nudge_marks(self, ids: list[int], today: _dt.date
+                     ) -> dict[int, tuple[str | None, str | None]]:
+        """{entity_id: (snoozed through, last delivered nudge up to today)},
+        one ledger read for every candidate. A nudge delivered today counts:
+        the re-nudge gap (≥3 days) then keeps it from taking a second slot."""
+        marks: dict[int, list] = {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            for r in self.con.execute(
+                    "SELECT coalesce(entity_id, 0) AS eid, reason, "
+                    "max(sent_date) AS d FROM notification_log "
+                    "WHERE tenant_id=? AND reason IN ('snooze', 'overdue') "
+                    "AND coalesce(fact_id, 0)=0 AND coalesce(entity_id, 0) IN "
+                    f"({','.join('?' * len(chunk))}) "
+                    "AND (reason='snooze' OR (delivered_at IS NOT NULL "
+                    "AND sent_date<=?)) GROUP BY eid, reason",
+                    (self.tenant_id, *chunk, today.isoformat())):
+                m = marks.setdefault(r["eid"], [None, None])
+                m[0 if r["reason"] == "snooze" else 1] = r["d"]
+        return {eid: (m[0], m[1]) for eid, m in marks.items()}
+
+    def snooze_nudges(self, entity_id: int, days: int,
+                      now: float | None = None) -> str:
+        """"Not now": no keep-in-touch nudge about this person for `days`
+        days (a ledger row — the graph is untouched). Returns the last quiet
+        day."""
+        if not (self._owns_entity(entity_id) and entity_id != self.self_id):
+            raise LookupError(f"unknown entity: {entity_id}")
+        if not 1 <= days <= 365:
+            raise ValueError("snooze for 1 to 365 days")
+        until = (self.today_date(now) + _dt.timedelta(days=days - 1)).isoformat()
+        self._lease("snooze", until, entity_id=entity_id, now=now, delivered=True)
+        self.con.commit()
+        return until
+
+    def set_cadence(self, entity_id: int, every_days: int | None,
+                    now: float | None = None) -> dict:
+        """The user's keep-in-touch rhythm for one person (None = none). Its
+        clock starts today for someone never touched; a logged touch resets
+        it. Opt-in only — nothing ever sets this but the user."""
+        kind = self._kind_of(entity_id)
+        if kind is None or kind == "self":
+            raise LookupError(f"unknown entity: {entity_id}")
+        if kind not in ("person", "group"):
+            raise ValueError(f"a rhythm is for a person or a circle, not a {kind}")
+        if every_days is not None and not 1 <= every_days <= MAX_CADENCE_DAYS:
+            raise ValueError(f"a rhythm is 1 to {MAX_CADENCE_DAYS} days")
+        since = None if every_days is None else self.today_date(now).isoformat()
+        self.con.execute(
+            "UPDATE entity SET touch_every_days=?, touch_every_since=? "
+            "WHERE id=? AND tenant_id=?",
+            (every_days, since, entity_id, self.tenant_id))
+        self.con.commit()
+        return {"entity_id": entity_id, "every_days": every_days, "since": since,
+                "phrase": None if every_days is None else cadence_phrase(every_days),
+                "span": None if every_days is None else cadence_span(every_days)}
+
+    def search_entities(self, q: str) -> set[int]:
+        """Entities with a name token starting with EVERY token of `q` — "keer"
+        finds `Ma Clg Keerthana`, "ar ra" finds Arjun Rao: a typeahead that
+        narrows a list, never an identity decision (that is ER's, and it asks).
+        Each query token is a range seek on alias_token_tok — both sides
+        tokenized by `er.tokens` (casefolded, any script), so a label never
+        hides the name behind it the way a whole-string LIKE prefix would.
+        No token in `q`, no match."""
+        found: set[int] | None = None
+        for tok in er.tokens(q):
+            nxt = ord(tok[-1]) + 1
+            if 0xD800 <= nxt <= 0xDFFF:          # never bind a lone surrogate
+                nxt = 0xE000
+            hi = tok[:-1] + chr(min(nxt, 0x10FFFF))
+            ids = {r[0] for r in self.con.execute(
+                "SELECT DISTINCT entity_id FROM alias_token WHERE tenant_id=? "
+                "AND token >= ? AND token < ?", (self.tenant_id, tok, hi))}
+            found = ids if found is None else found & ids
+            if not found:
+                return set()
+        return found or set()
+
+    def circle_members(self, circle_id: int) -> set[int]:
+        """Who is in a circle: the active member_of edges INTO the group (one
+        seek on edge_target). LookupError unless it is one of this tenant's
+        groups."""
+        if self._kind_of(circle_id) != "group":
+            raise LookupError(f"unknown circle: #{circle_id}")
+        return {r[0] for r in self.con.execute(
+            "SELECT entity_a FROM edge WHERE tenant_id=? AND entity_b=? "
+            "AND relation='member_of' AND status='active'",
+            (self.tenant_id, circle_id))}
+
+    def _recent_touches(self, lo: str, hi: str) -> dict[int, str]:
+        """{entity: latest touch day} over touches dated lo..hi."""
+        out: dict[int, str] = {}
+        for eid, _, d, _ in self._window_touches(lo, hi):
+            if d > out.get(eid, ""):
+                out[eid] = d
+        return out
+
+    def _window_touches(self, lo: str, hi: str):
+        """Every live touch dated lo..hi as (entity, fact id, day, channel),
+        subject or participant — a range on fact_dated (every touch is dated,
+        B13). The one windowed interaction read: the People list's `recent`
+        view takes each entity's latest day, the profile its pattern."""
+        for r in self.con.execute(
+                "SELECT f.entity_id AS eid, f.id, f.event_date AS d, f.interaction "
+                "FROM fact f "
+                "WHERE f.tenant_id=? AND f.status='active' AND f.recurrence IS NULL "
+                "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
+                "AND f.interaction IS NOT NULL "
+                "UNION ALL SELECT fp.entity_id, f.id, f.event_date, f.interaction "
+                "FROM fact f JOIN fact_participant fp ON fp.fact_id=f.id "
+                "WHERE f.tenant_id=? AND f.status='active' AND f.recurrence IS NULL "
+                "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
+                "AND f.interaction IS NOT NULL",
+                (self.tenant_id, lo, hi, self.tenant_id, lo, hi)):
+            yield r["eid"], r["id"], r["d"], r["interaction"]
+
+    def list_entities(self, q: str | None = None, circle: int | None = None,
+                      view: str = "name", limit: int = 50, offset: int = 0,
+                      today: _dt.date | None = None) -> dict:
+        """One page of the People list (never SELF): `{entities, total}`.
+
+        `q` narrows by name prefix (`search_entities`), `circle` to a group's
+        members (`circle_members`); `view` orders — `name` (people first, then
+        by name, ending in id: names are not unique and pages must not
+        reshuffle mid-walk), `recent` (only people touched in the last
+        RECENT_DAYS, latest first) or `overdue` (only people past their rhythm,
+        furthest past first, with `overdue_days`). The two activity views are
+        bounded sets — a year of touches, the opt-in rhythms — never the graph.
+        Counts and last touch are read for the returned page only."""
+        if view not in ENTITY_VIEWS:
+            raise ValueError(f"view: one of {', '.join(ENTITY_VIEWS)}")
+        today = today or self.today_date()
+        keep: set[int] | None = None
+        if q is not None:
+            keep = self.search_entities(q)
+        if circle is not None:
+            members = self.circle_members(circle)
+            keep = members if keep is None else keep & members
+        extra: dict[int, dict] = {}
+        if view == "name" and keep is None:
+            total = self.con.execute(
+                "SELECT COUNT(*) FROM entity WHERE tenant_id=? AND kind != 'self'",
+                (self.tenant_id,)).fetchone()[0]
+            page = self.con.execute(
+                "SELECT id, canonical_name, kind FROM entity "
+                "WHERE tenant_id=? AND kind != 'self' "
+                "ORDER BY kind='person' DESC, canonical_name, id LIMIT ? OFFSET ?",
+                (self.tenant_id, limit, offset)).fetchall()
+        else:
+            if view == "name":
+                order = {i: () for i in keep}
+            elif view == "recent":
+                lo = (today - _dt.timedelta(days=RECENT_DAYS)).isoformat()
+                last = self._recent_touches(lo, today.isoformat())
+                order = {i: (-_dt.date.fromisoformat(d).toordinal(),)
+                         for i, d in last.items()}
+            else:
+                past = self._past_rhythm(today)
+                order = {i: (-days / every,) for i, (days, every, _, _)
+                         in past.items()}
+                extra = {i: {"overdue_days": days - every}
+                         for i, (days, every, _, _) in past.items()}
+            if keep is not None:
+                order = {i: k for i, k in order.items() if i in keep}
+            rows = [r for r in self._people(order).values() if r["kind"] != "self"]
+            rows.sort(key=lambda r: (*order[r["id"]], r["kind"] != "person",
+                                     r["canonical_name"], r["id"]))
+            total, page = len(rows), rows[offset:offset + limit]
+        ids = [r["id"] for r in page]
+        touches = self.last_touch(ids)
+        out = []
+        for r in page:
+            held, args = self.facts_held([r["id"]])
+            facts, loops = self.con.execute(
+                "SELECT COUNT(*), coalesce(sum(f.is_loop), 0) FROM fact f "
+                f"WHERE f.tenant_id=? AND f.status='active' AND {held}",
+                (self.tenant_id, *args)).fetchone()
+            out.append({"id": r["id"], "canonical_name": r["canonical_name"],
+                        "kind": r["kind"], "facts": facts, "open_loops": loops,
+                        "last_touch": touches.get(r["id"]),
+                        **extra.get(r["id"], {})})
+        return {"entities": out, "total": total}
+
+    def card(self, entity_id: int) -> dict:
+        """A person page beyond the fact list: who it is, the rhythm in force
+        (their own or a circle's), the top-3 briefing (fact ids — the facts are
+        on the page), live contact details and the gift log. Index reads only.
+        LookupError for an entity this tenant does not hold."""
+        row = self.con.execute(
+            "SELECT id, canonical_name, kind, touch_every_days FROM entity "
+            "WHERE id=? AND tenant_id=?", (entity_id, self.tenant_id)).fetchone()
+        if row is None:
+            raise LookupError(f"unknown entity: #{entity_id}")
+        rhythm = self._rhythms().get(entity_id)
+        return {
+            "entity_id": entity_id, "name": row["canonical_name"],
+            "kind": row["kind"], "every_days": row["touch_every_days"],
+            "rhythm": None if rhythm is None else {
+                "every_days": rhythm[0], "phrase": cadence_phrase(rhythm[0]),
+                "circle": rhythm[2]},
+            "last_touch": self.last_touch([entity_id]).get(entity_id),
+            "briefing": [f["id"] for _, f in self.briefing_by_id(entity_id, top=3)],
+            "contacts": [dict(r) for r in self.con.execute(
+                "SELECT channel, value FROM contact WHERE tenant_id=? "
+                "AND entity_id=? AND status='active' ORDER BY id",
+                (self.tenant_id, entity_id))],
+            "gifts": [dict(r) for r in self.con.execute(
+                "SELECT item, direction, occasion, event_date FROM gift "
+                "WHERE tenant_id=? AND entity_id=? AND status='active' "
+                "ORDER BY id DESC", (self.tenant_id, entity_id))],
+            **({"profile": self.profile()} if entity_id == self.self_id else {})}
+
+    def profile(self, today: _dt.date | None = None) -> dict:
+        """The note-taker as the graph knows them — computed on read, never
+        stored, no model: `about` (what they said about themselves: SELF's
+        active facts that are neither loops nor touches, ≤PROFILE_ABOUT_CAP per
+        category, newest first), `relationships` (SELF's active edges, either
+        direction, named relations before "knows", ≤PROFILE_EDGES_CAP),
+        `pattern` (the last PROFILE_DAYS of touches: how many people, the
+        channel mix by touch, the PROFILE_TOP people talked to on the most
+        distinct days) and `slipping` (the PROFILE_SLIPPING people furthest past
+        their rhythm — `_past_rhythm`, the one overdue computation). Every read
+        is an index seek or a bounded range: SELF's facts on fact_tenant_entity,
+        its edges on both edge ends, a quarter of touches on fact_dated, the
+        opt-in rhythms."""
+        today = today or self.today_date()
+        sid, tid = self.self_id, self.tenant_id
+        rank = {c: i for i, c in enumerate(PROFILE_CATEGORIES)}
+        about = sorted((dict(r) for r in self.con.execute(
+            "SELECT id AS fact_id, category, text FROM ("
+            " SELECT f.id, f.category, f.text, ROW_NUMBER() OVER ("
+            "  PARTITION BY f.category ORDER BY f.id DESC) AS n FROM fact f"
+            " WHERE f.tenant_id=? AND f.entity_id=? AND f.status='active'"
+            " AND f.is_loop=0 AND f.interaction IS NULL) WHERE n<=?",
+            (tid, sid, PROFILE_ABOUT_CAP))),
+            key=lambda r: (rank.get(r["category"], len(rank)), -r["fact_id"]))
+        # Unary + keeps a term out of index choice: without ANALYZE the planner
+        # takes edge_tenant (every active edge of the tenant) over the edge's
+        # own end — UNIQUE(entity_a, …) for SELF's edges, edge_target for
+        # edges into SELF.
+        rels = [dict(r, direction="out") for r in self.con.execute(
+            "SELECT e.relation, p.id AS entity_id, p.canonical_name AS name, "
+            "p.kind FROM edge e JOIN entity p ON p.id=e.entity_b "
+            "WHERE +e.tenant_id=? AND e.entity_a=? AND +e.status='active'",
+            (tid, sid))]
+        rels += [dict(r, direction="in") for r in self.con.execute(
+            "SELECT e.relation, p.id AS entity_id, p.canonical_name AS name, "
+            "p.kind FROM edge e JOIN entity p ON p.id=e.entity_a "
+            "WHERE e.tenant_id=? AND e.entity_b=? AND +e.status='active'",
+            (tid, sid))]
+        rels.sort(key=lambda r: (r["relation"] == "knows", r["relation"],
+                                 r["name"], r["entity_id"]))
+        lo = (today - _dt.timedelta(days=PROFILE_DAYS - 1)).isoformat()
+        days: dict[int, set[str]] = {}
+        channels: dict[str, set[int]] = {}
+        for eid, fid, d, channel in self._window_touches(lo, today.isoformat()):
+            if eid == sid:
+                continue
+            days.setdefault(eid, set()).add(d)
+            channels.setdefault(channel, set()).add(fid)
+        # most days first; a tie goes to the one talked to more recently
+        top = sorted(days, key=lambda i: (-len(days[i]), -_dt.date.fromisoformat(
+            max(days[i])).toordinal(), i))[:PROFILE_TOP]
+        past = sorted(self._past_rhythm(today).items(),
+                      key=lambda kv: (-kv[1][0] / kv[1][1], kv[0]))[:PROFILE_SLIPPING]
+        names = self._people([*top, *(i for i, _ in past)])
+        return {
+            "about": about,
+            "relationships": rels[:PROFILE_EDGES_CAP],
+            "pattern": {
+                "days": PROFILE_DAYS, "people": len(days),
+                "touches": sum(len(v) for v in channels.values()),
+                "channels": dict(sorted(((c, len(f)) for c, f in channels.items()),
+                                        key=lambda cf: (-cf[1], cf[0]))),
+                "top": [{"entity_id": i, "name": names[i]["canonical_name"],
+                         "days": len(days[i])} for i in top if i in names]},
+            "slipping": [{"entity_id": i, "name": names[i]["canonical_name"],
+                          "days": d, "every_days": every,
+                          "phrase": cadence_phrase(every), "circle": circle}
+                         for i, (d, every, circle, _) in past if i in names]}
+
+    def profile_summary(self) -> dict | None:
+        """The stored grounded summary of `profile()` — `{sentences: [{text,
+        sources}], input_hash, created_at}` — or None. A cache, not graph."""
+        row = self.con.execute(
+            "SELECT sentences, input_hash, created_at FROM profile_summary "
+            "WHERE tenant_id=?", (self.tenant_id,)).fetchone()
+        return None if row is None else {
+            "sentences": json.loads(row["sentences"]),
+            "input_hash": row["input_hash"], "created_at": row["created_at"]}
+
+    def save_profile_summary(self, input_hash: str, sentences: list[dict],
+                             ts: float | None = None) -> None:
+        """Replace the summary (one row per tenant). The caller phrased it
+        outside the lock from a digest of the profile, and saves it only if
+        the profile still has that digest."""
+        self.con.execute(
+            "INSERT OR REPLACE INTO profile_summary(tenant_id, sentences, "
+            "input_hash, created_at) VALUES(?,?,?,?)",
+            (self.tenant_id, json.dumps(sentences, ensure_ascii=False),
+             input_hash, now() if ts is None else ts))
+        self.con.commit()
+
+    def cadence_of(self, entity_id: int) -> int | None:
+        row = self.con.execute(
+            "SELECT touch_every_days FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+        return None if row is None else row["touch_every_days"]
+
+    def reschedule_fact(self, fact_id: int, date: str,
+                        time_: str | None = None) -> int:
+        """Move an open loop to a new date/time — supersession, not mutation
+        (invariant 1): the old loop flips stale, the copy records
+        supersedes_fact_id. Only an ACTIVE loop moves: a double-tapped snooze
+        finds the first tap's copy already in place."""
+        old = self.con.execute("SELECT * FROM fact WHERE id=? AND tenant_id=?",
+                               (fact_id, self.tenant_id)).fetchone()
+        if old is None:
+            raise LookupError(f"unknown fact: {fact_id}")
+        if old["status"] != "active" or not old["is_loop"]:
+            raise ValueError("that reminder is already done or moved")
+        date, time_ = normalize_event(date, time_)
+        if date is None:
+            raise ValueError("not a date")
+        nid = self._supersede_copy(old, event_date=date, event_time=time_,
+                                   recurrence=None)
+        self.con.commit()
+        return nid
+
+    def snooze_fact(self, fact_id: int, by: str, now: float | None = None) -> dict:
+        """⏰ on a reminder: "1h" = an hour from now; "tomorrow" = tomorrow at
+        the reminder's own time (09:00 if it had none). Computed here, in the
+        tenant's clock — the client has no timezone."""
+        now = time.time() if now is None else now
+        if by == "1h":
+            at = self.local_now(now + 3600)
+            date, time_ = at.date().isoformat(), f"{at:%H:%M}"
+        elif by == "tomorrow":
+            row = self.con.execute(
+                "SELECT event_time FROM fact WHERE id=? AND tenant_id=?",
+                (fact_id, self.tenant_id)).fetchone()
+            date = (self.today_date(now) + _dt.timedelta(days=1)).isoformat()
+            time_ = (row["event_time"] if row else None) or "09:00"
+        else:
+            raise ValueError(f"snooze by one of: {', '.join(SNOOZES)}")
+        nid = self.reschedule_fact(fact_id, date, time_)
+        return {"fact_id": nid, "event_date": date, "event_time": time_}
 
     # ---------------- export / import (Phase 4.3) ----------------
     def _dump(self, sql: str) -> list[dict]:
@@ -2393,7 +3488,8 @@ class Engine:
             "tenant_id": self.tenant_id,
             "exported_at": now(),
             "entities": self._dump(
-                "SELECT id, canonical_name, kind, importance, created_at FROM entity "
+                "SELECT id, canonical_name, kind, importance, created_at, "
+                "touch_every_days, touch_every_since FROM entity "
                 "WHERE tenant_id=? ORDER BY id"),
             "aliases": self._dump(
                 "SELECT entity_id, name FROM alias "
@@ -2424,7 +3520,8 @@ class Engine:
 
     # Wipe order: children before parents. Every one of these tables is
     # tenant-scoped, so a wipe never reaches another tenant's rows.
-    _WIPE_ORDER = ("conversation_turn", "notification_log", "fact_vec",
+    _WIPE_ORDER = ("profile_summary", "conversation_turn", "notification_log",
+                   "fact_vec",
                    "pending_reference", "er_log",
                    "media", "gift", "contact", "edge", "fact_participant",
                    "fact", "alias_token", "alias", "note", "entity")
@@ -2648,12 +3745,25 @@ class Engine:
             kind = p.get("kind") or "person"
             if kind not in KINDS and kind != "self":
                 raise ValueError(f"export has an unknown entity kind: {kind!r}")
+            # A rhythm is the user's own setting: a whole number of days in
+            # range, or none. Its start falls back to today, never to a date
+            # the nudger would have to interpret.
+            every = p.get("touch_every_days")
+            if every is not None and (kind == "self" or isinstance(every, bool)
+                                      or not isinstance(every, int)
+                                      or not 1 <= every <= MAX_CADENCE_DAYS):
+                raise ValueError(f"export has an invalid touch_every_days: "
+                                 f"{every!r}")
+            since = None if every is None else (
+                normalize_event(p.get("touch_every_since"), None)[0]
+                or self.today_date(ts).isoformat())
             entities[p.get("id")] = con.execute(
                 "INSERT INTO entity(tenant_id, canonical_name, kind, importance,"
-                " created_at) VALUES(?,?,?,?,?)",
+                " created_at, touch_every_days, touch_every_since)"
+                " VALUES(?,?,?,?,?,?,?)",
                 (self.tenant_id, str(p.get("canonical_name") or "?"), kind,
                  float(p.get("importance") or 1.0),
-                 _stamp(p))).lastrowid
+                 _stamp(p), every, since)).lastrowid
         # A dump with no SELF (hand-rolled, or from an older schema) gets a fresh
         # one rather than a tenant that can never answer "how do I know X".
         self._ensure_self()
@@ -2833,7 +3943,7 @@ class Engine:
         ts = now()
         note_id = self._new_note(
             f"(contact import: {source}; {len(entries)} entries)", ts)
-        created, merged, review = [], [], []
+        created, merged, review, placed = [], [], [], []
         # (channel, normalized value) -> holders, over rows already stored AND
         # rows added earlier in this same file (dups travel together).
         # ...and its inverse, entity -> channel -> identifiers, for the
@@ -2857,6 +3967,7 @@ class Engine:
         for entry in entries:
             name = (entry.get("name") or "").strip()
             if not name:
+                placed.append(None)
                 continue
             idents = []
             for c in entry.get("contacts", []):
@@ -2926,16 +4037,7 @@ class Engine:
                 channel = c.get("channel", "other")
                 self._write_contact(pid, channel, value, note_id, ts)
                 _index(pid, channel, value)
+            placed.append(pid)
         self.con.commit()
         return {"note_id": note_id, "created": created, "merged": merged,
-                "needs_review": review}
-
-    def mark_notified(self, fact_id: int, sent_date: str) -> bool:
-        """Record that `fact_id` was pushed on `sent_date` (tenant-local). Returns
-        True only when newly recorded — the UNIQUE constraint makes repeated polls
-        idempotent, so a fact is never pushed twice in one day."""
-        cur = self.con.execute(
-            "INSERT OR IGNORE INTO notification_log(tenant_id,fact_id,sent_date,created_at)"
-            " VALUES(?,?,?,?)", (self.tenant_id, fact_id, sent_date, now()))
-        self.con.commit()
-        return cur.rowcount > 0
+                "needs_review": review, "entities": placed}

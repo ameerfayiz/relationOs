@@ -85,6 +85,29 @@ commands work on the local `cli` tenant of the configured database; Telegram
 users' graphs are reached through the API, which is the only process that
 writes the file while it runs.
 
+## The Mini App (a screen inside Telegram)
+
+The server also serves a small web app at `/app/`: **Today** (what is due, with
+the same buttons as a push), **People** (search by any part of a name, "talked
+recently", "overdue", circles), a **Person** page (top of mind, rhythm, last
+touch, contact details, gifts, connections, the full timeline, with forget,
+done and "different person?" on every fact), **Review** (every "which Arjun
+did you mean?" still waiting, including the ones that scrolled away in the
+chat) and **Note**. It opens from the bot's menu button and reads the same
+graph the chat writes.
+
+1. Put the server behind HTTPS (Telegram opens Mini Apps over https only), so
+   `https://<your host>/app/` reaches it.
+2. In `config.yaml`, set `telegram.webapp_url: https://<your host>/app/`, and
+   make sure the **server's** config has `telegram.bot_token` too: the page
+   proves who it is with Telegram's signed `initData`, which only the bot token
+   verifies. The page never sees the internal token.
+3. Restart the bot; it sets the menu button on start.
+
+For development without Telegram, run the server with
+`allow_unauthenticated: true` on loopback and open
+`http://127.0.0.1:8321/app/?user=<your telegram id>`.
+
 ## Backups and upgrades
 
 ```bash
@@ -190,6 +213,50 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   <name>`). `/v1/facts?person=` (or `?entity_id=`) then returns
   `last_touch: {date, channel, ago}`, and the synthesis context carries it,
   so "when did I last see Arjun?" is answered from the graph.
+- **Reminders and keep-in-touch.** "Remind me to call Arjun in 2 hours" or
+  "… Friday at 5pm" stores an open loop with a time (the model copies the
+  time from a precomputed list; a time you never said is dropped). The bot
+  pushes it at that minute with `✅ done` / `⏰ 1h` / `⏰ tomorrow` buttons.
+  Set a rhythm for someone (`/every Arjun 1m`, the chips offered after you log
+  a call, or `PUT /v1/entities/{id}/cadence {"every_days": 30}`) and you get a
+  nudge when it has been longer than that ("47 days since you called Arjun
+  (you aim for monthly)") with that person's top facts and the touch chips;
+  at most 3 nudges a day, and imported contacts are never nagged. The server
+  decides when to push, in each user's own timezone: the daily digest at
+  `briefing.hour`, nothing but a reminder you timed during quiet hours
+  (`briefing.quiet_start`/`quiet_end`). Pushes are leased: the bot acks the
+  ones it delivered (`POST /v1/notifications/ack`), and one that failed to
+  send is offered again after 10 minutes instead of being lost.
+- **It notices.** Three coffees with Meera about three weeks apart, and it
+  offers once: "You talk to Meera about every 3 weeks — nudge you if it's
+  been longer than a month?" (arithmetic over your own touches, no model).
+  Mention Sahal's knee surgery and, two days after it, it asks "ask how it
+  went?" unless you already called. With `briefing.opener: true` (and an LLM
+  configured) a keep-in-touch push also suggests a one-line message, written
+  only from the facts in that push.
+- **You.** `/me` (or `GET /v1/facts?person=me`, the Mini App's You tab) shows
+  what it knows about you: what you said about yourself, your people, who you
+  talked to in the last 90 days and how, and who is slipping past their
+  rhythm — computed from the graph, no model. With `profile.summary: true`
+  (and an LLM configured) it adds a few sentences about you, each citing the
+  facts it rests on; a sentence that cites nothing is dropped, and it is
+  re-written at most weekly, only when something changed.
+- **Circles.** `/tag Arjun, Meera = college` (or `POST /v1/circles/tag
+  {"members": [...], "circle": "college"}`) puts people in a named circle.
+  `/every college 2m` then sets one rhythm for every member; a member's own
+  tighter rhythm wins, and someone tagged later is counted from the day they
+  joined.
+- **Bring your history in.** Send the bot an `.ics` calendar export (`POST
+  /v1/import/calendar`): attendees become people (an email merges them into
+  someone you already have), past meetings become interactions, and a meeting
+  coming up is briefed 30 minutes before it starts ("📅 Q3 review with Arjun
+  at 17:00 — in 25 min" plus what you know about him). The same push fires for
+  any timed meeting you dictate. Send a WhatsApp chat export (`.txt`, `POST
+  /v1/import/chat`) and the days you talked over the past year become
+  touches, so "last talked" and the rhythm offers work from day one. Only the
+  dates are kept, never the messages. Group chats, and files whose dates
+  cannot settle day-versus-month order, are refused rather than guessed.
+  Re-importing either file adds nothing new.
 - **Erased while in flight.** A write that was still being processed when the
   same user's graph was cleared, restored or deleted answers `409` and saves
   nothing.

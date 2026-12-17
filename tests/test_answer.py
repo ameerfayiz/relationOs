@@ -187,10 +187,10 @@ def test_server_answer_endpoint(tmp_path, monkeypatch):
     assert "fountain-pen" in r.json()["answer"]
 
 
-def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
+def _answer_logs(tmp_path, monkeypatch, caplog, **server):
     import logging
     from fastapi.testclient import TestClient
-    from relation_os.config import Config, LLMConfig
+    from relation_os.config import Config, LLMConfig, ServerConfig
     from relation_os.server import create_app
     import relation_os.config as cfg_mod
     import relation_os.llm as llm_mod
@@ -199,20 +199,39 @@ def test_server_logs_context_and_question_only(tmp_path, monkeypatch, caplog):
                         lambda self, p, max_tokens=1000, temperature=0.2: "A pen.")
     monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
     cfg = Config(db_path=str(tmp_path / "t.db"),
-                 llm=LLMConfig(provider="groq", groq_api_key="x"))
+                 llm=LLMConfig(provider="groq", groq_api_key="x"),
+                 server=ServerConfig(**server))
     c = TestClient(create_app(cfg))
     h = tenant_headers()
     c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
 
-    with caplog.at_level(logging.INFO, logger="relation_os"):
+    with caplog.at_level(logging.DEBUG, logger="relation_os"):
         r = c.get("/v1/answer", params={"q": "gift for Arjun?"}, headers=h)
-
     assert r.status_code == 200
-    assert "LLM input for question synthesis" in caplog.text
-    assert "Context:" in caplog.text
-    assert "fountain pens" in caplog.text
-    assert "Question:\ngift for Arjun?" in caplog.text
-    assert "You are relationOs" not in caplog.text
+    return caplog.text
+
+
+def test_server_logs_prompt_size_but_never_a_users_graph(tmp_path, monkeypatch,
+                                                          caplog):
+    """A hosted server's log is read by operators and shipped to log stores:
+    the size of what went to the model is logged, a tenant's facts, names and
+    question are not — at any level."""
+    text = _answer_logs(tmp_path, monkeypatch, caplog)
+    assert "LLM input for question synthesis" in text
+    assert "tokens" in text
+    assert "fountain pens" not in text
+    assert "gift for Arjun" not in text
+
+
+def test_log_prompts_opts_in_to_the_context_and_question(tmp_path, monkeypatch,
+                                                         caplog):
+    """Debugging a prompt is an explicit operator choice (server.log_prompts):
+    then the dynamic input is logged — and still never the static instructions."""
+    text = _answer_logs(tmp_path, monkeypatch, caplog, log_prompts=True)
+    assert "Context:" in text
+    assert "fountain pens" in text
+    assert "Question:\ngift for Arjun?" in text
+    assert "You are relationOs" not in text
 
 
 def test_server_answer_501_without_llm(tmp_path):

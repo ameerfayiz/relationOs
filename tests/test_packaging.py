@@ -376,3 +376,14 @@ def test_build_context_is_an_allow_list_and_covers_every_copy():
     assert copied and copied <= allowed, copied - allowed
     for path in allowed:
         assert (ROOT / path).exists(), path
+
+
+def test_the_mini_app_ships_as_package_data():
+    """The page is served from the installed package (miniapp.STATIC_DIR): a
+    wheel without it would serve a 404 behind the bot's menu button."""
+    from relation_os import miniapp
+    data = _pyproject()["tool"]["setuptools"]["package-data"]["relation_os"]
+    assert "webapp/*" in data
+    shipped = {p.name for p in miniapp.STATIC_DIR.iterdir()}
+    assert {"index.html", "app.js", "app.css"} <= shipped
+    assert miniapp.STATIC_DIR.parent == ROOT / "relation_os"

@@ -239,6 +239,58 @@ drift for good.
 
 ## Phase 2 — The proactive layer (~1.5 weeks)
 
+**Status: 2.1–2.4 done** (migration 7). Built as designed below, with these
+deviations:
+- **No `REBUILD_MIGRATIONS` list.** The `notification_log` rebuild is
+  migration 7 itself. It declares `rebuilds=("notification_log",)`, so
+  `db.migrate` runs it with foreign keys off and then runs
+  `foreign_key_check`. That is the versioned-migration seam that replaced
+  the state-detected lists.
+- **`_lease` replaces `mark_notified` as the single ledger writer.** It
+  inserts a lease, or re-leases a row that was claimed but not acked and
+  is older than `LEASE_S`. `Engine.due_briefings` became `due_items`
+  (`DueItem` carries `reason`, `entity_id`, `entity`, `lead`, `facts`).
+- **One `fact_dated` index replaces the loop-only one:**
+  `fact(tenant_id, recurrence, event_date) WHERE status='active' AND
+  event_date IS NOT NULL`. It serves the dated digest, reminders and the
+  read path's `facts_in_window`, all of which used to scan.
+- **A reminder's window is `REMINDER_GRACE_S` (6 h), not `LEASE_S`.** A
+  reminder that is up to 6 h late still fires once; after that it is
+  stale rather than urgent. The ledger's `(fact, event_date)` key stops it
+  firing twice.
+- **The rhythm offer is shown on every live touch receipt for someone with
+  no rhythm.** There is no `suggest` ledger row; a replayed touch never
+  shows it. The offer's chips are 2w · 1m · 3m. `/every <name> off` (or the
+  API's `every_days: null`) removes a rhythm. `/every` resolves the name
+  through `GET /facts?person=`, which is `resolve_lookup`.
+- **"⏰ next week" is "⏰ not this week".** It snoozes the person's nudges
+  for 7 days with a delivered `snooze` ledger row; the graph is untouched.
+  `touch_every_since` (the day the rhythm was set) is the clock for
+  someone never touched.
+- **A nudge already delivered today counts toward the re-nudge gap.** So a
+  person pushed this morning never takes a second slot, and the daily cap
+  is the cap minus today's delivered nudges.
+- **Quiet hours are `briefing.quiet_start`/`quiet_end`** (default 22–07;
+  equal values mean none). They are validated at load into an
+  `engine.PushPolicy`. A reminder ignores them, because the user chose
+  that minute.
+- **B5 also licenses bare weekdays** ("remind me friday at 5pm" used to lose
+  its date) and ladder dates. A future `event_time` with no clock word in
+  the transcript is dropped (`_license_future_times`).
+- **2.5, 2.6 and the opener are done** (no migration needed):
+  - **Rhythm offers.** Candidates come from interactions in the last 14 days,
+    read on `fact_dated`, because every touch is dated. History is read
+    through the shared `_touch_rows` reader. The answer is "no thanks" (the
+    existing `e:<id>:0` callback). At most one offer a day.
+  - **Follow-ups.** One "ask how it went?" a day per person, capped at 3 a
+    day, for an event dated 1–3 days ago. Skipped when a touch was logged on
+    or after the event day.
+  - **The opener.** `answer.Opener`, built by `config.build_opener` and off
+    unless `briefing.opener` is set. It is called after the claim, outside the
+    lock, for overdue and follow-up pushes. A failure only drops the line.
+    This replaces the plan's `prepare`/`complete` split: the claim already
+    is the prepare step.
+
 ### 2.1 Delivery ledger: generalize `notification_log` and fix lost pushes
 
 **Problems today:**
@@ -353,7 +405,7 @@ What is missing is delivery and snoozing.
 - After 3 or more interactions with someone, compute the median gap and offer
   once: "You talk to Meera about every 3 weeks — nudge me if it's been 5?"
   The suggested cadence is 1.5 × the median, rounded to a preset.
-- It is pure arithmetic over `fact_touch`, with no model involved. It lands
+- It is pure arithmetic over interaction facts (`fact.interaction`), with no model involved. It lands
   as a `suggest` due item and is never re-asked (ledger).
 
 ### 2.6 Post-event follow-ups
@@ -388,6 +440,34 @@ This is the playbook's "ask about the surgery" moment, made proactive.
 ---
 
 ## Phase 3 — A screen: Telegram Mini App (~1–1.5 weeks)
+
+**Status: done** (no migration). Built as designed below, with these
+deviations:
+- **One credential seam**, not a second check: every tenant route now takes a
+  verified caller (`_caller`), which accepts either the bot's credential or
+  `tma <initData>`, never both. A forged or stale page is refused before the
+  lock and provisions nobody. The server needs `telegram.bot_token` to verify.
+- **No `GET /entities/{id}` aggregate.** The existing person card
+  (`/facts?entity_id=`) was extended instead: keyset paging (`limit`,
+  `before`, `next_before`) plus `Engine.card` (rhythm in force, top-3
+  briefing, contacts, gifts). Connections come from the existing
+  `/graph?entity_id=`; the page calls both at once.
+- **`view=` instead of `sort=`**: `recent` and `overdue` are bounded lists
+  (people touched this year; people past their rhythm), not reorderings of
+  the whole book, so they stay cheap at 10k people.
+- **Search is per token**, on `alias_token(tenant_id, token)`, not a prefix of
+  the whole alias: "keer" finds "Ma Clg Keerthana", which a whole-name prefix
+  never would.
+- **A real scale bug this found:** six readers spelled "facts this person
+  holds" as `entity_id=? OR EXISTS(...)`, which walked every active fact of
+  the tenant. They now share `Engine.facts_held` (two index searches).
+- **A real push bug the screen showed:** a call logged today appeared in the
+  dated digest as "coming up". `_due_dated` now skips interactions.
+- **Three files** (`index.html`, `app.js`, `app.css`), not one, so the CSP can
+  forbid inline script. The page is served same-origin, so no CORS is needed
+  at all.
+- **Review** lists `GET /references` (new, read-only) and answers through the
+  existing select endpoint. The deferred `needs_review` table stays deferred.
 
 **Why a Mini App, not a web dashboard or the native app first:**
 - Same identity: a Mini App user's Telegram `user.id` is the `telegram:<id>`
@@ -468,6 +548,45 @@ so do it only once the Review view exists and users ask.
 ---
 
 ## Phase 4 — Circles and imports (~1 week)
+
+**Status: done** (migration 8, the `edge_target` index). Built as designed
+below, with these deviations:
+- **A tag is an engine-authored note**, not a bare `ingest(extraction=)`:
+  `/tag` writes the note `(tagged: A, B = circle)` through the ordinary note
+  path, and `extract.synthetic_extraction` turns it back into the extraction
+  deterministically. A namesake in a tag parks exactly like a note's, and the
+  answer re-derives the extraction with no model call; the note is the
+  provenance of the edges, and the tag is idempotent and revisable like any
+  note.
+- **Circle members need a reverse edge read** (`member_of` edges INTO the
+  group), which every existing edge index keyed on `entity_a` could only answer
+  with a scan; hence migration 8. A member who joined later is counted from
+  the join day, so they are not overdue the day they are tagged.
+- **The meeting push is any timed one-shot fact**, not only imported ones: a
+  dictated "review with Arjun at 5pm" is briefed too. It is user-timed like a
+  reminder (sent at its minute, whatever the digest hour), once per meeting.
+- **Calendar window:** the past year and the next 90 days. Past meetings are
+  interactions (`video` when the event names a Zoom/Meet/Teams link, else
+  `met`); future ones keep their date and are no touch until they happen.
+  Weekly and other non-yearly recurring events are skipped and counted (a
+  standup is not a relationship); a yearly one is kept as a birthday-style
+  fact. Cancelled events, declined attendees and rooms are dropped. The owner
+  is read from `X-WR-CALNAME` when it is an email, plus the ORGANIZER.
+- **A real bug this found:** a date the engine parsed itself was being put
+  through B5 date licensing against a synthetic transcript, so every future
+  meeting lost its date, B13 re-stamped it as today, and a re-import duplicated
+  it. Extractions the engine builds now skip licensing (`dates_licensed`); the
+  model's output still never does.
+- **WhatsApp refuses what it cannot read safely:** a group export (a second
+  other sender), an unknown partner, and a file whose dates cannot settle the
+  day/month order are refused, not guessed. A partner with namesakes answers
+  `ambiguous` and writes nothing until the caller names the `entity_id` (the
+  bot shows chips); an unknown partner is added as a contact.
+- **Imports are one note per file** with pre-bound people, through the same
+  `prepare_note(extraction=, bindings=)` → `defer_or_ingest` path as a touch,
+  so they embed outside the lock, and a re-import writes nothing new.
+- **No CLI commands** for the calendar or chat import; the server and the bot
+  are the import surfaces.
 
 ### 4.1 Circles (tags) are groups
 

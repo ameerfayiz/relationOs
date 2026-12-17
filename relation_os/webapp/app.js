@@ -1,0 +1,380 @@
+// relationOs Mini App — a client of the /v1 API like the bot, nothing more.
+// Every action calls an endpoint the bot already uses; nothing is decided
+// here (intent, identity, timing and dates all come from the server).
+// Names and facts are user-typed: they are only ever set as text (h() below
+// builds nodes and text nodes, never parses markup), and the CSP forbids inline script anyway.
+"use strict";
+
+const tg = window.Telegram && window.Telegram.WebApp;
+const API = "/v1";
+const DAYS = { 7: "week", 14: "2 weeks", 30: "month", 60: "2 months",
+               90: "3 months", 180: "6 months", 365: "year" };
+const TOUCH = [["📞 call", "call"], ["☕ met", "met"], ["💬 message", "message"]];
+const RHYTHMS = [["2 weeks", 14], ["month", 30], ["3 months", 90], ["off", null]];
+
+// ---- credentials: Telegram's signed initData, or (development only, on a
+// server that allows unauthenticated loopback use) ?user=<telegram id>.
+function credentials() {
+  if (tg && tg.initData) return { Authorization: "tma " + tg.initData };
+  const dev = new URLSearchParams(location.search).get("user");
+  if (dev && /^\d+$/.test(dev)) return { "X-User-Id": "telegram:" + dev };
+  return null;
+}
+const AUTH = credentials();
+
+function newKey() {        // one key per user action: a retry repeats it
+  return (crypto.randomUUID && crypto.randomUUID()) ||
+    Date.now().toString(36) + Math.random().toString(36).slice(2);
+}
+
+async function api(method, path, body, key) {
+  const headers = { ...AUTH };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (key) headers["Idempotency-Key"] = key;
+  const r = await fetch(API + path, {
+    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const d = data.detail;
+    throw new Error(typeof d === "string" ? d : `request failed (${r.status})`);
+  }
+  return data;
+}
+
+// ---- DOM: text-only construction.
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el[k] = v;
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return el;
+}
+const view = () => document.getElementById("view");
+function show(...nodes) { view().replaceChildren(...nodes.flat(Infinity).filter((n) => n)); window.scrollTo(0, 0); }
+
+let toastTimer;
+function toast(text) {
+  const t = document.getElementById("toast");
+  t.textContent = text; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
+}
+function guard(fn) {       // every tap: errors become a toast, never a dead page
+  return async (ev) => {
+    const btn = ev && ev.currentTarget;
+    if (btn) btn.disabled = true;
+    try { await fn(ev); } catch (e) { toast("⚠️ " + e.message); }
+    finally { if (btn) btn.disabled = false; }
+  };
+}
+
+const when = (f) => {
+  if (!f.event_date) return "";
+  return " @" + f.event_date + (f.event_time ? " " + f.event_time : "");
+};
+const touchLine = (t) => t ? `last touch: ${t.channel} ${t.ago}` : "no conversation logged yet";
+const kindBadge = (k) => (k && k !== "person") ? h("span", { class: "badge" }, k) : null;
+
+// ---- navigation: tabs + a back stack for person pages.
+const stack = [];
+function setTab(name) {
+  for (const b of document.querySelectorAll("#tabs button"))
+    b.classList.toggle("on", b.dataset.view === name);
+}
+function go(name, arg, push = true) {
+  if (push && stack.length && stack[stack.length - 1][0] === name &&
+      stack[stack.length - 1][1] === arg) push = false;
+  if (push) stack.push([name, arg]);
+  if (tg) (stack.length > 1 ? tg.BackButton.show() : tg.BackButton.hide());
+  if (VIEWS[name] !== VIEWS.person) setTab(name);
+  VIEWS[name](arg).catch((e) => show(h("p", { class: "muted" }, "⚠️ " + e.message)));
+}
+function back() {
+  stack.pop();
+  const [name, arg] = stack[stack.length - 1] || ["today"];
+  go(name, arg, false);
+}
+
+// ---- actions shared by several screens.
+function touchChips(entityId) {
+  return TOUCH.map(([label, channel]) => h("button", {
+    onclick: guard(async () => {
+      const r = await api("POST", `/entities/${entityId}/touch`, { channel }, newKey());
+      toast(r.replayed ? "✓ already logged" : `✓ logged: ${label}`);
+    }),
+  }, label));
+}
+function rhythmChips(entityId, after) {
+  return RHYTHMS.map(([label, days]) => h("button", {
+    onclick: guard(async () => {
+      const r = await api("PUT", `/entities/${entityId}/cadence`, { every_days: days });
+      toast(r.every_days ? `🔁 nudge after ${r.span}` : "🔕 no rhythm");
+      if (after) after();
+    }),
+  }, label));
+}
+
+// ---- Today: what is due (a pure read — the bot's push is what consumes it).
+async function today() {
+  const r = await api("GET", "/due-briefings");
+  if (!r.due.length)
+    return show(h("p", { class: "muted" }, "Nothing due right now. Add a note, or set a rhythm on someone you want to keep in touch with."));
+  show(r.due.map(dueCard));
+}
+function dueCard(item) {
+  const facts = item.reason === "reminder" || item.reason === "meeting"
+    ? item.briefing.slice(1) : item.briefing;
+  const chips = h("div", { class: "chips" });
+  const f0 = item.briefing[0];
+  if (item.reason === "reminder" && f0) {
+    chips.append(
+      h("button", { class: "primary", onclick: guard(async (ev) => {
+        await api("POST", `/loops/${f0.fact_id}/resolve`);
+        ev.target.closest(".card").remove(); toast("✅ done");
+      }) }, "✅ done"),
+      ...["1h", "tomorrow"].map((by) => h("button", { onclick: guard(async (ev) => {
+        await api("POST", `/facts/${f0.fact_id}/snooze`, { by });
+        ev.target.closest(".card").remove(); toast(`⏰ moved (${by})`);
+      }) }, "⏰ " + by)));
+  } else if (item.reason === "suggest") {
+    chips.append(
+      h("button", { class: "primary", onclick: guard(async (ev) => {
+        await api("PUT", `/entities/${item.entity_id}/cadence`, { every_days: item.every_days });
+        ev.target.closest(".card").remove(); toast("🔁 rhythm set");
+      }) }, `🔁 yes, every ${DAYS[item.every_days] || item.every_days + " days"}`),
+      h("button", { onclick: (ev) => ev.target.closest(".card").remove() }, "no thanks"));
+  } else if (item.reason !== "meeting") {
+    chips.append(...touchChips(item.entity_id));
+    if (item.reason === "overdue")
+      chips.append(h("button", { onclick: guard(async (ev) => {
+        await api("POST", `/entities/${item.entity_id}/snooze`, { days: 7 });
+        ev.target.closest(".card").remove(); toast("🔕 not this week");
+      }) }, "not this week"));
+  }
+  const icon = { reminder: "⏰", date: "🔔", overdue: "☕", followup: "💬",
+                 suggest: "💡", meeting: "📅" }[item.reason] || "•";
+  return h("div", { class: "card" },
+    h("div", { class: "lead tap", onclick: () => go("person", item.entity_id) },
+      `${icon} ${item.entity}`),
+    h("div", null, item.lead),
+    facts.map((f) => h("div", { class: "small muted" }, "• " + f.text + when(f))),
+    chips);
+}
+
+// ---- People: search, three views, pages of 50.
+const people = { q: "", view: "name", offset: 0 };
+async function peopleView() {
+  const input = h("input", { type: "search", placeholder: "Search names…", value: people.q });
+  const pick = h("select", { onchange: () => { people.view = pick.value; people.offset = 0; load(); } },
+    [["name", "A–Z"], ["recent", "Talked recently"], ["overdue", "Overdue"]].map(
+      ([v, label]) => h("option", { value: v, selected: v === people.view }, label)));
+  const list = h("div");
+  let timer;
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { people.q = input.value.trim(); people.offset = 0; load(); }, 250);
+  });
+  async function load() {
+    const qs = new URLSearchParams({ view: people.view, offset: people.offset, limit: 50 });
+    if (people.q) qs.set("q", people.q);
+    const r = await api("GET", "/entities?" + qs);
+    list.replaceChildren(...personRows(r.entities));
+    if (!r.entities.length)
+      list.append(h("p", { class: "muted" }, people.view === "name"
+        ? "No one matches." : people.view === "recent"
+          ? "No conversations logged this year." : "No one is past their rhythm."));
+    const nav = h("div", { class: "chips" });
+    if (people.offset > 0) nav.append(h("button", { onclick: () => { people.offset -= 50; load(); } }, "‹ previous"));
+    if (people.offset + r.entities.length < r.total)
+      nav.append(h("button", { onclick: () => { people.offset += 50; load(); } }, "next ›"));
+    list.append(h("p", { class: "small muted" },
+      r.total ? `${people.offset + 1}–${people.offset + r.entities.length} of ${r.total}` : ""), nav);
+  }
+  show(h("div", { class: "bar" }, input, pick), list);
+  await load();
+}
+function personRows(rows) {
+  return rows.map((e) => h("div", { class: "row tap", onclick: () => go("person", e.id) },
+    h("div", { class: "grow" },
+      h("div", { class: "name" }, e.canonical_name, " ", kindBadge(e.kind)),
+      h("div", { class: "small muted" },
+        e.overdue_days !== undefined ? `${e.overdue_days} day(s) past your rhythm · ` : "",
+        e.last_touch ? `${e.last_touch.channel} ${e.last_touch.ago}` : `${e.facts} fact(s)`,
+        e.open_loops ? ` · ${e.open_loops} open` : ""))));
+}
+
+// ---- Person: the card (/facts?entity_id) + the 1-hop graph (/graph).
+async function person(id) {
+  const [card, graph] = await Promise.all([
+    api("GET", `/facts?entity_id=${id}&limit=20`),
+    api("GET", `/graph?entity_id=${id}`),
+  ]);
+  const isGroup = card.kind === "group";
+  const top = new Set(card.briefing);
+  const timeline = h("div");
+  const reload = () => go("person", id, false);
+  const addFacts = (facts) => timeline.append(...facts.map((f) => factRow(f, card.name, top, reload)));
+  addFacts(card.facts);
+  let before = card.next_before;
+  const more = h("button", { class: "chip", hidden: !before, onclick: guard(async () => {
+    const r = await api("GET", `/facts?entity_id=${id}&limit=20&before=${before}`);
+    addFacts(r.facts); before = r.next_before; more.hidden = !before;
+  }) }, "older…");
+  const nodes = []; let members = null;
+  if (isGroup) members = await api("GET", `/entities?circle=${id}&limit=100`);
+  const rhythm = card.rhythm
+    ? `you aim for ${card.rhythm.phrase}${card.rhythm.circle ? " with " + card.rhythm.circle : ""}`
+    : "no keep-in-touch rhythm";
+  const alias = h("input", { type: "text", placeholder: "Add a nickname or spelling…" });
+  nodes.push(
+    h("h2", null, card.name, " ", kindBadge(card.kind)),
+    h("div", { class: "small muted" }, isGroup ? rhythm : `${touchLine(card.last_touch)} · ${rhythm}`),
+    isGroup ? null : h("div", { class: "chips" }, touchChips(id)),
+    h("h3", null, "Rhythm"), h("div", { class: "chips" }, rhythmChips(id, reload)));
+  const brief = card.facts.filter((f) => top.has(f.fact_id));
+  if (brief.length) nodes.push(h("h3", null, "Top of mind"),
+    h("div", { class: "card" }, brief.map((f) => h("div", { class: "hl" }, f.text + when(f)))));
+  if (members) nodes.push(h("h3", null, `Members (${members.total})`), personRows(members.entities));
+  if (card.contacts.length) nodes.push(h("h3", null, "Contact"),
+    card.contacts.map((c) => h("div", { class: "small" }, `${c.channel}: ${c.value}`)));
+  if (card.gifts.length) nodes.push(h("h3", null, "Gifts"),
+    card.gifts.map((g) => h("div", { class: "small" },
+      `${g.direction === "given" ? "🎁 gave" : "🎁 got"} ${g.item}` +
+      (g.occasion ? ` (${g.occasion})` : "") + (g.event_date ? ` @${g.event_date}` : ""))));
+  if (graph.edges.length) nodes.push(h("h3", null, "Connections"),
+    graph.edges.map((e) => {
+      const other = e.a === id ? [e.b, e.b_name] : [e.a, e.a_name];
+      return h("div", { class: "row tap", onclick: () => go("person", other[0]) },
+        h("div", { class: "grow small" }, `${e.a_name} — ${e.relation.replace(/_/g, " ")} — ${e.b_name}`));
+    }));
+  nodes.push(h("h3", null, "Timeline"), timeline, more,
+    h("h3", null, "Also known as"),
+    h("div", { class: "bar" }, alias, h("button", { class: "chip", onclick: guard(async () => {
+      if (!alias.value.trim()) return;
+      await api("POST", "/alias", { name: "#" + id, alias: alias.value.trim() });
+      toast("✎ saved"); alias.value = "";
+    }) }, "add")));
+  show(nodes);
+}
+// ---- You: the note-taker's own card (/facts?person=me) — the computed
+// profile, and the grounded summary when the server has one switched on.
+const CATEGORY = { wrk: "Work", int: "Interests", fam: "Family", hea: "Health", pre: "Preferences", evt: "Events" };
+async function you() {
+  const card = await api("GET", "/facts?person=me&limit=20");
+  const p = card.profile, nodes = [h("h2", null, "You")];
+  if (card.summary) nodes.push(h("div", { class: "card" },
+    card.summary.sentences.map((s) => h("div", { class: "hl" }, s.text))));
+  const byCat = {};
+  for (const f of p.about) (byCat[f.category] = byCat[f.category] || []).push(f.text);
+  nodes.push(h("h3", null, "About you"));
+  if (!p.about.length) nodes.push(h("p", { class: "muted" }, "Nothing yet — tell me about yourself in a note (\"I work at…\", \"I love hiking\")."));
+  for (const [cat, texts] of Object.entries(byCat))
+    nodes.push(h("div", { class: "small" }, `${CATEGORY[cat] || cat}: ${texts.join("; ")}`));
+  if (p.relationships.length) nodes.push(h("h3", null, "Your people"),
+    p.relationships.map((e) => h("div", { class: "row tap", onclick: () => go("person", e.entity_id) },
+      h("div", { class: "grow small" }, e.direction === "out"
+        ? `${e.relation.replace(/_/g, " ")} ${e.name}` : `your ${e.relation.replace(/_/g, " ")} ${e.name}`))));
+  const pat = p.pattern;
+  nodes.push(h("h3", null, `Last ${pat.days} days`), h("div", { class: "small muted" }, pat.people
+    ? `${pat.people} people · ` + Object.entries(pat.channels).map(([c, n]) => `${n} ${c}`).join(", ")
+    : "No conversations logged."));
+  nodes.push(pat.top.map((t) => h("div", { class: "row tap", onclick: () => go("person", t.entity_id) },
+    h("div", { class: "grow small" }, `${t.name} — ${t.days} day(s)`))));
+  if (p.slipping.length) nodes.push(h("h3", null, "Slipping"),
+    p.slipping.map((s) => h("div", { class: "row tap", onclick: () => go("person", s.entity_id) },
+      h("div", { class: "grow small" }, `☕ ${s.name} — ${s.days} days (you aim for ${s.phrase})`))));
+  show(nodes);
+}
+function factRow(f, name, top, reload) {
+  const acts = h("div", { class: "acts" });
+  if (f.is_loop) acts.append(h("button", { onclick: guard(async () => {
+    await api("POST", `/loops/${f.fact_id}/resolve`); toast("✅ done"); reload();
+  }) }, "done"));
+  acts.append(
+    h("button", { onclick: guard(async () => {
+      if (!confirm(`Forget “${f.text}”? It stays in history, but I'll stop using it.`)) return;
+      await api("POST", `/forget/${f.fact_id}`); toast("🗑 forgotten"); reload();
+    }) }, "forget"),
+    h("button", { onclick: guard(async () => {
+      if (!confirm(`Was this about a different ${name}? Everything that note said moves to a new namesake.`)) return;
+      await api("POST", `/split/${f.fact_id}`); toast("✂️ moved to a new namesake"); reload();
+    }) }, "different person?"));
+  return h("div", { class: "fact" + (top.has(f.fact_id) ? " hl" : "") },
+    h("div", null, (f.is_loop ? "⏳ " : "") + f.text + when(f),
+      f.entity !== name ? h("span", { class: "muted small" }, ` · ${f.entity}`) : null),
+    acts);
+}
+
+// ---- Review: notes waiting on "which X did you mean?".
+async function review() {
+  const r = await api("GET", "/references");
+  badge(r.references.length);
+  if (!r.references.length) return show(h("p", { class: "muted" }, "Nothing waiting on you. 🎉"));
+  show(r.references.map((ref) => {
+    const choose = (candidateId) => guard(async () => {
+      const out = await api("POST", `/references/${ref.id}/select`, { candidate_id: candidateId });
+      toast(out.pending_references && out.pending_references.length
+        ? "one more question about that note" : "✓ saved");
+      go("review", undefined, false);
+    });
+    return h("div", { class: "card" },
+      h("div", { class: "small muted" }, "“" + ref.transcript + "”"),
+      h("div", { class: "lead" }, `Which ${ref.reference} did you mean?`),
+      h("div", { class: "chips" },
+        ref.candidates.map((c) => h("button", { onclick: choose(c.id) },
+          c.name + (c.kind !== "person" ? ` (${c.kind})` : "") + (c.hint ? ` — ${c.hint}` : ""))),
+        ref.allow_new ? h("button", { onclick: choose(null) }, "someone else") : null));
+  }));
+}
+function badge(n) { document.getElementById("review-count").textContent = n ? `(${n})` : ""; }
+
+// ---- Note: anything you'd tell the bot — the server classifies it.
+async function note() {
+  const text = h("textarea", { placeholder: "Met Arjun — his daughter got into med school…" });
+  const out = h("div");
+  const save = h("button", { class: "big", onclick: guard(async () => {
+    if (!text.value.trim()) return;
+    const r = await api("POST", "/message", { text: text.value.trim() }, newKey());
+    out.replaceChildren(...result(r));
+    if (r.intent !== "question") text.value = "";
+  }) }, "Save");
+  show(text, save, out);
+  text.focus();
+}
+function result(r) {
+  if (r.intent === "question") return [h("div", { class: "card" }, r.answer)];
+  if (r.pending_references && r.pending_references.length) {
+    badge(1);
+    return [h("p", null, "Hold on — I need one thing. "),
+      h("button", { class: "chip", onclick: () => go("review") }, "answer in Review")];
+  }
+  if (r.intent === "note") {
+    const lines = [...(r.facts || []).map((f) => "• " + f.text),
+                   ...(r.edges || []).map((e) => `↔ ${e.a_name} ${e.relation} ${e.b_name}`)];
+    return [h("div", { class: "card" }, lines.length ? lines.map((l) => h("div", null, l))
+      : "nothing worth saving from that")];
+  }
+  if (r.intent === "correction") return [h("p", null, "✓ corrected")];
+  if (r.intent === "photo") return [h("p", null, "Send photos in the chat.")];
+  return [h("p", null, "👋")];
+}
+
+const VIEWS = { today, people: peopleView, person, review, note, you };
+
+function start() {
+  if (tg) { tg.ready(); tg.expand(); tg.BackButton.onClick(back); }
+  if (!AUTH) return show(h("p", { class: "muted" }, "Open this from the relationOs bot's menu button."));
+  for (const b of document.querySelectorAll("#tabs button"))
+    b.addEventListener("click", () => { stack.length = 0; go(b.dataset.view); });
+  api("GET", "/references").then((r) => badge(r.references.length)).catch(() => {});
+  go("today");
+}
+start();

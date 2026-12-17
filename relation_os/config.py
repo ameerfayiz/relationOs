@@ -73,6 +73,11 @@ class ServerConfig:
     # loopback bind — and even there it is the operator's explicit promise that
     # no reverse proxy forwards to this port.
     allow_unauthenticated: bool = False
+    # Write the text sent to the model (the user's own facts, names and the
+    # question) into the server log. Off by default: the log of a hosted server
+    # is read by operators and shipped to log stores — every tenant's private
+    # graph has no business there. The size line is always logged.
+    log_prompts: bool = False
 
     def startup_error(self) -> str | None:
         """Why this server must not start, or None.
@@ -113,6 +118,19 @@ class TelegramConfig:
     allowed_user_ids: list[int] = field(default_factory=list)
     server_url: str = "http://127.0.0.1:8321"
     poll_timeout: int = 30
+    webapp_url: str = ""            # the Mini App page (https://<host>/app/); "" = none
+
+    def menu_button(self) -> dict | None:
+        """The bot's chat menu button opening the Mini App, or None when no
+        page is configured. Telegram opens only https pages, so any other URL
+        fails the start instead of a button that silently does nothing."""
+        if not self.webapp_url:
+            return None
+        if not self.webapp_url.startswith("https://"):
+            raise ConfigError("telegram.webapp_url must be an https:// URL "
+                              "(Telegram opens Mini Apps over https only)")
+        return {"type": "web_app", "text": "Open",
+                "web_app": {"url": self.webapp_url}}
 
 
 @dataclass
@@ -122,8 +140,31 @@ class BriefingConfig:
     server dedups per fact per day so polling is safe to repeat."""
     enabled: bool = False
     within_days: int = 3            # look-ahead window for dated facts/loops
-    hour: int = 8                   # intended local push hour (tenant tz)
-    poll_seconds: int = 3600        # scheduler cadence
+    hour: int = 8                   # digests wait for this local hour (tenant tz)
+    quiet_start: int = 22           # quiet hours [start, end), tenant tz: only
+    quiet_end: int = 7              # timed reminders push inside them; equal = none
+    poll_seconds: int = 60          # how often the bot asks; the server decides timing
+    opener: bool = False            # one LLM line per keep-in-touch push (needs llm.provider)
+
+    def policy(self):
+        """The server's push timing (engine.PushPolicy); a bad hour fails the
+        start instead of silently never pushing."""
+        from .engine import PushPolicy
+        for name in ("hour", "quiet_start", "quiet_end"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not 0 <= value <= 23:
+                raise ConfigError(f"briefing.{name} must be an hour 0-23, "
+                                  f"got {value!r}")
+        return PushPolicy(self.hour, self.quiet_start, self.quiet_end)
+
+
+@dataclass
+class ProfileConfig:
+    """The note-taker's own card (`/me`). The computed profile is always on;
+    `summary` adds a few model-phrased sentences on top, each citing what it
+    rests on (one LLM call when the profile has moved, at most weekly)."""
+    summary: bool = False
 
 
 @dataclass
@@ -136,6 +177,7 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
+    profile: ProfileConfig = field(default_factory=ProfileConfig)
 
 
 class ConfigError(ValueError):
@@ -145,7 +187,7 @@ class ConfigError(ValueError):
 
 _SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
              "server": ServerConfig, "telegram": TelegramConfig,
-             "briefing": BriefingConfig}
+             "briefing": BriefingConfig, "profile": ProfileConfig}
 _DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
 
 
@@ -357,6 +399,30 @@ def build_llm(cfg: Config):
     from .llm import LLMClient
     key = _llm_key(cfg)
     return LLMClient(provider=cfg.llm.provider, model=cfg.llm.model, api_key=key)
+
+
+def build_opener(cfg: Config):
+    """The suggested-opener phraser for keep-in-touch pushes, or None: off
+    by default (`briefing.opener`), and nothing to phrase with under 'rule'."""
+    if not cfg.briefing.opener:
+        return None
+    llm = build_llm(cfg)
+    if llm is None:
+        return None
+    from .answer import Opener
+    return Opener(llm)
+
+
+def build_profile_writer(cfg: Config):
+    """The profile summary phraser, or None: off by default
+    (`profile.summary`), and nothing to phrase with under 'rule'."""
+    if not cfg.profile.summary:
+        return None
+    llm = build_llm(cfg)
+    if llm is None:
+        return None
+    from .answer import ProfileWriter
+    return ProfileWriter(llm)
 
 
 def _llm_key(cfg: Config) -> str:

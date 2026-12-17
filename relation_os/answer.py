@@ -11,6 +11,7 @@ whole graph. Answers must be grounded: the prompt forbids inventing facts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -21,7 +22,7 @@ import jellyfish
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
 from .engine import Engine
 from .extract import RELATIONS, DateWindow, date_label, find_window, mentions_self
-from .llm import LLMClient
+from .llm import LLMClient, clean_json
 
 PROMPT = """You are relationOs: a private memory of facts they \
 have saved about people they know.
@@ -38,7 +39,9 @@ follow-up]; categories: fam=family wrk=work hea=health int=interest \
 pre=preference evt=event. A fact may end in "| shared with:P<id>(name)" \
 to name other participants in the same claim/event; it belongs equally to \
 those participants. k:org/place/event/group = the entity's kind when \
-not a person. E lines are relationships, read left to right ("A parent B" = \
+not a person. l:<channel> <when> on a P line = the last time the user was \
+in touch with them (precomputed) — answer "when did I last talk to/see X" \
+from it. E lines are relationships, read left to right ("A parent B" = \
 A is B's parent), with optional {{role=... since=... date=...}} attributes. \
 PATH lines are connection chains (starting at "me" when from the user, or \
 at a named person when answering how two people connect); use them as the \
@@ -319,15 +322,13 @@ class Synthesizer:
             return ""
         ph = ",".join("?" * len(pids))
         tid = self.eng.tenant_id
+        held, args = self.eng.facts_held(pids, col="fact.id")
         note_ids = {
             r["source_note_id"]
             for r in self.eng.con.execute(
-                f"SELECT source_note_id FROM fact "
-                f"WHERE tenant_id=? AND (entity_id IN ({ph}) OR EXISTS ("
-                f"SELECT 1 FROM fact_participant fp WHERE fp.tenant_id=fact.tenant_id "
-                f"AND fp.fact_id=fact.id AND fp.entity_id IN ({ph}))) "
+                f"SELECT source_note_id FROM fact WHERE tenant_id=? AND {held} "
                 f"AND status='active' AND source_note_id IS NOT NULL",
-                (tid, *pids, *pids))
+                (tid, *args))
         }
         note_ids |= {
             r["source_note_id"]
@@ -560,3 +561,154 @@ class Synthesizer:
                 "people": [name for _, name in prep.people],
                 "context": prep.context,
                 "scope": prep.scope.as_dict()}
+
+
+# ---- the suggested opener (optional; briefing.opener) ----
+OPENER_PROMPT = """You help someone keep in touch with people they know.
+Write ONE short, warm message (at most 25 words) they could send {name} now.
+Why now: {lead}
+What they know about {name} — use ONLY these, never invent anything:
+{facts}
+Reply with the message only: no quotes, no preamble, no sign-off."""
+
+OPENER_REASONS = ("overdue", "followup")   # a nudge about a person, with facts
+OPENER_MAX_TOKENS = 80
+OPENER_MAX_CHARS = 280
+_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+
+
+class Opener:
+    """Phrases a one-line conversation opener for a keep-in-touch push from
+    the facts ALREADY in it (the synthesis grounding rule: nothing invented).
+    The model only phrases; who to nudge and why stays deterministic.
+
+    Cost: one completion (~300 tokens) per opener-eligible push, at most
+    OVERDUE_CAP + FOLLOWUP_CAP a user a day; off unless `briefing.opener`.
+    Called by the server OUTSIDE the DB lock (invariant 16), after the claim.
+    Never fails a push: any provider error, or an empty reply, is None."""
+
+    def __init__(self, client: LLMClient):
+        self.client = client
+
+    def __call__(self, item: dict) -> str | None:
+        if item.get("reason") not in OPENER_REASONS:
+            return None
+        facts = "\n".join(f"- {f['text']}" for f in item.get("briefing") or ())
+        prompt = OPENER_PROMPT.format(name=item["entity"], lead=item["lead"],
+                                      facts=facts or "- (nothing recorded)")
+        try:
+            raw = self.client.complete(prompt, max_tokens=OPENER_MAX_TOKENS,
+                                       temperature=0.2)
+        except Exception:                       # a nicety, never a failure
+            return None
+        lines = [ln.strip().strip('"“”').strip()
+                 for ln in _THINK.sub("", raw or "").splitlines()]
+        line = next((ln for ln in lines if ln and not ln.startswith("```")), "")
+        return line[:OPENER_MAX_CHARS] or None
+
+
+# ---------------- the note-taker's profile summary (opt-in) ----------------
+
+PROFILE_PROMPT = """You describe a person to themselves from what they told \
+their relationship notebook. Write at most {n} short sentences in the second \
+person ("You ..."). Use ONLY the numbered sources: never guess a trait, a \
+feeling or anything they did not say. "A relation B" reads "A is B's \
+relation" ("Dad parent you" = Dad is your parent). Each sentence lists the \
+source ids it rests on.
+Answer JSON only: {{"sentences": [{{"text": "...", "sources": ["S1"]}}]}}
+
+Sources:
+{sources}"""
+PROFILE_MAX_SENTENCES = 4
+PROFILE_MAX_TOKENS = 400
+PROFILE_SENTENCE_CHARS = 240
+PROFILE_MIN_SOURCES = 3          # fewer is not a profile, it is a fact list
+PROFILE_REFRESH_DAYS = 7         # a moved profile is re-phrased at most weekly
+_CATEGORY_WORDS = {"wrk": "work", "int": "interest", "fam": "family",
+                   "hea": "health", "pre": "preference", "evt": "event"}
+
+
+class ProfileWriter:
+    """Phrases `Engine.profile` as a few grounded sentences about the
+    note-taker, each citing the sources it rests on — the synthesis grounding
+    rule with the citations checked by code: a sentence naming no source the
+    prompt listed is dropped, never shown. The model phrases; what is known
+    stays the computed profile.
+
+    `sources(profile)` is pure (the server reads the profile under the lock,
+    digests and phrases outside it, invariant 16); a summary is re-phrased
+    only when the digest moved and PROFILE_REFRESH_DAYS have passed (`due`),
+    so its cost is at most one completion (~400 tokens) a user a week, and
+    none while nothing changes. The slipping list is NOT a source: it moves
+    every day and a summary is no place for a nag. Any provider error or
+    unusable answer is None — the card shows the computed profile anyway."""
+
+    def __init__(self, client: LLMClient):
+        self.client = client
+
+    @staticmethod
+    def sources(profile: dict) -> list[tuple[str, str]]:
+        """[(key, line)] — what the summary may rest on: each self fact
+        (`fact:<id>`), each relationship (`edge:<entity>:<relation>`), and the
+        contact pattern (`touches`)."""
+        out = [(f"fact:{f['fact_id']}",
+                f"{_CATEGORY_WORDS.get(f['category'], f['category'])}: {f['text']}")
+               for f in profile["about"]]
+        for e in profile["relationships"]:
+            rel = e["relation"].replace("_", " ")
+            out.append((f"edge:{e['entity_id']}:{e['relation']}",
+                        f"you {rel} {e['name']}" if e["direction"] == "out"
+                        else f"{e['name']} {rel} you"))
+        pat = profile["pattern"]
+        if pat["people"]:
+            mix = ", ".join(f"{n} {c}" for c, n in pat["channels"].items())
+            most = ", ".join(f"{t['name']} ({t['days']} days)" for t in pat["top"])
+            out.append(("touches", f"in the last {pat['days']} days you were in "
+                        f"touch with {pat['people']} people ({mix}); most "
+                        f"often {most}"))
+        return out
+
+    @staticmethod
+    def digest(sources: list[tuple[str, str]]) -> str:
+        return hashlib.sha256("\n".join(
+            f"{k}\t{line}" for k, line in sources).encode()).hexdigest()
+
+    @staticmethod
+    def due(stored: dict | None, digest: str, now_ts: float) -> bool:
+        """Re-phrase? Never phrased yet, or the profile moved and the last
+        phrasing is at least PROFILE_REFRESH_DAYS old."""
+        if stored is None:
+            return True
+        return (stored["input_hash"] != digest and
+                now_ts - stored["created_at"] >= PROFILE_REFRESH_DAYS * 86400)
+
+    @staticmethod
+    def prompt(sources: list[tuple[str, str]]) -> str:
+        return PROFILE_PROMPT.format(n=PROFILE_MAX_SENTENCES, sources="\n".join(
+            f"S{i} {line}" for i, (_, line) in enumerate(sources, 1)))
+
+    def __call__(self, sources: list[tuple[str, str]]) -> list[dict] | None:
+        """[{text, sources: [key, …]}] — only sentences citing at least one
+        listed source, at most PROFILE_MAX_SENTENCES — or None."""
+        if len(sources) < PROFILE_MIN_SOURCES:
+            return None
+        try:
+            raw = self.client.complete(self.prompt(sources),
+                                       max_tokens=PROFILE_MAX_TOKENS,
+                                       temperature=0.2, json_mode=True)
+            data = json.loads(clean_json(raw or ""))
+        except Exception:                       # a nicety, never a failure
+            return None
+        keys = {f"S{i}": k for i, (k, _) in enumerate(sources, 1)}
+        out = []
+        items = data.get("sentences") if isinstance(data, dict) else None
+        for s in items if isinstance(items, list) else ():
+            if not isinstance(s, dict) or not isinstance(s.get("text"), str):
+                continue
+            text = " ".join(s["text"].split())[:PROFILE_SENTENCE_CHARS]
+            cited = s.get("sources")
+            cited = [keys[c] for c in cited if isinstance(c, str) and c in keys] \
+                if isinstance(cited, list) else []
+            if text and cited:
+                out.append({"text": text, "sources": list(dict.fromkeys(cited))})
+        return out[:PROFILE_MAX_SENTENCES] or None

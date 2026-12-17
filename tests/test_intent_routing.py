@@ -27,7 +27,7 @@ class FakeLLM:
     def __init__(self, reply):
         self.reply, self.prompts = reply, []
 
-    def complete(self, prompt, max_tokens=1000, temperature=0.2):
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
         self.prompts.append(prompt)
         return self.reply
 
