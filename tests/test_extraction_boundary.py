@@ -475,3 +475,56 @@ def test_b14_dad_is_found_from_the_user():
     e.ingest("person: Dad; hea: BP high this week")
     assert e.con.execute("SELECT count(*) FROM entity WHERE tenant_id=? AND "
                          "kind='person'", (e.tenant_id,)).fetchone()[0] == 1
+
+
+# ---- B15/B16: one spelling per note; an org/place end is typed --------------
+# Live (bot listing): "1 voicestack — 0 facts" beside "3 Voicestack [org]".
+# Not a capitalization rule: the employer named only on an edge was created
+# under ingest's default kind, `person`, and kinds never cross-match.
+
+def _norm(entities, edges=(), facts=()):
+    ext = Extraction(entities=[EntityOut(*e) for e in entities],
+                     edges=[EdgeOut(*e) for e in edges], facts=list(facts))
+    return normalize_extraction(ext, "note", 1_800_000_000.0, None)
+
+
+def test_b16_an_employer_named_only_on_the_edge_is_an_org():
+    ext = _norm([("Disha", "person")], [("Disha", "works_at", "voicestack"),
+                                        ("user", "studied_at", "IIT Madras"),
+                                        ("Disha", "located_in", "Kochi")])
+    assert {(e.mention, e.kind) for e in ext.entities} == {
+        ("Disha", "person"), ("voicestack", "org"), ("IIT Madras", "org"),
+        ("Kochi", "place")}
+    assert _norm([], [("user", "works for", "Zoho")]).entities[0].kind == "org"
+
+
+def test_b16_infers_nothing_against_the_model_or_other_evidence():
+    # a declared kind wins: "I work for Arjun" — the model knew Arjun is a person
+    ext = _norm([("Arjun", "person")], [("user", "works_at", "Arjun")])
+    assert [(e.mention, e.kind) for e in ext.entities] == [("Arjun", "person")]
+    # used as a person elsewhere in the note, or typed two ways: no guess
+    assert _norm([], [("user", "works_at", "Neha"),
+                      ("Neha", "friend", "Arjun")]).entities == []
+    assert _norm([], [("Arjun", "works_at", "Lulu"),
+                      ("Meera", "located_in", "Lulu")]).entities == []
+    # never a node for "me", a pronoun or a role phrase
+    for name in ("me", "she", "Arjun's company"):
+        assert _norm([], [("Disha", "works_at", name)]).entities == []
+    # person-to-person and ambiguous relations type nothing
+    assert _norm([], [("Disha", "spouse", "Ravi"),
+                      ("Disha", "member_of", "Rotary")]).entities == []
+
+
+def test_b15_every_slot_takes_the_declared_spelling():
+    ext = Extraction(
+        entities=[EntityOut("Voicestack", "org"), EntityOut("Disha", "person")],
+        facts=[FactOut(" disha ", "engineer", "wrk", participants=[
+            FactParticipantOut("DISHA")])],
+        edges=[EdgeOut("disha", "works_at", "voicestack")],
+        aliases={"disha": ["Dishu"], "Disha": ["Dishu", "D"]})
+    normalize_extraction(ext, "note", 1_800_000_000.0, None)
+    assert (ext.edges[0].a, ext.edges[0].b) == ("Disha", "Voicestack")
+    assert ext.facts[0].person == "Disha"
+    assert ext.facts[0].participants[0].person == "Disha"
+    assert ext.aliases == {"Disha": ["Dishu", "D"]}
+    assert [e.mention for e in ext.entities] == ["Voicestack", "Disha"]

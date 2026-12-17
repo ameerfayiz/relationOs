@@ -940,6 +940,19 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           open loop, or dated in the future -> no interaction; undated -> the
           note's day in the tenant calendar. Runs after B5, so a date B5
           refused is re-derived from the note, never from the model.
+      B15 One spelling per note — a slot naming a declared entity by another
+          case or spacing ("voicestack" beside the declared "Voicestack")
+          takes the declared spelling. Ingest keys the note's new entities by
+          spelling, so the variant used to fall through to a fresh resolve —
+          under the default kind, a second node.
+      B16 Typed relation ends — a name the extraction never declares, met
+          only as the far end of a relation that always ends in an org or a
+          place (RELATION_OBJECT_KINDS: "works at voicestack"), is declared
+          with that kind. Ingest's undeclared-name default is `person`, and
+          kinds never cross-match in ER, so the org named properly later was
+          a second node. A declared kind always wins (the model may know "I
+          work for Arjun" means a person); a name the note also uses any other
+          way stays undeclared (no evidence beats contradictory evidence).
       B14 Bare roles — a person named by a role word alone ("Dad", "Boss")
           is the note-taker's: `_link_bare_roles` adds the edge that name
           states when the extraction has none between them.
@@ -959,6 +972,8 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
             p.person = _strip_new_prefix(p.person)
 
     _drop_blank_names(ext)
+    _one_spelling(ext)
+    _type_relation_objects(ext)
 
     if not dates_licensed:
         _license_future_dates(ext, transcript, note_ts, tz)
@@ -967,6 +982,68 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
     _recover_quoted_nicknames(ext, transcript)
     _link_bare_roles(ext)
     return ext
+
+
+# The far end of a relation that only ever ends in an organization or a place
+# ("A works_at B": B is an org). B16 types an undeclared name by it; the
+# person-to-person relations, and the ambiguous ones (member_of: a circle or
+# a club), are absent — no kind is better than a guessed one.
+RELATION_OBJECT_KINDS = {"works_at": "org", "studied_at": "org", "leads": "org",
+                         "located_in": "place"}
+
+
+def _one_spelling(ext: "Extraction") -> None:
+    """B15: every slot that names a declared entity uses its declared
+    spelling (case- and space-insensitive equality)."""
+    declared = {_casefold_name(e.mention): e.mention for e in ext.entities}
+
+    def same(name: str) -> str:
+        return declared.get(_casefold_name(name), name) if name else name
+
+    for f in ext.facts:
+        f.person = same(f.person)
+        for p in f.participants:
+            p.person = same(p.person)
+    for e in ext.edges:
+        e.a, e.b = same(e.a), same(e.b)
+    for c in ext.contacts:
+        c.person = same(c.person)
+    for g in ext.gifts:
+        g.person = same(g.person)
+    aliases: dict[str, list[str]] = {}
+    for name, nicks in ext.aliases.items():
+        bucket = aliases.setdefault(same(name), [])
+        bucket.extend(n for n in nicks if n not in bucket)
+    ext.aliases = aliases
+
+
+def _type_relation_objects(ext: "Extraction") -> None:
+    """B16: declare an undeclared name met only as the org/place end of a
+    typed relation, with that kind."""
+    declared = {_casefold_name(e.mention) for e in ext.entities}
+    kinds: dict[str, set[str]] = {}
+    spelled: dict[str, str] = {}
+    other: set[str] = set()                 # used some other way: no inference
+    for e in ext.edges:
+        kind = RELATION_OBJECT_KINDS.get(normalize_relation(e.relation))
+        for name, typed in ((e.a, None), (e.b, kind)):
+            key = _casefold_name(name)
+            if typed is None:
+                other.add(key)
+            else:
+                kinds.setdefault(key, set()).add(typed)
+                spelled.setdefault(key, name)
+    other |= {_casefold_name(p.person) for f in ext.facts for p in f.participants}
+    other |= {_casefold_name(c.person) for c in ext.contacts}
+    other |= {_casefold_name(g.person) for g in ext.gifts}
+    for key, found in kinds.items():
+        name = spelled[key]
+        if (key in declared or key in other or len(found) != 1
+                or is_self_mention(name) or is_pronoun_mention(name)
+                or is_role_phrase(name)):
+            continue
+        ext.entities.append(EntityOut(name, found.pop()))
+        declared.add(key)
 
 
 # Relations a bare role word can hold to the note-taker: person to person.

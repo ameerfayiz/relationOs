@@ -96,13 +96,37 @@ def test_pronoun_edges_contacts_gifts_dropped_when_unresolved():
         gifts=[GiftOut("she", "a book")])
     e.ingest("mixed")
     assert _no_pronoun_entities(e)
-    assert _id(e, "Zoho") is None                     # edge dropped -> org uncreated
+    # The edge is dropped; Zoho, named in the note, is an org (B16 declares an
+    # employer the model left undeclared, as the model usually declares it) —
+    # never a person, and linked to nobody.
+    assert e.con.execute("SELECT kind FROM entity WHERE tenant_id=? AND "
+                         "canonical_name='Zoho'", (e.tenant_id,)).fetchone()[0] == "org"
     assert e.con.execute("SELECT COUNT(*) FROM edge WHERE tenant_id=?",
                          (e.tenant_id,)).fetchone()[0] == 0
     assert e.con.execute("SELECT COUNT(*) FROM contact WHERE tenant_id=?",
                          (e.tenant_id,)).fetchone()[0] == 0
     assert e.con.execute("SELECT COUNT(*) FROM gift WHERE tenant_id=?",
                          (e.tenant_id,)).fetchone()[0] == 0
+
+
+def test_a_resolved_pronouns_employer_is_an_org_not_a_person():
+    """"she works at Zoho" with the model naming Zoho only on the edge: the
+    employer must be the org a later note declares, not a person beside it."""
+    e = _eng()
+    e.extractor.script["intro"] = Extraction(
+        entities=[EntityOut("Meera", "person")],
+        facts=[FactOut("Meera", "designer", "wrk")])
+    e.extractor.script["job"] = Extraction(
+        edges=[EdgeOut("she", "works_at", "zoho")])
+    e.ingest("intro")
+    e.ingest("job")
+    rows = e.con.execute("SELECT canonical_name, kind FROM entity WHERE "
+                         "tenant_id=? AND kind!='self' ORDER BY id",
+                         (e.tenant_id,)).fetchall()
+    assert [tuple(r) for r in rows] == [("Meera", "person"), ("zoho", "org")]
+    assert [(r["relation"]) for r in e.con.execute(
+        "SELECT relation FROM edge WHERE tenant_id=? AND entity_a=?",
+        (e.tenant_id, _id(e, "Meera")))] == ["works_at"]
 
 
 # -------------------------------------------- correction path (ingest, no ask)

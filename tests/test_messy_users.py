@@ -3513,3 +3513,26 @@ def test_the_page_has_a_you_tab_over_your_own_card(tmp_path):
     for tab in tabs:
         assert _re.search(rf"\b{tab}\b", views), tab
     assert '"/facts?person=me' in js
+
+
+def test_an_employer_spelled_two_ways_is_one_org_not_a_person_and_an_org():
+    """Live bot listing: "1 voicestack — 0 facts" (a person!) beside "3
+    Voicestack [org]". The model named the employer only on the edge, ingest
+    made it a person, and the org declared next time could never match it;
+    the same happened inside ONE note when the edge spelled it lower-case."""
+    e = make_engine()
+    e.extractor = _Fixed(lambda: Extraction(
+        edges=[EdgeOut("user", "works_at", "voicestack")]))
+    e.ingest("i work at voicestack")
+    e.extractor = _Fixed(lambda: Extraction(
+        entities=[EntityOut("Disha", "person"), EntityOut("Voicestack", "org")],
+        facts=[FactOut("Disha", "engineer", "wrk")],
+        edges=[EdgeOut("Disha", "works_at", "voicestack")]))
+    e.ingest("Disha is an engineer at Voicestack")
+    rows = e.con.execute("SELECT canonical_name, kind FROM entity WHERE "
+                         "tenant_id=? AND kind!='self' ORDER BY id",
+                         (e.tenant_id,)).fetchall()
+    assert [tuple(r) for r in rows] == [("voicestack", "org"),
+                                        ("Disha", "person")]
+    org = e.resolve_lookup("Voicestack", kind="org")[1]
+    assert len(e.edges_within([org], depth=1)) == 2     # you AND Disha work there
