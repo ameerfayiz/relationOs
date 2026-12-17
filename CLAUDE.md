@@ -32,6 +32,8 @@ relation-os serve                     # HTTP API (owns the SQLite file); refuses
 relation-os bot                       # long-polling bot -> HTTP -> engine
 python evals/live_eval.py --config config.yaml [--only PERSONA ...] [--out r.json]
                                       # LIVE persona eval against the configured model (network; not a test)
+python evals/scale_eval.py --config config.yaml [--stub] [--notes N] [--pad 3000 10000]
+                                      # does LLM usage / server time stay flat as the graph grows?
 # every command takes --config PATH; `python -m relation_os` == `relation-os`
 docker compose build && docker compose up -d   # server + bot from one image (see README)
 ```
@@ -488,6 +490,17 @@ graph unchanged. Not "the test passes now".
   friction. A live failure is triaged: a relationOs root cause gets a fix and
   an OFFLINE pinning test here (the model's output replayed through `_Fixed`
   or the boundary); a model miss is reported, not patched around.
+- `evals/scale_eval.py` is the SCALE counterpart (not a test, not packaged): one
+  persona chats through `/v1/message` (`Life` = seeded notes, each with the
+  extraction a correct model would return), then the export is padded with
+  synthetic people (`--pad`) and restored; a fixed probe set (note, person /
+  connection / org / date-window questions, small talk, correction, /brief,
+  card, overdue, due) runs at every size. Every model call is metered at
+  `llm.post` (purpose = the calling relation_os function, provider-reported
+  tokens) and each request's server time = wall − model time. `--stub` answers
+  every call with the ground truth (no network; prompt sizes and server time
+  stay real, tokens = chars/4) — a free tier's daily quota cannot cover a
+  2k-note run.
 
 ## Roadmap (do not build ahead of need)
 - v1 complete: proactive pushes ship as `POST /due-briefings/claim` (dated facts,
