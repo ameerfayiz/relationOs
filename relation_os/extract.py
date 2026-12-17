@@ -164,7 +164,10 @@ RELATIONS = {
     "leads": {"leader", "leader_of", "head", "head_of", "ceo", "ceo_of",
               "founder", "founder_of", "president", "president_of", "mla",
               "mla_of", "represents"},
-    "located_in": {"based_in", "lives_in", "from", "hometown", "home_town"},
+    "located_in": {"based_in", "lives_in", "from", "hometown", "home_town",
+                   "located", "located_at", "situated_in", "situated_at",
+                   "based_at", "based_out_of", "headquartered_in", "lives_at",
+                   "resides_in", "stays_in"},
     # Business / professional relations. reports_to is functional (one line
     # manager); the rest are multi-valued (a person has many clients, backers, …).
     "reports_to": {"reports_to", "reporting_to", "reports", "manager", "boss",
@@ -190,6 +193,12 @@ _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
 # text can carry). Lives here with RELATIONS because functional-ness is a
 # property of the vocabulary; correct.py re-exports it for its callers.
 FUNCTIONAL_RELATIONS = {"works_at", "spouse", "located_in", "leads", "reports_to"}
+
+# One-value relations whose values NEST: a place lies inside a bigger place, so
+# "in Trivandrum" after "in Technopark" (Technopark located_in Trivandrum) is
+# the same answer at a coarser grain — not a move, not a namesake. The engine
+# reads containment from the graph's own located_in chain (`Engine._contradicts`).
+NESTED_RELATIONS = {"located_in"}
 
 # Possessive role phrases ("Disha's dad", "Zoho's employee") → graph relation.
 # Every canon + synonym is a valid role word; keeps role-ref in lockstep with
@@ -1019,14 +1028,19 @@ def _one_spelling(ext: "Extraction") -> None:
 
 def _type_relation_objects(ext: "Extraction") -> None:
     """B16: declare an undeclared name met only as the org/place end of a
-    typed relation, with that kind."""
+    typed relation, with that kind. The near end of a NESTED relation is no
+    other use: its values nest, so whatever is located somewhere may itself be
+    a place ("Technopark located_in Trivandrum" after "X located_in
+    Technopark" types Technopark a place, not a person)."""
     declared = {_casefold_name(e.mention) for e in ext.entities}
     kinds: dict[str, set[str]] = {}
     spelled: dict[str, str] = {}
     other: set[str] = set()                 # used some other way: no inference
     for e in ext.edges:
-        kind = RELATION_OBJECT_KINDS.get(normalize_relation(e.relation))
-        for name, typed in ((e.a, None), (e.b, kind)):
+        rel = normalize_relation(e.relation)
+        kind = RELATION_OBJECT_KINDS.get(rel)
+        near = () if rel in NESTED_RELATIONS else ((e.a, None),)
+        for name, typed in (*near, (e.b, kind)):
             key = _casefold_name(name)
             if typed is None:
                 other.add(key)

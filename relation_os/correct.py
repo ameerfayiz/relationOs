@@ -334,7 +334,10 @@ class RuleCorrector:
                     "SELECT entity_a, entity_b, relation FROM edge "
                     "WHERE tenant_id=? AND entity_a=? AND relation=? AND entity_b!=? "
                     "AND status='active'",
-                    (tid, e["entity_a"], e["relation"], e["entity_b"])):
+                    (tid, e["entity_a"], e["relation"], e["entity_b"])).fetchall():
+                if not self.eng._contradicts(old["relation"], old["entity_b"],
+                                             e["entity_b"]):
+                    continue           # the same place at another grain
                 if self.eng.retract_edge(old["entity_a"], old["entity_b"],
                                          old["relation"], note_id):
                     gone.append((old["entity_a"], old["relation"], old["entity_b"]))

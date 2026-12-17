@@ -476,3 +476,68 @@ def test_bot_split_and_alias_commands(monkeypatch):
     n = len(calls)
     out = bot.handle(1, "/alias Dishana Disha", user_id=1)
     assert "usage" in out and len(calls) == n
+
+
+# -------------------------------- L2: nested values are not a contradiction
+
+def _place_chain(e):
+    e.ingest("person: Arjun; place: Kakkanad; place: Kochi; "
+             "edge: Arjun located_in Kakkanad; edge: Kakkanad located_in Kochi")
+
+
+def test_a_coarser_place_restates_never_asks_or_retracts():
+    """"Arjun lives in Kakkanad, Kochi" then "Arjun is in Kochi": the same
+    answer at another grain — no "moved, or a different Arjun?" ask."""
+    e = make_engine()
+    _place_chain(e)
+    r = e.defer_or_ingest("person: Arjun; place: Kochi; edge: Arjun located_in Kochi")
+    assert r["pending_reference"] is None
+    assert ("Arjun", "located_in", "Kakkanad") in _active_edges(e, "located_in")
+
+
+def test_a_finer_place_refines_never_asks():
+    e = make_engine()
+    e.ingest("person: Arjun; place: Kochi; edge: Arjun located_in Kochi")
+    e.ingest("place: Kakkanad; place: Kochi; edge: Kakkanad located_in Kochi")
+    r = e.defer_or_ingest("person: Arjun; place: Kakkanad; "
+                          "edge: Arjun located_in Kakkanad")
+    assert r["pending_reference"] is None
+    assert {("Arjun", "located_in", "Kochi"), ("Arjun", "located_in", "Kakkanad")
+            } <= set(_active_edges(e, "located_in"))
+
+
+def test_a_place_outside_the_chain_is_still_a_move():
+    e = make_engine()
+    _place_chain(e)
+    r = e.defer_or_ingest("person: Arjun; place: Bangalore; "
+                          "edge: Arjun located_in Bangalore")
+    ref = r["pending_reference"]
+    assert ref is not None and ref.conflict["relation"] == "located_in"
+    e.select_reference(ref.id, _id(e, "Arjun"))
+    assert [x for x in _active_edges(e, "located_in") if x[0] == "Arjun"] == [
+        ("Arjun", "located_in", "Bangalore")]
+
+
+def test_only_nested_relations_nest():
+    """works_at does not nest: an employer's parent org is still a job change
+    (and nothing in the graph says otherwise)."""
+    from relation_os.extract import NESTED_RELATIONS
+    assert NESTED_RELATIONS == {"located_in"} <= FUNCTIONAL_RELATIONS
+    e = make_engine()
+    e.ingest("person: Sahal; org: StudioKochi; org: Lens; "
+             "edge: Sahal works_at StudioKochi; edge: StudioKochi located_in Lens")
+    r = e.defer_or_ingest("person: Sahal; org: Lens; edge: Sahal works_at Lens")
+    assert r["pending_reference"] is not None
+
+
+def test_containment_read_is_an_index_seek():
+    """The chain walk must not scan the tenant's edges (edge_tenant)."""
+    e = make_engine()
+    _place_chain(e)
+    plan = " ".join(r[-1] for r in e.con.execute(
+        "EXPLAIN QUERY PLAN SELECT entity_b FROM edge WHERE +tenant_id=? "
+        "AND entity_a IN (?) AND relation='located_in' AND +status='active'",
+        (e.tenant_id, 1)))
+    assert "edge_tenant" not in plan and "USING" in plan
+    assert e._within(_id(e, "Kakkanad")) == {_id(e, "Kochi")}
+    assert e._within(_id(e, "Arjun")) == {_id(e, "Kakkanad"), _id(e, "Kochi")}

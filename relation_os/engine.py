@@ -18,7 +18,7 @@ from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
-                      INTERACTIONS, KINDS, ROLE_REF,
+                      INTERACTIONS, KINDS, NESTED_RELATIONS, ROLE_REF,
                       Extraction, FactOut, FactParticipantOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
@@ -64,6 +64,7 @@ PROFILE_ABOUT_CAP = 3          # self facts shown per category, newest first
 PROFILE_EDGES_CAP = 12         # relationships shown, named relations before "knows"
 PROFILE_TOP = 5                # people you talked to on the most days
 PROFILE_SLIPPING = 3           # people furthest past their rhythm
+NEST_DEPTH = 8                 # containment levels read (desk → campus → city → state …)
 PROFILE_CATEGORIES = ("wrk", "int", "pre", "fam", "hea", "evt")  # display order       # and a calendar import forward
 FOLLOWUP_CAP = 3               # "ask how it went" pushes per day
 FOLLOWUP_DAYS = (1, 3)         # a one-shot event this many days ago is worth asking about
@@ -1486,6 +1487,37 @@ class Engine:
                 (self.tenant_id, eid, relation))
         return [r["id"] for r in rows]
 
+    def _within(self, place: int) -> set[int]:
+        """Every place `place` lies in, through active `located_in` edges —
+        the containment chain Technopark → Trivandrum → Kerala. Bounded BFS,
+        one seek on the edge's own UNIQUE(entity_a…) index per level (the
+        unary `+` keeps `edge_tenant` out of the plan; pinned)."""
+        seen: set[int] = set()
+        frontier = {place}
+        for _ in range(NEST_DEPTH):
+            if not frontier:
+                break
+            marks = ",".join("?" * len(frontier))
+            frontier = {r[0] for r in self.con.execute(
+                f"SELECT entity_b FROM edge WHERE +tenant_id=? "
+                f"AND entity_a IN ({marks}) AND relation='located_in' "
+                f"AND +status='active'", (self.tenant_id, *frontier))} - seen - {place}
+            seen |= frontier
+        return seen
+
+    def _contradicts(self, relation: str, held: int, claimed: int | None) -> bool:
+        """Is `claimed` a different value of a one-value slot whose current
+        value is `held`? For a NESTED relation (`extract.NESTED_RELATIONS`),
+        a value that contains the other or lies inside it is the same answer
+        at another grain — "in Trivandrum" restates "in Technopark" — never a
+        move, never a namesake. The one predicate the conflict ask, ingest's
+        supersession and the corrector's retraction all apply."""
+        if claimed is None or held == claimed:
+            return claimed is None
+        if relation not in NESTED_RELATIONS:
+            return True
+        return claimed not in self._within(held) and held not in self._within(claimed)
+
     def _functional_conflict(self, ext: Extraction, bindings: dict[str, int],
                              fresh: set[str]
                              ) -> tuple[str, list[int], dict] | None:
@@ -1524,7 +1556,7 @@ class Engine:
                 if oth == own:
                     continue
                 holders = [h for h in self._slot_holders(own, rel)
-                           if oth is None or h != oth]
+                           if self._contradicts(rel, h, oth)]
                 if not holders:
                     continue
                 if (self._reference_key(owner_m) in fresh
@@ -1927,12 +1959,17 @@ class Engine:
                 (note_id, self.tenant_id, note_id,
                  pa, pb, pa, pb, pb, pa, pb, pa))
         else:
-            self.con.execute(
-                "UPDATE edge SET status='stale', retracted_note_id=? "
-                "WHERE tenant_id=? AND relation=? AND status='active' "
-                "AND (source_note_id IS NULL OR source_note_id<>?) "
-                "AND entity_a=? AND entity_b!=?",
-                (note_id, self.tenant_id, relation, note_id, pa, pb))
+            for old in self.con.execute(
+                    "SELECT entity_b FROM edge WHERE tenant_id=? AND entity_a=? "
+                    "AND relation=? AND status='active' AND entity_b!=? "
+                    "AND (source_note_id IS NULL OR source_note_id<>?)",
+                    (self.tenant_id, pa, relation, pb, note_id)).fetchall():
+                if self._contradicts(relation, old[0], pb):
+                    self.con.execute(
+                        "UPDATE edge SET status='stale', retracted_note_id=? "
+                        "WHERE tenant_id=? AND entity_a=? AND entity_b=? "
+                        "AND relation=? AND status='active'",
+                        (note_id, self.tenant_id, pa, old[0], relation))
 
     def retract_edge(self, entity_a: int, entity_b: int, relation: str,
                      note_id: int | None = None) -> bool:

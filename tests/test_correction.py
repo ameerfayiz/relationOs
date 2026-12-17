@@ -258,3 +258,22 @@ def test_forget_endpoint(tmp_path):
     assert c.get("/v1/brief/Arjun", headers=h).status_code == 404      # nothing active left
     assert c.get("/v1/facts", headers=h).json()["facts"] == []         # stale hidden
     assert c.post("/v1/forget/9999", headers=h).status_code == 404
+
+
+def test_a_correction_to_a_coarser_place_keeps_the_finer_one():
+    """The corrector's retraction applies the engine's one contradiction
+    predicate: "Voicestack is in Trivandrum" does not kill "in Technopark"
+    when Technopark lies in Trivandrum; a place outside the chain does."""
+    e = eng()
+    c = RuleCorrector(e)
+    e.ingest("org: Voicestack; place: Technopark; place: Trivandrum; "
+             "edge: Voicestack located_in Technopark; "
+             "edge: Technopark located_in Trivandrum")
+    c.apply("org: Voicestack; place: Trivandrum; edge: Voicestack located_in Trivandrum")
+    live = lambda: {r[0] for r in e.con.execute(
+        "SELECT b.canonical_name FROM edge x JOIN entity a ON a.id=x.entity_a "
+        "JOIN entity b ON b.id=x.entity_b WHERE x.status='active' "
+        "AND a.canonical_name='Voicestack'")}
+    assert live() == {"Technopark", "Trivandrum"}
+    c.apply("org: Voicestack; place: Kochi; edge: Voicestack located_in Kochi")
+    assert live() == {"Kochi"}

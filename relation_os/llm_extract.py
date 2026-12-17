@@ -88,6 +88,10 @@ Rules:
   date ("2026-07-14" for one-off meetings). Omit attrs when nothing is stated.
   Route connections matter: "Aravind is a BJP worker" = edge member_of;
   "his father knows MLA Krishnan" = entity for the father + edge knows.
+  Where someone or something IS (in, at, based in, situated, lives in) is an
+  edge too: "Quill is in Infopark, Kochi" = place entities Infopark and Kochi
+  + edges Quill located_in Infopark and Infopark located_in Kochi — each in
+  its most specific place, each place in the next larger one.
   An introduction names both people: "Neha introduced me to Vikram" =
   entities Neha and Vikram + edge {{"a":"Neha","relation":"knows","b":"Vikram"}}
   + a fact on Vikram "introduced by Neha" with Neha in participants.

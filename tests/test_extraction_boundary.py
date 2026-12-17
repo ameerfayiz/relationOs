@@ -528,3 +528,17 @@ def test_b15_every_slot_takes_the_declared_spelling():
     assert ext.facts[0].participants[0].person == "Disha"
     assert ext.aliases == {"Disha": ["Dishu", "D"]}
     assert [e.mention for e in ext.entities] == ["Voicestack", "Disha"]
+
+
+def test_prompt_asks_for_where_things_are_as_a_place_chain():
+    """Live: "Voicestack is situated in technopark phase 3 (trivandrum)" kept
+    the location as fact text only — no place node to ask "who is in X?" of."""
+    assert "Where someone or something IS" in PROMPT
+    assert "each in\n  its most specific place, each place in the next larger one" in PROMPT
+
+
+@pytest.mark.parametrize("said", ["situated in", "located at", "based out of",
+                                  "headquartered_in", "resides_in", "based_in"])
+def test_location_phrasings_are_one_relation(said):
+    from relation_os.extract import normalize_relation
+    assert normalize_relation(said) == "located_in"

@@ -3536,3 +3536,39 @@ def test_an_employer_spelled_two_ways_is_one_org_not_a_person_and_an_org():
                                         ("Disha", "person")]
     org = e.resolve_lookup("Voicestack", kind="org")[1]
     assert len(e.edges_within([org], depth=1)) == 2     # you AND Disha work there
+
+
+def test_an_address_said_at_two_grains_is_one_place_chain_not_a_move():
+    """Live: "Voicestack is situated in technopark phase 3 (trivandrum)" kept
+    the location as fact text only — "who do I know in Technopark?" had no
+    node to start from. Replayed: the model's answer under the place rule
+    (a synonym relation, places undeclared), then the same office named at a
+    coarser grain, then a real move."""
+    e = make_engine()
+    e.extractor = _Fixed(lambda: Extraction(
+        entities=[EntityOut("Voicestack", "org")],
+        edges=[EdgeOut("Voicestack", "situated_in", "Technopark Phase 3"),
+               EdgeOut("Technopark Phase 3", "located_in", "Trivandrum")]))
+    e.ingest("Voicestack is situated in technopark phase 3 (trivandrum).")
+    kinds = dict(e.con.execute("SELECT canonical_name, kind FROM entity WHERE "
+                               "tenant_id=? AND kind!='self'", (e.tenant_id,)))
+    assert kinds == {"Voicestack": "org", "Technopark Phase 3": "place",
+                     "Trivandrum": "place"}
+
+    def located():
+        return sorted(tuple(r) for r in e.con.execute(
+            "SELECT a.canonical_name, b.canonical_name FROM edge x "
+            "JOIN entity a ON a.id=x.entity_a JOIN entity b ON b.id=x.entity_b "
+            "WHERE x.tenant_id=? AND x.relation='located_in' AND x.status='active'",
+            (e.tenant_id,)))
+    e.extractor = _Fixed(lambda: Extraction(
+        entities=[EntityOut("Voicestack", "org"), EntityOut("Trivandrum", "place")],
+        edges=[EdgeOut("Voicestack", "located_in", "Trivandrum")]))
+    e.ingest("Voicestack is in Trivandrum")
+    assert ("Voicestack", "Technopark Phase 3") in located()   # not retracted
+    e.extractor = _Fixed(lambda: Extraction(
+        entities=[EntityOut("Voicestack", "org"), EntityOut("Kochi", "place")],
+        edges=[EdgeOut("Voicestack", "located_in", "Kochi")]))
+    e.ingest("Voicestack moved to Kochi")
+    assert located() == [("Technopark Phase 3", "Trivandrum"),
+                         ("Voicestack", "Kochi")]

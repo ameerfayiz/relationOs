@@ -748,6 +748,39 @@ def keeper(u: User):
 
 
 # ------------------------------------------------------------------ main
+@persona(214, "Asia/Kolkata")
+def relocator(u: User):
+    """Where people and companies are: places as nodes, nested, and a place
+    said at a coarser grain is a restatement — never "moved, or a different
+    X?"."""
+    u.note("Working currently at Quillsoft")
+    u.note("Quillsoft is situated in Infopark phase 2 (Kochi).")
+    u.one("Quillsoft", "org")
+    u.expect("entity", "Infopark and Kochi are places",
+             bool(u.find("Infopark", "place")) and bool(u.find("Kochi", "place")),
+             u.entities())
+    u.expect("edge", "Quillsoft located_in Infopark",
+             u.has_edge("Quillsoft", "located_in", "Infopark"), u.edges())
+    u.expect("edge", "Infopark located_in Kochi",
+             u.has_edge("Infopark", "located_in", "Kochi"), u.edges())
+    u.note("Met Leena for coffee, she lives in Kakkanad, Kochi now")
+    u.one("Leena", "person")
+    u.expect("edge", "Leena located_in Kakkanad",
+             u.has_edge("Leena", "located_in", "Kakkanad"), u.edges())
+    out = u.say("Leena is based in Kochi")
+    u.expect("namesake", "a coarser place asks nothing",
+             not out.get("pending_references"), out.get("pending_references"))
+    u.expect("edge", "Leena still located_in Kakkanad",
+             u.has_edge("Leena", "located_in", "Kakkanad"), u.edges())
+    u.note("Leena moved to Bangalore last week")
+    u.expect("edge", "Leena located_in Bangalore",
+             u.has_edge("Leena", "located_in", "Bangalore"), u.edges())
+    u.expect("edge", "Kakkanad retracted for Leena",
+             not u.has_edge("Leena", "located_in", "Kakkanad"), u.edges())
+    u.no_junk("after places")
+    u.ask("where is Quillsoft?", all_of=[("Infopark",)])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)
