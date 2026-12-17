@@ -3338,6 +3338,43 @@ class Engine:
                 "ORDER BY id DESC", (self.tenant_id, entity_id))],
             **({"profile": self.profile()} if entity_id == self.self_id else {})}
 
+    def small_talk_state(self, today: _dt.date | None = None) -> dict:
+        """What a small-talk reply may personalize with — and which features
+        this user has not met yet. Index reads only, never the graph: your name
+        (SELF's own aliases, the alias UNIQUE(entity_id, name) index), the
+        newest person (a backward walk of entity_tenant), whether you logged a
+        touch in the last PROFILE_DAYS (fact_dated), set any rhythm
+        (entity_cadence), and how many questions wait (open_questions)."""
+        today = today or self.today_date()
+        name = next((r[0] for r in self.con.execute(
+            "SELECT name FROM alias WHERE entity_id=? AND +tenant_id=? "
+            "ORDER BY rowid", (self.self_id, self.tenant_id))
+            if not is_self_mention(r[0])), None)
+        lo = (today - _dt.timedelta(days=PROFILE_DAYS)).isoformat()
+        latest = max(((day, fid, eid) for eid, fid, day, _ in
+                      self._window_touches(lo, today.isoformat())
+                      if eid != self.self_id), default=None)
+        newest = self.con.execute(
+            "SELECT canonical_name FROM entity WHERE tenant_id=? "
+            "AND kind='person' ORDER BY id DESC LIMIT 1",
+            (self.tenant_id,)).fetchone()
+        # Examples name someone you actually know: whom you last talked to,
+        # else the person you added most recently.
+        person = (self.con.execute(
+            "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
+            (latest[2], self.tenant_id)).fetchone() if latest else newest)
+        return {
+            "name": name,
+            "person": person[0] if person else None,
+            "has_people": newest is not None,
+            "has_touch": latest is not None,
+            "has_rhythm": self.con.execute(
+                "SELECT 1 FROM entity WHERE tenant_id=? "
+                "AND touch_every_days IS NOT NULL LIMIT 1",
+                (self.tenant_id,)).fetchone() is not None,
+            "open_questions": len(self.open_questions()),
+        }
+
     def profile(self, today: _dt.date | None = None) -> dict:
         """The note-taker as the graph knows them — computed on read, never
         stored, no model: `about` (what they said about themselves: SELF's

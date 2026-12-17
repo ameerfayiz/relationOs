@@ -3618,3 +3618,21 @@ def test_a_namesake_brief_asks_which_one(tmp_path, monkeypatch):
            headers=h)                          # "someone else": a second Arjun
     assert "Which Arjun" in bot.route(70, _msg(4, "/brief Arjun"))
     assert c.get("/v1/brief/nobody", headers=h).status_code == 404
+
+
+# ============ the small talker: greetings that teach ===========================
+
+def test_a_greeting_teaches_the_next_thing_worth_knowing(tmp_path, monkeypatch):
+    """Live: every "hi" got the same canned "👋 tell me about someone". Small
+    talk now answers with ONE tip picked from what this user has not used yet
+    (no model under `provider: rule`: the tip is the reply), naming someone
+    they actually know — and still saves nothing."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    first = bot.route(70, _msg(1, "hi"))
+    assert "Arjun is my college friend" in first          # a new user: add someone
+    bot.route(70, _msg(2, "person: Meera; int: kites"))
+    later = bot.route(70, _msg(3, "thanks!"))
+    assert "Meera" in later and "tell me about someone" not in later
+    notes = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()["notes"]
+    assert len(notes) == 1                                 # greetings stored nothing

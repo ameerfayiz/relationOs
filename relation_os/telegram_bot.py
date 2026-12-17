@@ -1318,8 +1318,9 @@ class Bot:
             kind = r["intent"]
             if kind == "photo":
                 return self.photo_of(chat_id, r["person"], user_id)
-            if kind == "chitchat":
-                return "👋 tell me about someone, or ask me what I remember."
+            if kind == "chitchat":        # the server's reply teaches one tip
+                return r.get("reply") or ("👋 tell me about someone, or ask me "
+                                          "what I remember.")
             if kind == "question":
                 return self._render_answer(r)
             if kind == "correction":
