@@ -11,6 +11,7 @@ import statistics
 import time
 import zoneinfo
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from . import embed, er
 from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
@@ -26,6 +27,7 @@ from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TE
                       role_walk, synthetic_extraction)
 
 RRF_K = 60
+SEM_TOP_K = 20          # cosine retriever depth fed to RRF
 # The shape of `Engine.export()` — the portable backup/restore format, which
 # outlives any one release. Bump it when the dump changes shape; a restore
 # refuses a dump newer than the code reading it. Dumps written before the
@@ -231,6 +233,13 @@ class PreparedNote:
     # person by id): analysis starts from them and never re-scores them, and
     # defer_or_ingest re-checks each id under the lock.
     bindings: dict[str, int] = field(default_factory=dict)
+
+
+class ParkedNote(NamedTuple):
+    """What answering a parked note is prepared from: `prepare_note(*parked)`."""
+    transcript: str
+    ts: float
+    extraction: Extraction | None
 
 
 @dataclass(frozen=True)
@@ -1728,11 +1737,7 @@ class Engine:
 
     def _park(self, note_id: int, a: _Analysis, ts: float) -> PendingReference:
         """Hold the note and return the choice to put to the user."""
-        rid = self.con.execute(
-            "INSERT INTO pending_reference(tenant_id,note_id,reference,kind,"
-            "candidate_ids,bindings,created_at) VALUES(?,?,?,?,?,?,?)",
-            (self.tenant_id, note_id, a.reference, a.kind,
-             json.dumps(a.candidates), json.dumps(a.bindings), ts)).lastrowid
+        rid = self._insert_pending(note_id, a, ts)
         self.con.commit()
         # suspected_new/conflict/pronoun shape the immediate question only; the
         # select flow re-analyzes from scratch, so none needs a column.
@@ -1740,6 +1745,16 @@ class Engine:
                                 a.kind, a.allow_new,
                                 suspected_new=a.suspected_new,
                                 conflict=a.conflict, pronoun=a.pronoun)
+
+    def _insert_pending(self, note_id: int, a: _Analysis, ts: float) -> int:
+        """The pending_reference row — with the extraction it was analyzed
+        with, so the answer re-analyzes the same reading (`parked_note`)."""
+        return self.con.execute(
+            "INSERT INTO pending_reference(tenant_id,note_id,reference,kind,"
+            "candidate_ids,bindings,extraction,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (self.tenant_id, note_id, a.reference, a.kind,
+             json.dumps(a.candidates), json.dumps(a.bindings),
+             a.ext.to_json(), ts)).lastrowid
 
     def defer_or_ingest(self, transcript: str,
                         prepared: PreparedNote | None = None,
@@ -1793,17 +1808,24 @@ class Engine:
                 "pending_reference": None, "applied_aliases": applied_aliases,
                 "revises_note_id": revised_id}
 
-    def reference_transcript(self, reference_id: int) -> str:
-        """Validate a still-pending reference and return its note transcript, so
-        the caller can re-extract OUTSIDE the lock before committing the choice."""
+    def parked_note(self, reference_id: int) -> ParkedNote:
+        """Validate a still-pending reference and return what its answer is
+        prepared from (`prepare_note(*parked)`, OUTSIDE the lock): the note's
+        transcript, the moment it was said, and the extraction it was analyzed
+        with. Answering a question is not a new utterance — re-asking the model
+        cost a call per tap, could read the note differently the second time,
+        and anchored "next Friday" to the day of the tap. A row parked before
+        the extraction was kept (migration 10) re-extracts, at the note's ts."""
         row = self.con.execute(
-            "SELECT n.raw_transcript FROM pending_reference r "
-            "JOIN note n ON n.id=r.note_id "
+            "SELECT n.raw_transcript, n.created_at, r.extraction "
+            "FROM pending_reference r JOIN note n ON n.id=r.note_id "
             "WHERE r.id=? AND r.tenant_id=? AND r.status='pending'",
             (reference_id, self.tenant_id)).fetchone()
         if row is None:
             raise ValueError("unknown or already resolved reference")
-        return row["raw_transcript"]
+        return ParkedNote(row["raw_transcript"], row["created_at"],
+                          None if row["extraction"] is None
+                          else Extraction.from_json(row["extraction"]))
 
     def _create_for_reference(self, row) -> int:
         """The user said none of the candidates fit: this mention names someone
@@ -1828,13 +1850,16 @@ class Engine:
         new, who is created now and bound, so the re-analysis below cannot ask
         about it again.
 
-        `prepared` supplies the re-extraction done outside the lock; the
-        status='pending' re-check below guards the gap since it was read."""
+        `prepared` = `prepare_note(*parked_note(id))`, made outside the lock
+        (the server's path); the status='pending' re-check below guards the gap
+        since it was read. Without it the same preparation runs inline."""
         row = self.con.execute(
             "SELECT * FROM pending_reference WHERE id=? AND tenant_id=? AND status='pending'",
             (reference_id, self.tenant_id)).fetchone()
         if row is None:
             raise ValueError("unknown or already resolved reference")
+        if prepared is None:
+            prepared = self.prepare_note(*self.parked_note(reference_id))
         bindings = json.loads(row["bindings"])
         if candidate_id is None:
             candidate_id = self._create_for_reference(row)
@@ -1849,20 +1874,15 @@ class Engine:
             "UPDATE pending_reference SET status='resolved', bindings=? "
             "WHERE id=? AND tenant_id=?",
             (json.dumps(bindings), reference_id, self.tenant_id))
-        note = self.con.execute(
-            "SELECT raw_transcript FROM note WHERE id=? AND tenant_id=?",
-            (row["note_id"], self.tenant_id)).fetchone()
-        ts = prepared.ts if prepared is not None else now()
-        pre_ext = prepared.extraction if prepared is not None else None
-        note_vec = prepared.note_vec if prepared is not None else None
-        a = self._analyze_references(note["raw_transcript"], bindings, ts,
-                                     ext=pre_ext, note_vec=note_vec)
+        a = self._analyze_references(prepared.transcript, bindings, prepared.ts,
+                                     ext=prepared.extraction,
+                                     note_vec=prepared.note_vec)
         if a.reference is not None:
             return {"note_id": row["note_id"], "pending_confirms": [],
-                    "pending_reference": self._park(row["note_id"], a, ts),
+                    "pending_reference": self._park(row["note_id"], a, now()),
                     "applied_aliases": []}
         applied_aliases: list[tuple[int, str]] = []
-        pending = self.ingest(note["raw_transcript"], auto_confirm=False,
+        pending = self.ingest(prepared.transcript, auto_confirm=False,
                               note_id=row["note_id"], extraction=a.ext,
                               prepared=prepared, bindings=a.bindings,
                               applied_aliases=applied_aliases)
@@ -2022,17 +2042,33 @@ class Engine:
             (self.tenant_id, *args)).fetchall()
 
     # ---------------- graph traversal ----------------
-    def _adjacency(self) -> dict[int, list[tuple[int, str, bool]]]:
-        """id -> [(neighbor, relation, forward)]. Whole edge table, in memory:
-        brute force is ms-fast at this scale (invariant 8), don't 'optimize'.
-        Retracted edges are invisible to traversal."""
-        adj: dict[int, list[tuple[int, str, bool]]] = {}
-        for e in self.con.execute(
-                "SELECT entity_a, entity_b, relation FROM edge "
-                "WHERE tenant_id=? AND status='active'", (self.tenant_id,)):
-            adj.setdefault(e["entity_a"], []).append((e["entity_b"], e["relation"], True))
-            adj.setdefault(e["entity_b"], []).append((e["entity_a"], e["relation"], False))
-        return adj
+    def _expand(self, nodes, adj: dict[int, list[tuple[int, str, bool]]]) -> None:
+        """Fill `adj` — id -> [(neighbor, relation, forward)] — for the `nodes`
+        it does not hold yet: their active edges on either end, in edge order.
+        Traversal reads one BFS level at a time through the edge indexes
+        (UNIQUE(entity_a…) out, `edge_target` in; a unary `+` keeps
+        `edge_tenant` out of both plans), so a walk costs the nodes it visits —
+        it used to read every active edge of the tenant, once per call, and a
+        connection question makes several calls. Retracted edges are invisible
+        to traversal."""
+        todo = sorted({n for n in nodes if n not in adj})
+        for i in range(0, len(todo), 500):
+            part = todo[i:i + 500]
+            ph = ",".join("?" * len(part))
+            found: dict[int, list[tuple[int, int, str, bool]]] = {n: [] for n in part}
+            for r in self.con.execute(
+                    "SELECT rowid, entity_a, entity_b, relation FROM edge "
+                    f"WHERE +tenant_id=? AND entity_a IN ({ph}) AND +status='active'",
+                    (self.tenant_id, *part)):
+                found[r[1]].append((r[0], r[2], r[3], True))
+            for r in self.con.execute(
+                    "SELECT rowid, entity_a, entity_b, relation FROM edge "
+                    f"WHERE tenant_id=? AND entity_b IN ({ph}) AND +status='active'",
+                    (self.tenant_id, *part)):
+                found[r[2]].append((r[0], r[1], r[3], False))
+            for n, lst in found.items():
+                lst.sort(key=lambda e: (e[0], not e[3]))
+                adj[n] = [(nb, rel, fwd) for _, nb, rel, fwd in lst]
 
     def paths(self, a: int, b: int, max_depth: int = 4,
               limit: int = 3) -> list[list[tuple[str, bool, int]]]:
@@ -2045,15 +2081,16 @@ class Engine:
         """
         if a == b:
             return []
-        adj = self._adjacency()
+        adj: dict[int, list[tuple[int, str, bool]]] = {}
         found: list[list[tuple[str, bool, int]]] = []
         frontier: list[tuple[int, list[tuple[str, bool, int]]]] = [(a, [])]
         seen = {a}
         for _ in range(max_depth):
             nxt: list[tuple[int, list[tuple[str, bool, int]]]] = []
             level_seen: set[int] = set()
+            self._expand((node for node, _ in frontier), adj)
             for node, path in frontier:
-                for nb, rel, fwd in adj.get(node, []):
+                for nb, rel, fwd in adj[node]:
                     if nb in seen:
                         continue
                     p2 = path + [(rel, fwd, nb)]
@@ -2077,11 +2114,12 @@ class Engine:
         hop 1, that person's family/friends are hop 2). Rows carry `id`
         (edge.rowid, the same id GET /graph and /delete-edge use) so a
         person-scoped graph view can reference an edge, not just phrase it."""
-        adj = self._adjacency()
+        adj: dict[int, list[tuple[int, str, bool]]] = {}
         reach = set(roots)
         frontier = set(roots)
         for _ in range(depth):
-            frontier = {nb for n in frontier for nb, _, _ in adj.get(n, [])} - reach
+            self._expand(frontier, adj)
+            frontier = {nb for n in frontier for nb, _, _ in adj[n]} - reach
             reach |= frontier
         if not reach:
             return []
@@ -2464,14 +2502,17 @@ class Engine:
     # ---------------- retrieval (§6) ----------------
     def ask(self, query: str, person: str | None = None, top: int = 5,
             *, entity_id: int | None = None,
-            query_vec: list[float] | None = None) -> list[sqlite3.Row]:
+            query_vec: list[float] | None = None,
+            nearest: list[int] | None = None) -> list[sqlite3.Row]:
         """Retrieve facts, optionally scoped to an already-resolved entity id.
 
         `query_vec` lets the caller embed the query BEFORE taking the lock (a
-        network call once the embedder is semantic — Phase 2 query path)."""
+        network call once the embedder is semantic — Phase 2 query path), and
+        `nearest` lets it rank the vectors there too (`vectors`), for the same
+        scope: then no vector is read or scored here."""
         if person and entity_id is not None:
             raise ValueError("pass either person or entity_id, not both")
-        if query_vec is None:
+        if query_vec is None and (person or nearest is None):
             query_vec = self.embedder.embed(query)
         pid = entity_id
         if person:
@@ -2495,15 +2536,11 @@ class Engine:
                 f"WHERE fact_fts MATCH ? AND f.tenant_id=? AND f.status='active' {pfilter} "
                 f"ORDER BY bm25(fact_fts) LIMIT 20", (fts_q, *pargs))]
 
-        # Retriever 2: brute-force cosine
-        qv = query_vec
-        scored = []
-        for r in self.con.execute(
-                f"SELECT f.id, v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
-                f"WHERE f.tenant_id=? AND f.status='active' {pfilter}", pargs):
-            scored.append((embed.cosine(qv, embed.from_blob(r["embedding"])), r["id"]))
-        scored.sort(reverse=True)
-        sem = [fid for _, fid in scored[:20]]
+        # Retriever 2: brute-force cosine — ranked by the caller outside the
+        # lock when it passes `nearest` (`vectors(...).nearest(...)`, the same
+        # scope), else here.
+        sem = (nearest if nearest is not None
+               else self.vectors(pid).nearest(query_vec, SEM_TOP_K))
 
         # Reciprocal Rank Fusion
         rrf: dict[int, float] = {}
@@ -2514,12 +2551,25 @@ class Engine:
         if not ordered:
             return []
         ph = ",".join("?" * len(ordered))
+        # status again: a fact ranked outside the lock may have been retracted
+        # since.
         rows = self.con.execute(
             f"SELECT f.*, p.canonical_name FROM fact f JOIN entity p ON p.id=f.entity_id "
-            f"WHERE f.tenant_id=? AND f.id IN ({ph})",
+            f"WHERE f.tenant_id=? AND f.status='active' AND f.id IN ({ph})",
             (self.tenant_id, *ordered)).fetchall()
         by_id = {r["id"]: r for r in rows}
         return [by_id[i] for i in ordered if i in by_id]
+
+    def vectors(self, entity_id: int | None = None) -> embed.Vectors:
+        """The active fact vectors `ask` ranks — the tenant's, or those held by
+        one entity — read under the lock and ranked off it
+        (`Vectors.nearest`), so a question's scan never holds the lock."""
+        held, hargs = (self.facts_held([entity_id]) if entity_id is not None
+                       else ("", ()))
+        return embed.Vectors(self.con.execute(
+            "SELECT f.id, v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
+            f"WHERE f.tenant_id=? AND f.status='active' {'AND ' + held if held else ''}",
+            (self.tenant_id, *hargs)))
 
     def facts_in_window(self, start: str, end: str,
                         entity_ids: list[int] | None = None,

@@ -18,10 +18,8 @@ import random
 import re
 from dataclasses import dataclass
 
-import jellyfish
-
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
-from .engine import Engine
+from .engine import SEM_TOP_K, Engine
 from .extract import RELATIONS, DateWindow, date_label, find_window, mentions_self
 from .llm import LLMClient, clean_json
 
@@ -235,6 +233,31 @@ class PreparedAnswer:
     scope: QueryScope = QueryScope()
 
 
+@dataclass
+class QueryPlan:
+    """Phase 1 of a question, under the lock: its resolved axes, the recent
+    turns, the text content retrieval runs on, and the stored vectors that
+    retrieval ranks. `Synthesizer.rank` fills `nearest` OUTSIDE the lock — the
+    query embedding is a network call under a semantic embedder, and scoring
+    every fact of a large graph is the costliest CPU step of a question —
+    then `prepare` builds the context under the lock again."""
+    question: str
+    people: list[tuple[int, str]]
+    window: DateWindow | None
+    turns: list
+    retrieval_q: str
+    inherited: bool
+    vectors: object = None            # embed.Vectors, released once ranked
+    nearest: list[int] | None = None
+
+
+def _self_only(question: str, people, window) -> bool:
+    """Does content retrieval search only the note-taker's own facts? The one
+    rule `context` branches on and `plan` scopes the vectors by."""
+    return (not people and window is None and mentions_self(question)
+            and not _is_graph_question(question))
+
+
 def _render_history(turns) -> str:
     """Recent turns as a compact prompt block; '' when there are none."""
     if not turns:
@@ -287,24 +310,31 @@ class Synthesizer:
         words = [w for w in words if w]
         if not words:
             return []
-        ev = er.Evidence.for_tenant(self.eng.con, self.eng.tenant_id)
+        # The name corpus answers both halves from its indexes: which tenant
+        # tokens are near a question word (its vocabulary sweep, memoized per
+        # word) and what each such token weighs. Only the rows carrying a
+        # matched token are then read — never every alias token of the graph.
+        corpus = er.Corpus.load(self.eng.con, self.eng.tenant_id, "person")
+        ev = corpus.evidence
         floor = (DETECT_BITS_FRAC * ev.cap
                  if ev.n >= LABEL_MIN_CORPUS else -math.inf)
+        matched: set[str] = set()
+        for w in words:
+            kw = er.token_key(w)
+            matched |= {tok for tok, jw in corpus.near(w).items()
+                        if tok == w or jw >= 0.93
+                        or (jw >= 0.85 and er.token_key(tok) == kw)}
+        weighed = {tok: ev.agree_bits(tok) for tok in matched}
+        tokens = sorted(t for t, bits in weighed.items() if bits >= floor)
         scored: dict[int, tuple[float, str]] = {}
-        for r in self.eng.con.execute(
-                "SELECT t.entity_id, t.token, t.key, p.canonical_name "
-                "FROM alias_token t JOIN entity p ON p.id = t.entity_id "
-                "WHERE t.tenant_id=? AND p.kind != 'self'",
-                (self.eng.tenant_id,)):
-            tok = r["token"]
-            for w in words:
-                jw = jellyfish.jaro_winkler_similarity(tok, w)
-                if not (tok == w or jw >= 0.93
-                        or (jw >= 0.85 and er.token_key(w) == r["key"])):
-                    continue
-                bits = ev.agree_bits(tok)
-                if bits < floor:
-                    continue                 # a label is not a mention of anyone
+        for i in range(0, len(tokens), 500):
+            part = tokens[i:i + 500]
+            for r in self.eng.con.execute(
+                    "SELECT t.entity_id, t.token, p.canonical_name "
+                    "FROM alias_token t JOIN entity p ON p.id = t.entity_id "
+                    f"WHERE t.tenant_id=? AND t.token IN ({','.join('?' * len(part))}) "
+                    "AND p.kind != 'self'", (self.eng.tenant_id, *part)):
+                bits = weighed[r["token"]]   # a label is not a mention of anyone
                 prev = scored.get(r["entity_id"])
                 if prev is None or bits > prev[0]:
                     scored[r["entity_id"]] = (bits, r["canonical_name"])
@@ -441,7 +471,8 @@ class Synthesizer:
                          + "\n".join(saved))
         return "".join(parts)
 
-    def _augment(self, question: str, already: str) -> str:
+    def _augment(self, question: str, already: str,
+                 nearest: list[int] | None = None) -> str:
         """Content-RRF safety net for a person/place-anchored context (ARCH-4):
         a fact present in the graph must be reachable from ANY anchor. A thin or
         ORPHAN anchor — "beach" with no attended/located_in edge — otherwise
@@ -452,7 +483,7 @@ class Synthesizer:
         precise instruments stay precise: _same_moment is unchanged; this only
         guarantees reachability."""
         lines: list[str] = []
-        for r in self.eng.ask(question, top=GLOBAL_TOP_K):
+        for r in self.eng.ask(question, top=GLOBAL_TOP_K, nearest=nearest):
             if f"F{r['id']} " in already:
                 continue
             lines.append(_fact_line(self.eng, r) + event_suffix(r)
@@ -462,7 +493,8 @@ class Synthesizer:
         return ("\n# also relevant:\n" + "\n".join(lines)) if lines else ""
 
     def context(self, question: str, people: list[tuple[int, str]],
-                window: DateWindow | None = None) -> str:
+                window: DateWindow | None = None,
+                nearest: list[int] | None = None) -> str:
         """Assemble context from the resolved axes. Axes COMPOSE (AND), they
         never compete: 'what's coming up for Arjun next month' is Arjun's
         slice ∩ the window, which the old people-else-window-else-global
@@ -479,19 +511,19 @@ class Synthesizer:
                        + self._same_moment(slices, pids))
             if window:
                 ctx += self._window_lines(window, pids, ctx)
-            out = (ctx + self._augment(question, ctx)).lstrip("\n")
+            out = (ctx + self._augment(question, ctx, nearest)).lstrip("\n")
             return out or "(no matching facts)"
-        if mentions_self(question) and not _is_graph_question(question):
+        if _self_only(question, people, window):
             # A first-person-only question should search the tenant's reserved
             # SELF node, not fall back to unrelated whole-graph retrieval.
             rows = self.eng.ask(question, top=GLOBAL_TOP_K,
-                                entity_id=self.eng.self_id)
+                                entity_id=self.eng.self_id, nearest=nearest)
             return "\n".join(
                 _fact_line(self.eng, r)
                 + event_suffix(r)
                 + (" !loop" if r["is_loop"] else "")
                 for r in rows) or "(no matching facts)"
-        rows = self.eng.ask(question, top=GLOBAL_TOP_K)
+        rows = self.eng.ask(question, top=GLOBAL_TOP_K, nearest=nearest)
         lines = [
             _fact_line(self.eng, r)
             + event_suffix(r)
@@ -511,24 +543,11 @@ class Synthesizer:
         return "\n".join(dict.fromkeys(lines)) or "(no matching facts)"
 
     # ---- the synthesis call ----
-    def prepare(self, question: str) -> PreparedAnswer:
-        """Phase 1: resolve the question to a QueryScope, then assemble
-        context and prompt — DB reads only.
-
-        A question that resolves ANY axis — a person, a date window, or the
-        user — is self-anchored and never consults history. Only a scope
-        empty on every axis is a conversational follow-up ("how do you
-        know?"), and it inherits the PREVIOUS turn's stored scope: the ids
-        actually reasoned about, not a re-detection over the answer's prose
-        (one roster reply used to mint ten anchors that way — an event hub
-        anchor re-derives its attendees through edges instead). A turn
-        stored without a scope (pre-migration, or one that anchored nothing)
-        falls back to deterministic detect_people over the exchange — no
-        rewrite LLM call: the antecedent of a conversational follow-up is
-        the last thing said (same principle as reattribution's "that")."""
-        today = self.eng.today_date()
+    def plan(self, question: str) -> QueryPlan:
+        """Resolve the question to its axes and read what retrieval will rank
+        — DB reads only, under the lock (see `prepare`)."""
         people = self.detect_people(question)
-        window = find_window(question, today)
+        window = find_window(question, self.eng.today_date())
         turns = self.eng.recent_turns(limit=MAX_TURNS, max_age_s=TURN_TTL_S)
         retrieval_q = question
         inherited = False
@@ -546,9 +565,41 @@ class Synthesizer:
             # fallback query expansion for content retrieval
             retrieval_q = f"{last['question']} {last['answer']} {question}"
             inherited = bool(people or window)
-        scope = QueryScope(tuple(people), window, inherited)
-        ctx = self.context(retrieval_q, people, window)
-        history = _render_history(turns)
+        own = _self_only(retrieval_q, people, window)
+        return QueryPlan(question, people, window, turns, retrieval_q, inherited,
+                         self.eng.vectors(self.eng.self_id if own else None))
+
+    def rank(self, plan: QueryPlan) -> QueryPlan:
+        """Embed the retrieval text and rank the plan's vectors — NO DB access,
+        so the server runs it between two lock blocks."""
+        qv = self.eng.embedder.embed(plan.retrieval_q)
+        plan.nearest = plan.vectors.nearest(qv, SEM_TOP_K)
+        plan.vectors = None
+        return plan
+
+    def prepare(self, question: str,
+                plan: QueryPlan | None = None) -> PreparedAnswer:
+        """Resolve the question to a QueryScope, then assemble context and
+        prompt — DB reads only. `plan` = `rank(plan(question))`, made by the
+        server across the lock; without it both run here (offline, tests).
+
+        A question that resolves ANY axis — a person, a date window, or the
+        user — is self-anchored and never consults history. Only a scope
+        empty on every axis is a conversational follow-up ("how do you
+        know?"), and it inherits the PREVIOUS turn's stored scope: the ids
+        actually reasoned about, not a re-detection over the answer's prose
+        (one roster reply used to mint ten anchors that way — an event hub
+        anchor re-derives its attendees through edges instead). A turn
+        stored without a scope (pre-migration, or one that anchored nothing)
+        falls back to deterministic detect_people over the exchange — no
+        rewrite LLM call: the antecedent of a conversational follow-up is
+        the last thing said (same principle as reattribution's "that")."""
+        if plan is None:
+            plan = self.rank(self.plan(question))
+        people, window = plan.people, plan.window
+        scope = QueryScope(tuple(people), window, plan.inherited)
+        ctx = self.context(plan.retrieval_q, people, window, plan.nearest)
+        history = _render_history(plan.turns)
         now = self.eng.local_now().strftime("%Y-%m-%d %H:%M (%A)")
         prompt = PROMPT.format(now=now, context=ctx, history=history,
                                question=question)

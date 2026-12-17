@@ -408,3 +408,26 @@ def test_a_label_is_not_a_mention_of_anyone():
     s = Synthesizer(e, None)
     assert s.detect_people("who is in Ma Clg") == []
     assert s.detect_people("how are you") == []
+
+
+def test_detect_people_reads_only_the_tokens_a_question_names():
+    """Person detection scanned every alias token of the tenant (and JW'd each
+    against every question word) per question. It now sweeps the token
+    VOCABULARY once (index-only) and reads only the rows carrying a matched
+    token, by `alias_token_tok`."""
+    e = engine()
+    for i in range(40):
+        e.ingest(f"person: Ma Clg Friend{i}; int: chess")
+    e.ingest("person: Ma Clg Keerthana; int: fountain pens")
+    s = synth(e)
+    sql: list[str] = []
+    e.con.set_trace_callback(sql.append)
+    people = s.detect_people("what does Keerthana like?")
+    e.con.set_trace_callback(None)
+    assert names(people) == ["Ma Clg Keerthana"]
+    plans = {q: " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + q))
+             for q in sql if "alias_token" in q}
+    rows = [p for q, p in plans.items() if "t.entity_id" in q]
+    assert rows and all("alias_token_tok (tenant_id=? AND token=?)" in p for p in rows)
+    wide = [q for q, p in plans.items() if "(tenant_id=?)" in p]
+    assert len(wide) == 1 and "DISTINCT token" in wide[0]

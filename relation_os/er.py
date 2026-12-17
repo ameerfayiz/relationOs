@@ -8,7 +8,9 @@ invents their own prefixes.
 
 score signals, per candidate:
   bits   : Fellegi-Sunter token evidence, log2(m/u) per agreeing token,
-           log2((1-m)/(1-u)) against per mention token that finds no home
+           log2((1-m)/(1-u)) against per mention token that finds no home --
+           and, when the record ALSO holds a token the mention never matched,
+           the record's side of that clash too (see `_clash`)
   s_ctx  : cosine(note embedding, centroid of candidate's fact embeddings)
 
 z = W_BITS*bits + W_CTX*s_ctx + BIAS
@@ -32,6 +34,14 @@ Two properties this file must never lose:
 2. IDENTITY IS A COMPETITION. A pairwise threshold cannot tell "Meenu matches
    one record at 3.2 bits" from "Meenu matches four records at 3.2 bits each".
    Only the candidate set can.
+
+3. A CLASH IS NOT A GRAY ZONE. "Kriti Shah" against the record "Kriti Brown"
+   names two different surnames: each side holds a name the other lacks
+   (`names_compatible`'s own definition of incompatible). Scored as "one token
+   found no home", a rare shared first name outweighs it by more as the graph
+   grows (agree bits are capped at log2(N+1), a disagreement is not), so a
+   300-person graph silently MERGED Kriti Shah into Kriti Brown. A clash costs
+   both sides and can never be a silent match -- at most a question.
 
 Every scoring pass is written to er_log for later weight calibration.
 All lookups are tenant-scoped — tenants never share candidates.
@@ -155,9 +165,14 @@ class Evidence:
             (tenant_id, kind)).fetchone()[0]
         return cls({r["token"]: r["c"] for r in rows}, n)
 
+    def count(self, t: str) -> int:
+        """Distinct names carrying `t`. The one read of `df`, so a corpus can
+        supply counts on demand (`Corpus`) instead of holding every token."""
+        return self.df.get(t, 0)
+
     def u(self, t: str) -> float:
         """P(a random name carries this token). Smoothed so df=0 stays finite."""
-        return (self.df.get(t, 0) + 0.5) / (self.n + 1)
+        return (self.count(t) + 0.5) / (self.n + 1)
 
     def m(self, t: str) -> float:
         """P(agree on t | true match), clamped to >= u.
@@ -184,7 +199,13 @@ class Evidence:
 
 def _agreement(t: str, others: list[str],
                jw: dict[str, float] | None = None) -> str:
-    """Best agreement level between token `t` and any token of the other name.
+    """Best agreement level between token `t` and any token of the other name."""
+    return _match(t, others, jw)[0]
+
+
+def _match(t: str, others: list[str],
+           jw: dict[str, float] | None = None) -> tuple[str, str | None]:
+    """(best agreement level, the other name's token that earned it).
 
     The Fellegi-Sunter multi-level comparison: exact, phonetic, fuzzy, or
     disagree. The phonetic level is what carries Sreedhar/Sridhar (both SRTHR),
@@ -196,13 +217,13 @@ def _agreement(t: str, others: list[str],
     token below BLOCK_JW can ever be one.
     """
     if t in others:
-        return "exact"
+        return "exact", t
     kt = token_key(t)
     digits_t = _has_digit(t)
     for u_ in others:
         # Digits are identity, not spelling: spam2 is not spam3, however close.
         if token_key(u_) == kt and not (digits_t or _has_digit(u_)):
-            return "phon"
+            return "phon", u_
     best, bt = 0.0, None
     for u_ in others:
         s = (jw.get(u_, 0.0) if jw is not None
@@ -210,8 +231,60 @@ def _agreement(t: str, others: list[str],
         if s > best:
             best, bt = s, u_
     if bt and best >= FUZZ_JW and not (digits_t or _has_digit(bt)):
-        return "fuzzy"
-    return "disagree"
+        return "fuzzy", bt
+    return "disagree", None
+
+
+def _pair_agrees(t: str, u_: str, jw: float | None = None) -> bool:
+    """Does token `u_` of one name explain token `t` of the other — exact,
+    phonetic or fuzzy, the levels `_agreement` accepts? `jw` = JW(t, u_) when
+    the caller already has it."""
+    if t == u_:
+        return True
+    if _has_digit(t) or _has_digit(u_):
+        return False              # digits are identity, not spelling
+    if token_key(t) == token_key(u_):
+        return True
+    s = jellyfish.jaro_winkler_similarity(t, u_) if jw is None else jw
+    return s >= FUZZ_JW
+
+
+def _clash(levels: list[tuple[str, str | None]], tm: list[str], tn: list[str], ev: Evidence,
+           jw: dict[str, dict[str, float]] | None = None) -> tuple[float, bool]:
+    """(the record's side of a clash in bits <= 0, whether the names clash —
+    or agree only through a variant spelling the graph knows as a name).
+
+    A spoken mention is a partial observation: record tokens it never stated
+    are MISSING, not disagreement ("Keerthana" does not assert "not Ma Clg").
+    That holds only while the mention adds nothing of its own. A mention token
+    that finds no home in a record which ALSO holds a token the mention never
+    matched is two names in one slot — "Kriti Shah" vs "Kriti Brown",
+    `names_compatible`'s own contradiction — so the record's unmatched token is
+    real disagreement too, scored exactly as a complete-vs-complete comparison
+    scores it (`partial=False`).
+
+    Each homeless mention token answers for at most ONE record token, and the
+    record tokens that cost least go first ("Keerthana Nair" against "Ma Clg
+    Keerthana" pays for one label, not both): the charitable reading, because
+    the alternative to a match here is a question, never a silent merge.
+    `jw[t]` = the corpus's JW memo for mention token t (`Corpus.near`).
+    """
+    # A near-spelling stands in for a typo only while the mentioned spelling is
+    # not a name of its own: when the graph already knows "sneha" as written,
+    # "Sneha" meeting "Neha" is two names that look alike, not one misspelt —
+    # evidence, but never a silent merge.
+    variant = any(lv in ("phon", "fuzzy") and ev.count(t) > 0
+                  for t, (lv, _) in zip(tm, levels))
+    homeless = sum(1 for lv, _ in levels if lv == "disagree")
+    if not homeless:
+        return 0.0, variant
+    unmatched = [u_ for u_ in tn if not any(
+        _pair_agrees(t, u_, None if jw is None else jw[t].get(u_, 0.0))
+        for t in tm)]
+    if not unmatched:
+        return 0.0, variant
+    costs = sorted((ev.disagree_bits(u_) for u_ in unmatched), reverse=True)
+    return sum(costs[:homeless]), True
 
 
 def match_bits(mention: str, name: str, ev: Evidence, partial: bool = True) -> float:
@@ -219,18 +292,22 @@ def match_bits(mention: str, name: str, ev: Evidence, partial: bool = True) -> f
 
     `partial=True` (an utterance): a spoken mention is a partial observation --
     saying "Keerthana" does not assert "not Ma Clg", so record tokens the
-    mention never stated are MISSING, weight 0. `partial=False` (import dedup,
+    mention never stated are MISSING, weight 0 -- unless the mention adds a
+    token of its own that the record cannot explain, which makes it a clash
+    (`_clash`). `partial=False` (import dedup,
     record vs record): both names are complete, so an unmatched token on either
     side is real evidence of difference.
     """
     tm, tn = tokens(mention), tokens(name)
     if not tm or not tn:
         return -math.inf          # no tokens = no evidence, not "a 0-bit tie"
-    total = _sum_bits([_agreement(t, tn) for t in tm], _weights(tm, ev))
-    if not partial:
-        for u_ in tn:
-            if _agreement(u_, tm) == "disagree":
-                total += ev.disagree_bits(u_)
+    levels = [_match(t, tn) for t in tm]
+    total = _sum_bits(levels, _weights(tm, ev), ev)
+    if partial:
+        return total + _clash(levels, tm, tn, ev)[0]
+    for u_ in tn:
+        if _agreement(u_, tm) == "disagree":
+            total += ev.disagree_bits(u_)
     return total
 
 
@@ -240,17 +317,25 @@ def _weights(tm: list[str], ev: Evidence) -> list[tuple[float, float]]:
     return [(ev.agree_bits(t), ev.disagree_bits(t)) for t in tm]
 
 
-def _sum_bits(levels: list[str], weights: list[tuple[float, float]]) -> float:
-    """Bits for a mention given each token's agreement level and `_weights` —
-    the one place a level becomes evidence, shared by match_bits and resolve."""
+def _sum_bits(matches: list[tuple[str, str | None]],
+              weights: list[tuple[float, float]], ev: Evidence) -> float:
+    """Bits for a mention given each token's `_match` and `_weights` — the one
+    place a level becomes evidence, shared by match_bits and resolve.
+
+    A phonetic or fuzzy agreement is only as informative as the COMMONER of
+    its two spellings: any record carrying "neha" agrees with a mentioned
+    "sneha" at the fuzzy level, so that agreement is as likely between
+    strangers as "neha" is common — crediting it with the rarity of "sneha"
+    alone silently merged Sneha Bose into Neha Bose in a 2,000-name graph.
+    """
     total = 0.0
-    for level, (agree, disagree) in zip(levels, weights):
+    for (level, partner), (agree, disagree) in zip(matches, weights):
         if level == "exact":
             total += agree
         elif level == "phon":
-            total += agree * PHON_DISCOUNT
+            total += min(agree, ev.agree_bits(partner)) * PHON_DISCOUNT
         elif level == "fuzzy":
-            total += agree * FUZZ_DISCOUNT
+            total += min(agree, ev.agree_bits(partner)) * FUZZ_DISCOUNT
         else:
             total += disagree
     return total
@@ -268,7 +353,7 @@ def novelty_bits(mention: str, ev: Evidence) -> float:
     tm = tokens(mention)
     if not tm:
         return math.inf                          # nothing to resolve
-    if all(ev.df.get(t, 0) == 0 for t in tm):
+    if all(ev.count(t) == 0 for t in tm):
         return ev.cap
     return NEW_PRIOR_BITS
 
@@ -301,75 +386,143 @@ def names_compatible(a: str, b: str) -> bool:
     return not (only_a and only_b)
 
 
+_IN_CHUNK = 500          # bound parameters per IN (...) list
+
+
+def _chunks(items: list, size: int = _IN_CHUNK):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+class _CorpusEvidence(Evidence):
+    """`Evidence` whose token counts are read on demand, through the corpus.
+
+    A mention needs the counts of its own tokens and its candidates' tokens —
+    never the whole table. Each count is one GROUP BY over `alias_token_tok`
+    (an index range per token), memoized, and kept exact by the corpus's
+    write-through (`add_name` only bumps counts already read: an unread one is
+    read from the table, which already holds the write).
+    """
+
+    def __init__(self, corpus: "Corpus", n: int):
+        super().__init__({}, n)
+        self._corpus = corpus
+
+    def count(self, t: str) -> int:
+        if t not in self.df:
+            self._corpus._load_counts([t])
+        return self.df[t]
+
+    def add_name(self, toks: list[str]) -> None:
+        for t in toks:
+            if t in self.df:
+                self.df[t] += 1
+        self._size(self._names + 1)
+
+
 class Corpus:
-    """Everything `resolve` reads about one tenant's names of one kind, loaded
-    in one pass and kept current by the writes made through it.
+    """What `resolve` reads about one tenant's names of one kind — read from
+    the indexes as a mention needs it, memoized, and kept current by the
+    writes made through it.
 
-    Resolution is a competition over the corpus, so each mention needs the
-    token statistics, the blocking index, every candidate's aliases and every
-    candidate's fact centroid. Reading those from SQLite per mention (and per
-    candidate) is O(corpus) per call: a 2k-row contact import made ~4M round
-    trips and took most of a minute under the server lock. A Corpus is the
-    per-batch snapshot that makes each mention cost its own block instead — the
-    `er.Evidence` "one snapshot per note per kind" rule, extended to everything
-    resolution reads.
+    Resolution is a competition over the corpus, but a mention only ever meets
+    its BLOCK: the entities sharing a token key or a near token, their aliases,
+    and the counts of the tokens involved. Each of those is an index search
+    (`alias_token_key`, `alias_token_tok`, `alias`'s UNIQUE(entity_id, name),
+    `fact_tenant_entity`), so a mention costs its block, not the graph. What is
+    still tenant-wide is the token VOCABULARY the fuzzy sweep walks ("Jon" vs
+    "Jonas" share no key, so only JW finds the pair) — one index-only DISTINCT
+    read per corpus, and a vocabulary grows far slower than the names using it.
+    It is the tenant's, not the kind's: blocking filters by kind, so a token
+    only another kind carries surfaces nobody.
 
-    A batch that WRITES names in between mentions (a contact import) must write
-    through `create_entity`/`add_alias`: they call the module writers (the one
-    SQL path) and register the result, so row 400 of a file sees row 10 exactly
-    as a fresh load would. Fact centroids are memoized, so the snapshot is only
-    valid while the batch writes no facts — analysis, lookup and contact import
-    write none; ingest builds no Corpus.
+    A batch (one per note per kind, one per lookup, ONE per contact import)
+    shares one Corpus so a name met twice is read once. A batch that WRITES
+    names between mentions must write through `create_entity`/`add_alias`:
+    they call the module writers (the one SQL path) and update what is already
+    memoized, so row 400 of a file sees row 10 exactly as a fresh corpus would.
+    Fact centroids are memoized, so a corpus is valid only while the batch
+    writes no facts — analysis, lookup and contact import write none; ingest
+    builds no Corpus.
     """
 
     def __init__(self, con: sqlite3.Connection, tenant_id: int, kind: str):
         self.con, self.tenant_id, self.kind = con, tenant_id, kind
-        self.evidence = Evidence({}, 0)
-        self._by_key: dict[str, set[int]] = {}       # token_key -> entities
-        self._by_token: dict[str, set[int]] = {}     # indexed token -> entities
+        self.evidence: Evidence = _CorpusEvidence(self, self._count_names())
+        self._blocks: dict[tuple[str, str], set[int]] = {}   # ("k"|"t", v) -> entities
         # entity -> [(name, name.lower(), tokens(name))], token-less names
         # included: they still carry the full-string s_name column.
         self._names: dict[int, list[tuple[str, str, list[str]]]] = {}
-        self._known: set[str] = set()                # distinct alias names (= n)
-        self._vocab: set[str] = set()                # every token any name carries
-        self._near: dict[str, dict[str, float]] = {}  # mention token -> {v: JW>=BLOCK_JW}
+        self._vocab: set[str] | None = None            # tenant tokens, on first near()
+        self._near: dict[str, dict[str, float]] = {}   # mention token -> {v: JW>=BLOCK_JW}
         self._centroid: dict[int, list[float] | None] = {}
 
     @classmethod
     def load(cls, con: sqlite3.Connection, tenant_id: int,
              kind: str = "person") -> "Corpus":
-        c = cls(con, tenant_id, kind)
-        df: dict[str, set[str]] = {}
-        for r in con.execute(
-                "SELECT t.entity_id, t.name, t.token, t.key FROM alias_token t "
-                "JOIN entity e ON e.id=t.entity_id "
-                "WHERE t.tenant_id=? AND e.kind=?", (tenant_id, kind)):
-            c._index_token(r["entity_id"], r["token"], r["key"])
-            df.setdefault(r["token"], set()).add(r["name"])
-        for r in con.execute(
-                "SELECT a.entity_id, a.name FROM alias a "
-                "JOIN entity e ON e.id=a.entity_id "
-                "WHERE a.tenant_id=? AND e.kind=?", (tenant_id, kind)):
-            c._add_name(r["entity_id"], r["name"])
-        # Same counts as Evidence.for_tenant — DISTINCT names per token, DISTINCT
-        # names overall — taken from the rows already in hand.
-        c.evidence = Evidence({t: len(ns) for t, ns in df.items()}, len(c._known))
-        return c
+        return cls(con, tenant_id, kind)
 
     # -- reads -----------------------------------------------------------------
 
+    def _count_names(self) -> int:
+        # Same semantics as Evidence.for_tenant: DISTINCT names of this kind.
+        return self.con.execute(
+            "SELECT COUNT(DISTINCT a.name) FROM alias a JOIN entity e "
+            "ON e.id=a.entity_id WHERE a.tenant_id=? AND e.kind=?",
+            (self.tenant_id, self.kind)).fetchone()[0]
+
+    def _load_counts(self, toks: list[str]) -> None:
+        df = self.evidence.df
+        todo = [t for t in dict.fromkeys(toks) if t not in df]
+        for part in _chunks(todo):
+            for t in part:
+                df[t] = 0
+            for r in self.con.execute(
+                    "SELECT t.token, COUNT(DISTINCT t.name) c FROM alias_token t "
+                    "JOIN entity e ON e.id=t.entity_id "
+                    f"WHERE t.tenant_id=? AND t.token IN ({','.join('?' * len(part))}) "
+                    "AND e.kind=? GROUP BY t.token",
+                    (self.tenant_id, *part, self.kind)):
+                df[r["token"]] = r["c"]
+
+    def _vocabulary(self) -> set[str]:
+        if self._vocab is None:
+            self._vocab = {r[0] for r in self.con.execute(
+                "SELECT DISTINCT token FROM alias_token WHERE tenant_id=?",
+                (self.tenant_id,))}
+        return self._vocab
+
     def near(self, t: str) -> dict[str, float]:
-        """JW(t, v) for every corpus token v with JW >= BLOCK_JW, memoized per
-        mention token: a label ("ma", "clg") recurs on every row of a book."""
+        """JW(t, v) for every vocabulary token v with JW >= BLOCK_JW, memoized
+        per mention token: a label ("ma", "clg") recurs on every row of a book."""
         hit = self._near.get(t)
         if hit is None:
             hit = {}
-            for v in self._vocab:
+            for v in self._vocabulary():
                 s = jellyfish.jaro_winkler_similarity(t, v)
                 if s >= BLOCK_JW:
                     hit[v] = s
             self._near[t] = hit
         return hit
+
+    def _block(self, col: str, values: list[str]) -> set[int]:
+        """Entities of this kind carrying any of `values` in `col` (key|token),
+        each value read once per corpus."""
+        tag = "k" if col == "key" else "t"
+        todo = [v for v in dict.fromkeys(values) if (tag, v) not in self._blocks]
+        for part in _chunks(todo):
+            for v in part:
+                self._blocks[(tag, v)] = set()
+            for r in self.con.execute(
+                    f"SELECT t.{col} v, t.entity_id FROM alias_token t "
+                    "JOIN entity e ON e.id=t.entity_id "
+                    f"WHERE t.tenant_id=? AND t.{col} IN ({','.join('?' * len(part))}) "
+                    "AND e.kind=?", (self.tenant_id, *part, self.kind)):
+                self._blocks[(tag, r["v"])].add(r["entity_id"])
+        out: set[int] = set()
+        for v in values:
+            out |= self._blocks[(tag, v)]
+        return out
 
     def candidates(self, tm: list[str]) -> set[int]:
         """Blocking: share any token key, OR any token pair within JW>=0.80.
@@ -382,15 +535,36 @@ class Corpus:
         Kinds never cross-match (a person named Zoho is not the org Zoho): a
         Corpus holds one kind. The reserved self row is excluded the same way.
         """
-        ids: set[int] = set()
-        for t in tm:
-            ids |= self._by_key.get(token_key(t), set())
-            for v in self.near(t):
-                ids |= self._by_token.get(v, set())
-        return ids
+        near = [v for t in tm for v in self.near(t)]
+        return (self._block("key", [token_key(t) for t in tm])
+                | self._block("token", near))
+
+    def _load_names(self, ids) -> None:
+        todo = sorted(i for i in ids if i not in self._names)
+        for part in _chunks(todo):
+            for i in part:
+                self._names[i] = []
+            for r in self.con.execute(
+                    # `+tenant_id`: the UNIQUE(entity_id, name) index, never
+                    # a walk of the tenant's aliases on alias_tenant.
+                    "SELECT a.entity_id, a.name FROM alias a JOIN entity e "
+                    "ON e.id=a.entity_id WHERE +a.tenant_id=? AND e.kind=? AND "
+                    f"a.entity_id IN ({','.join('?' * len(part))}) ORDER BY a.rowid",
+                    (self.tenant_id, self.kind, *part)):
+                self._add_name(r["entity_id"], r["name"])
 
     def names(self, entity_id: int) -> list[tuple[str, str, list[str]]]:
-        return self._names.get(entity_id, [])
+        """Every alias of one entity of this kind (none for another kind), as
+        (name, lower, tokens). Callers asking about a block `prefetch` it."""
+        self._load_names([entity_id])
+        return self._names[entity_id]
+
+    def prefetch(self, ids, toks: list[str]) -> None:
+        """Read a block's aliases and its tokens' counts in a few statements
+        instead of one per candidate."""
+        self._load_names(ids)
+        self._load_counts(toks + [t for i in ids for _, _, tn in self._names[i]
+                                  for t in tn])
 
     def ctx(self, entity_id: int, note_vec: list[float]) -> float:
         """s_ctx: cosine(note vector, centroid of the entity's active fact
@@ -403,10 +577,7 @@ class Corpus:
             centroid = None
             if rows:
                 vecs = [embed.from_blob(r["embedding"]) for r in rows]
-                centroid = [0.0] * len(vecs[0])
-                for v in vecs:
-                    for i in range(len(centroid)):
-                        centroid[i] += v[i]
+                centroid = [sum(col) for col in zip(*vecs)]
                 n = math.sqrt(sum(x * x for x in centroid)) or 1.0
                 centroid = [x / n for x in centroid]
             self._centroid[entity_id] = centroid
@@ -418,47 +589,62 @@ class Corpus:
     def create_entity(self, name: str, alias: bool = True) -> int:
         eid = create_entity(self.con, name, self.kind, self.tenant_id, alias=False)
         self._centroid[eid] = None                  # a new entity has no facts
-        self._names[eid] = []                       # ...and is of this kind
+        self._names[eid] = []                       # ...and no aliases yet
         if alias:
             self.add_alias(eid, name)
         return eid
 
     def add_alias(self, entity_id: int, name: str) -> None:
-        add_alias(self.con, entity_id, name, self.tenant_id)
-        if entity_id not in self._names:
-            row = self.con.execute(
-                "SELECT kind FROM entity WHERE id=? AND tenant_id=?",
-                (entity_id, self.tenant_id)).fetchone()
-            if row is None or row["kind"] != self.kind:
-                return                  # written, but outside this corpus's kind
-        if any(nm == name for nm, _, _ in self._names.get(entity_id, [])):
-            return                      # INSERT OR IGNORE: nothing was written
-        for t in tokens(name):
-            self._index_token(entity_id, t, token_key(t))
-        if name not in self._known:
-            self.evidence.add_name(tokens(name))
-        self._add_name(entity_id, name)
-
-    def _index_token(self, entity_id: int, token: str, key: str) -> None:
-        self._by_key.setdefault(key, set()).add(entity_id)
-        self._by_token.setdefault(token, set()).add(entity_id)
-        self._add_vocab(token)
+        con, tid = self.con, self.tenant_id
+        if con.execute("SELECT 1 FROM alias WHERE entity_id=? AND name=?",
+                       (entity_id, name)).fetchone():
+            add_alias(con, entity_id, name, tid)    # INSERT OR IGNORE: a no-op
+            return
+        row = con.execute("SELECT kind FROM entity WHERE id=? AND tenant_id=?",
+                          (entity_id, tid)).fetchone()
+        mine = row is not None and row["kind"] == self.kind
+        # A name is new to the corpus when no entity of this kind carries it.
+        fresh = mine and con.execute(
+            "SELECT 1 FROM alias a JOIN entity e ON e.id=a.entity_id "
+            "WHERE a.tenant_id=? AND lower(a.name)=lower(?) AND a.name=? "
+            "AND e.kind=? LIMIT 1", (tid, name, name, self.kind)).fetchone() is None
+        add_alias(con, entity_id, name, tid)
+        toks = tokens(name)
+        for t in toks:
+            self._add_vocab(t)                      # the vocabulary is tenant-wide
+        if not mine:
+            return                                  # written, outside this kind
+        if fresh:
+            self.evidence.add_name(toks)
+        for t in toks:
+            for tag, v in (("k", token_key(t)), ("t", t)):
+                if (tag, v) in self._blocks:
+                    self._blocks[(tag, v)].add(entity_id)
+        if entity_id in self._names:
+            self._add_name(entity_id, name)
 
     def _add_name(self, entity_id: int, name: str) -> None:
-        toks = tokens(name)
-        self._names.setdefault(entity_id, []).append((name, name.lower(), toks))
-        self._known.add(name)
-        for t in toks:
-            self._add_vocab(t)
+        self._names.setdefault(entity_id, []).append(
+            (name, name.lower(), tokens(name)))
 
     def _add_vocab(self, token: str) -> None:
-        if token in self._vocab:
-            return
+        if self._vocab is None or token in self._vocab:
+            return                  # unread: the read will see the table's row
         self._vocab.add(token)
         for t, hit in self._near.items():          # keep every memo exact
             s = jellyfish.jaro_winkler_similarity(t, token)
             if s >= BLOCK_JW:
                 hit[token] = s
+
+
+def _score_alias(tm: list[str], tn: list[str], weights, ev: Evidence,
+                 near: dict[str, dict[str, float]]) -> tuple[float, bool, bool]:
+    """(bits, phonetic-or-exact agreement seen, clash) of a mention against one
+    alias — one agreement pass feeds all three."""
+    levels = [_match(t, tn, near[t]) for t in tm]
+    penalty, clash = _clash(levels, tm, tn, ev, near)
+    return (_sum_bits(levels, weights, ev) + penalty,
+            any(lv in ("exact", "phon") for lv, _ in levels), clash)
 
 
 def resolve(con: sqlite3.Connection, mention: str, note_text: str,
@@ -470,8 +656,8 @@ def resolve(con: sqlite3.Connection, mention: str, note_text: str,
     # absent, embed here — with the active embedder, or the lexical default.
     if note_vec is None:
         note_vec = (embedder or embed).embed(note_text)
-    # A batch passes its snapshot (one per note per kind, one per import);
-    # a lone call loads its own.
+    # A batch passes its corpus (one per note per kind, one per import);
+    # a lone call reads its own.
     if corpus is None:
         corpus = Corpus.load(con, tenant_id, kind)
     elif (corpus.tenant_id, corpus.kind) != (tenant_id, kind):
@@ -479,37 +665,53 @@ def resolve(con: sqlite3.Connection, mention: str, note_text: str,
                          f"not ({tenant_id}, {kind})")
     ev = corpus.evidence
     tm = tokens(mention)
-    weights = _weights(tm, ev)
     near = {t: corpus.near(t) for t in tm}
+    block = corpus.candidates(tm)
+    corpus.prefetch(block, tm)
+    weights = _weights(tm, ev)
     mention_l = mention.lower()
 
-    scored: list[tuple] = []          # (p, bits, pid, er_log row)
-    for pid in corpus.candidates(tm):
-        bits, phon, s_name = -math.inf, False, 0.0
+    # (bits, pid, s_name, phon, clash), best alias per candidate by bits.
+    evidence: list[tuple] = []
+    for pid in block:
+        bits, phon, clash, s_name = -math.inf, False, False, 0.0
         for _, nm_l, tn in corpus.names(pid):
             s_name = max(s_name, jellyfish.jaro_winkler_similarity(mention_l, nm_l))
             if not tn:
                 continue              # no tokens = no evidence, not "a 0-bit tie"
-            # One agreement pass per alias feeds both the bits and s_phon.
-            levels = [_agreement(t, tn, near[t]) for t in tm]
-            bits = max(bits, _sum_bits(levels, weights))
-            phon = phon or any(lv in ("exact", "phon") for lv in levels)
-        if bits == -math.inf:
-            continue
-        s_ctx = corpus.ctx(pid, note_vec)
-        z = W_BITS * bits + W_CTX * s_ctx + BIAS
+            b, ph, cl = _score_alias(tm, tn, weights, ev, near)
+            phon = phon or ph
+            if b > bits or (b == bits and clash and not cl):
+                bits, clash = b, cl
+        if bits > -math.inf:
+            evidence.append((bits, pid, s_name, phon, clash))
+    if not evidence:
+        return Resolution("new", None, 0.0)
+
+    # Context can move a candidate by at most W_CTX bits, so one more than
+    # W_CTX + MARGIN_BITS behind the best evidence can neither lead, nor be a
+    # rival of whoever leads, nor be the runner-up a leader's margin is taken
+    # against: its context cannot change any decision, and is not read (a
+    # common first name blocks hundreds of people in a large graph). It is
+    # still logged (invariant 7), with s_ctx NULL.
+    top = max(q[0] for q in evidence)
+    scored: list[tuple] = []          # (p, bits, pid, clash, er_log row)
+    for bits, pid, s_name, phon, clash in evidence:
+        s_ctx = (corpus.ctx(pid, note_vec)
+                 if bits >= top - W_CTX - MARGIN_BITS else None)
+        z = W_BITS * bits + W_CTX * (s_ctx or 0.0) + BIAS
         p = 1.0 / (1.0 + math.exp(-z))
         # s_name/s_phon keep their columns for the calibration history, but the
-        # decision now rides on `bits`; er_log gains it via MIGRATIONS.
-        scored.append((p, bits, pid,
+        # decision rides on `bits`; er_log gains it via MIGRATIONS.
+        scored.append((p, bits, pid, clash,
                        [tenant_id, mention, pid, s_name, 1.0 if phon else 0.0,
                         s_ctx, p, "?", bits]))
 
-    if not scored:
-        return Resolution("new", None, 0.0)
     scored.sort(key=lambda q: q[:3], reverse=True)
-    p, bits, pid, lead = scored[0]
-    runner_bits = scored[1][1] if len(scored) > 1 else -math.inf
+    p, bits, pid, clash, lead = scored[0]
+    # The margin is taken against the strongest OTHER evidence — whoever holds
+    # it, not whoever happens to sit second once context is added.
+    runner_bits = max((q[1] for q in scored[1:]), default=-math.inf)
     novel = novelty_bits(mention, ev)
 
     # NEW is a hypothesis like any other, so the SAME margin governs it. A hard
@@ -520,7 +722,10 @@ def resolve(con: sqlite3.Connection, mention: str, note_text: str,
         result = Resolution("new", None, p)
     else:
         ambiguous = bits - max(runner_bits, novel) < MARGIN_BITS
-        decision = "match" if (p >= T_MATCH and not ambiguous) else "confirm"
+        # A clash ("Kriti Shah" vs "Kriti Brown") is never a silent merge,
+        # however rare the name they share: at most a question.
+        decision = ("match" if (p >= T_MATCH and not ambiguous and not clash)
+                    else "confirm")
         rivals = [q[2] for q in scored if bits - q[1] < MARGIN_BITS]
         lead[7] = decision            # the leader's row carries the verdict
         result = Resolution(decision, pid, p,
@@ -530,7 +735,7 @@ def resolve(con: sqlite3.Connection, mention: str, note_text: str,
     con.executemany(
         "INSERT INTO er_log(tenant_id,mention,candidate_entity,s_name,s_phon,"
         "s_ctx,p,decision,bits,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        [(*q[3], ts) for q in scored])
+        [(*q[4], ts) for q in scored])
     return result
 
 

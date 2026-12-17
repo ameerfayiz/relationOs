@@ -1,4 +1,6 @@
 """Shared fixtures for multi-tenant tests."""
+import json
+
 from relation_os import db
 from relation_os.engine import Engine
 from relation_os.extract import RuleExtractor
@@ -59,7 +61,8 @@ class V1Engine(Engine):
     """Writes a graph the way the v1 release did, for seeding `v1_database`
     files: the current engine reads and writes columns later migrations added
     (note `client_key`, v3; note `client_fingerprint`/`revises_note_id` and
-    `tenant.generation`, v4; fact `interaction`, v6), which a v1 file does not
+    `tenant.generation`, v4; fact `interaction`, v6; pending_reference
+    `extraction`, v10), which a v1 file does not
     have. Each later
     migration that adds a column the engine touches extends this double, so the
     upgrade tests keep starting from data an old release could really have
@@ -72,6 +75,13 @@ class V1Engine(Engine):
         return self.con.execute(
             "INSERT INTO note(tenant_id, raw_transcript, created_at) VALUES(?,?,?)",
             (self.tenant_id, transcript, ts)).lastrowid
+
+    def _insert_pending(self, note_id, a, ts):  # pending_reference.extraction is v10
+        return self.con.execute(
+            "INSERT INTO pending_reference(tenant_id,note_id,reference,kind,"
+            "candidate_ids,bindings,created_at) VALUES(?,?,?,?,?,?,?)",
+            (self.tenant_id, note_id, a.reference, a.kind,
+             json.dumps(a.candidates), json.dumps(a.bindings), ts)).lastrowid
 
     def _insert_fact(self, pid, f, date, time_, recur, note_id, ts):
         return self.con.execute(             # fact.interaction is v6

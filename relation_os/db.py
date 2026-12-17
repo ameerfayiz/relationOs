@@ -666,6 +666,15 @@ def _v9_profile_summary(con: sqlite3.Connection) -> None:
                 "created_at REAL NOT NULL)")
 
 
+def _v10_parked_extraction(con: sqlite3.Connection) -> None:
+    """A parked note keeps the extraction it was analyzed with
+    (`Extraction.to_json`), so answering "which X?" re-analyzes THAT — no
+    second model call, and the note's relative dates stay anchored to the day
+    it was said, not the day it was answered. NULL on older rows: those
+    re-extract, anchored to the note's own timestamp."""
+    con.execute("ALTER TABLE pending_reference ADD COLUMN extraction TEXT")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -682,6 +691,7 @@ MIGRATIONS: tuple[Migration, ...] = (
               _v7_proactive, rebuilds=("notification_log",)),
     Migration(8, "edge target index (circle members)", _v8_edge_target),
     Migration(9, "profile summary cache", _v9_profile_summary),
+    Migration(10, "parked notes keep their extraction", _v10_parked_extraction),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

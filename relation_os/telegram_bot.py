@@ -83,6 +83,29 @@ IDEMPOTENCY_HEADER = "Idempotency-Key"
 # a proxy); an unkeyed one never is. The policy of invariant 14, for this hop.
 _RETRY_DELAYS = (1.0, 3.0)
 _RETRY_STATUS = {502, 503, 504}
+# The long poll against Telegram itself (invariant 14 for that hop): a dropped
+# connection, a DNS failure, a 429 or a 5xx is transient and retried for as
+# long as it lasts, waiting 1s, 2s, 4s … up to _POLL_MAX_WAIT_S (or longer when
+# Telegram names its own `retry_after`), back to 1s after the next good poll.
+# A fixed 1s retry logged a line a second for a whole outage. Anything else —
+# 401 (a wrong bot_token), 404, 409 (another poller on this token) — is the
+# operator's to fix and still stops the bot.
+_POLL_MAX_WAIT_S = 60.0
+
+
+def _poll_wait(failures: int, exc: BaseException | None = None) -> float | None:
+    """Seconds to wait before poll attempt `failures`+1, or None when `exc`
+    is not worth retrying (raise it)."""
+    hint = 0.0
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code != 429 and exc.code < 500:
+            return None
+        try:
+            hint = float(json.loads(exc.read() or b"{}")
+                         .get("parameters", {}).get("retry_after", 0))
+        except (ValueError, AttributeError, TypeError):
+            hint = 0.0
+    return max(hint, min(_POLL_MAX_WAIT_S, 2.0 ** max(0, failures - 1)))
 
 # Page size the bot asks /entities for. The server clamps to its own ceiling
 # (server.ENTITIES_MAX_PAGE) regardless — this is the readable-in-a-chat number,
@@ -1485,6 +1508,7 @@ class Bot:
             print(f"proactive briefings on (every {self.cfg.briefing.poll_seconds}s, "
                   + ("allow-list" if allowed else "every user") + ")")
         # The poll loop only dispatches; workers do the (slow) request handling.
+        failures = 0
         with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
             while True:
                 try:
@@ -1492,21 +1516,19 @@ class Bot:
                                     + urllib.parse.urlencode({
                                         "offset": self.offset,
                                         "timeout": self.cfg.telegram.poll_timeout}))
-                except TimeoutError:
-                    # getUpdates is deliberately long-lived. A transient socket
-                    # timeout must not kill the bot or advance its offset — retry
-                    # the same poll so Telegram can safely redeliver updates.
-                    print("telegram poll timed out; retrying")
-                    time.sleep(1)
-                    continue
-                except urllib.error.URLError as exc:
-                    # HTTPError is an URLError subclass, but an auth/config error
-                    # should remain visible rather than spinning forever.
-                    if isinstance(exc, urllib.error.HTTPError):
+                except (TimeoutError, urllib.error.URLError) as exc:
+                    # getUpdates is deliberately long-lived. A transient failure
+                    # must not kill the bot or advance its offset — retry the
+                    # same poll so Telegram can safely redeliver updates.
+                    failures += 1
+                    wait = _poll_wait(failures, exc)
+                    if wait is None:
                         raise
-                    print(f"telegram poll failed: {exc.reason}; retrying")
-                    time.sleep(1)
+                    why = getattr(exc, "code", None) or getattr(exc, "reason", exc)
+                    print(f"telegram poll failed ({why}); retrying in {wait:g}s")
+                    time.sleep(wait)
                     continue
+                failures = 0
                 for u in updates.get("result", []):
                     self.offset = u["update_id"] + 1   # advance on dispatch
                     pool.submit(self._process_update, u)

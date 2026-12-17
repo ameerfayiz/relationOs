@@ -633,15 +633,16 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             caller: db.Identity = CALLER,
     ):
         """Choose one existing entity for a held contextual reference."""
-        # (a) short lock: validate the pending row, read its note text.
+        # (a) short lock: validate the pending row, read the parked note.
         with lock:
             eng = _require_tenant(caller)
             try:
-                transcript = eng.reference_transcript(reference_id)
+                parked = eng.parked_note(reference_id)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
-        # (b) no lock: re-extract (network).
-        prepared = eng.prepare_note(transcript)
+        # (b) no lock: embed — and extract only for a row parked before the
+        # extraction was kept (network either way).
+        prepared = eng.prepare_note(*parked)
         # (c) lock: re-check status='pending' (inside select_reference), ingest.
         with _relock(eng):
             try:
@@ -708,12 +709,15 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         answer is stored as the correction note's receipt: which facts it
         retracted and which it asks about are decided now, against the graph
         as it is now — not provenance a retry could rebuild."""
-        # Phase A (lock): slice context + the pre-note active-fact snapshot.
+        # Extraction and the text's vector (no lock): phase A ranks the
+        # context's content retrieval by that vector instead of embedding.
+        prepared = eng.prepare_note(text)
+        # Phase A (lock): slice context + the pre-note snapshot marker.
         with _relock(eng):
             synth = Synthesizer(eng, llm) if llm else None
             corrector = cfg_mod.build_corrector(cfg, eng, synth)
-            ctx = corrector.phase_a(text)
-        # Phase B (no lock): the target-selection LLM call AND extraction.
+            ctx = corrector.phase_a(text, prepared)
+        # Phase B (no lock): the target-selection LLM call.
         plan = corrector.phase_b(text, ctx)
         # Phase C (lock): assert the new truth + supersede still-valid targets.
         with _relock(eng):
@@ -948,9 +952,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if llm is None:
             raise HTTPException(
                 501, "synthesis needs llm.provider anthropic|groq in config.yaml")
-        with lock:                       # detection+context read the DB
+        with lock:                       # detection + the vectors to rank
             eng = _require_tenant(caller)
-            prep = Synthesizer(eng, llm).prepare(q)
+            synth = Synthesizer(eng, llm)
+            plan = synth.plan(q)
+        synth.rank(plan)                 # embed + score: outside the lock
+        with _relock(eng):               # context reads the DB
+            prep = synth.prepare(q, plan)
         _log_llm_input("question synthesis", prep.history + prep.context, q)
         text = llm.complete(prep.prompt, temperature=0.3)  # outside the db lock
         with _relock(eng):                       # record_turn is a DB write

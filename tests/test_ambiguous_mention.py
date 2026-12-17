@@ -194,3 +194,102 @@ def test_a_genuinely_new_name_is_never_questioned():
     result = eng.defer_or_ingest("person: Bartholomew Okonkwo; int: chess")
     assert result["pending_reference"] is None
     assert "Bartholomew Okonkwo" in _people(eng)
+
+
+# --- answering is not a new utterance ----------------------------------------------
+# The answer used to re-extract the note through the model: one more call per
+# tap (the scale run measured ~1 per note), a second reading that could differ
+# from the one the question was asked about, and relative dates anchored to the
+# moment of the TAP — "surgery tomorrow" answered three days later landed on
+# the wrong day, permanently (invariant 11). A parked note keeps its extraction.
+
+import datetime as _dt
+
+from relation_os import db
+from relation_os.extract import EntityOut, Extraction, FactOut
+from tests.conftest import V1Engine, v1_database
+
+
+class _Tomorrow:
+    """A model's reading of "Sahal has surgery tomorrow": the day after the
+    moment it is told the note was said. Counts its calls."""
+
+    def __init__(self):
+        self.calls = []
+
+    def extract(self, transcript, note_ts):
+        self.calls.append(note_ts)
+        day = _dt.date.fromtimestamp(note_ts) + _dt.timedelta(days=1)
+        return Extraction(
+            entities=[EntityOut("Sahal")],
+            facts=[FactOut("Sahal", "has surgery", "hea",
+                           event_date=day.isoformat())])
+
+
+SAID = _dt.datetime(2026, 3, 2, 10, 0).timestamp()       # the note's moment
+NOTE = "Sahal has surgery tomorrow"
+
+
+def _two_sahals(eng):
+    a = er.create_entity(eng.con, "Sahal", tenant_id=eng.tenant_id)
+    b = er.create_entity(eng.con, "Sahal", tenant_id=eng.tenant_id)
+    eng.con.commit()
+    return a, b
+
+
+def _surgery_dates(eng):
+    return [r[0] for r in eng.con.execute(
+        "SELECT event_date FROM fact WHERE tenant_id=? AND text='has surgery'",
+        (eng.tenant_id,))]
+
+
+def test_answering_never_asks_the_model_again_and_keeps_the_notes_date():
+    model = _Tomorrow()
+    eng = make_engine(extractor=model)
+    a, _ = _two_sahals(eng)
+    asked = eng.defer_or_ingest(NOTE, prepared=eng.prepare_note(NOTE, ts=SAID))
+    ref = asked["pending_reference"]
+    assert ref is not None and len(model.calls) == 1
+    eng.select_reference(ref.id, a)                      # days later, in real time
+    assert len(model.calls) == 1
+    assert _surgery_dates(eng) == ["2026-03-03"]
+
+
+def test_a_question_parked_before_the_extraction_was_kept_reads_at_the_notes_time():
+    model = _Tomorrow()
+    eng = make_engine(extractor=model)
+    a, _ = _two_sahals(eng)
+    ref = eng.defer_or_ingest(
+        NOTE, prepared=eng.prepare_note(NOTE, ts=SAID))["pending_reference"]
+    eng.con.execute("UPDATE pending_reference SET extraction=NULL")  # a v9 row
+    eng.select_reference(ref.id, a)
+    assert model.calls == [SAID, SAID]                   # re-read, at the note's ts
+    assert _surgery_dates(eng) == ["2026-03-03"]
+
+
+def test_a_v1_parked_question_is_answerable_after_the_upgrade(tmp_path):
+    path = str(tmp_path / "v1.db")
+    con, tids = v1_database(path)
+    old = V1Engine(con, _Tomorrow(), tids["cli"])
+    a, _ = _two_sahals(old)
+    ref = old.defer_or_ingest(
+        NOTE, prepared=old.prepare_note(NOTE, ts=SAID))["pending_reference"]
+    con.close()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    assert con.execute("SELECT extraction FROM pending_reference").fetchone()[0] is None
+    eng = make_engine(extractor=_Tomorrow(), con=con)
+    eng.select_reference(ref.id, a)
+    assert _surgery_dates(eng) == ["2026-03-03"]
+
+
+def test_the_parked_extraction_round_trips():
+    ext = Extraction(entities=[EntityOut("Sahal", is_new=True)],
+                     aliases={"Sahal": ["Sahu"]},
+                     facts=[FactOut("Sahal", "chess", "int", participants=[])])
+    from relation_os.extract import FactParticipantOut, EdgeOut, GiftOut, ContactOut
+    ext.facts[0].participants = [FactParticipantOut("Meera", "host")]
+    ext.edges = [EdgeOut("Sahal", "knows", "Meera", {"since": "2020"})]
+    ext.gifts = [GiftOut("Sahal", "pen", occasion="bday")]
+    ext.contacts = [ContactOut("Sahal", "phone", "+91 98")]
+    assert Extraction.from_json(ext.to_json()) == ext
