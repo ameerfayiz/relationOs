@@ -11,6 +11,7 @@ whole graph. Answers must be grounded: the prompt forbids inventing facts.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -21,7 +22,7 @@ import jellyfish
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
 from .engine import Engine
 from .extract import RELATIONS, DateWindow, date_label, find_window, mentions_self
-from .llm import LLMClient
+from .llm import LLMClient, clean_json
 
 PROMPT = """You are relationOs: a private memory of facts they \
 have saved about people they know.
@@ -604,3 +605,110 @@ class Opener:
                  for ln in _THINK.sub("", raw or "").splitlines()]
         line = next((ln for ln in lines if ln and not ln.startswith("```")), "")
         return line[:OPENER_MAX_CHARS] or None
+
+
+# ---------------- the note-taker's profile summary (opt-in) ----------------
+
+PROFILE_PROMPT = """You describe a person to themselves from what they told \
+their relationship notebook. Write at most {n} short sentences in the second \
+person ("You ..."). Use ONLY the numbered sources: never guess a trait, a \
+feeling or anything they did not say. "A relation B" reads "A is B's \
+relation" ("Dad parent you" = Dad is your parent). Each sentence lists the \
+source ids it rests on.
+Answer JSON only: {{"sentences": [{{"text": "...", "sources": ["S1"]}}]}}
+
+Sources:
+{sources}"""
+PROFILE_MAX_SENTENCES = 4
+PROFILE_MAX_TOKENS = 400
+PROFILE_SENTENCE_CHARS = 240
+PROFILE_MIN_SOURCES = 3          # fewer is not a profile, it is a fact list
+PROFILE_REFRESH_DAYS = 7         # a moved profile is re-phrased at most weekly
+_CATEGORY_WORDS = {"wrk": "work", "int": "interest", "fam": "family",
+                   "hea": "health", "pre": "preference", "evt": "event"}
+
+
+class ProfileWriter:
+    """Phrases `Engine.profile` as a few grounded sentences about the
+    note-taker, each citing the sources it rests on — the synthesis grounding
+    rule with the citations checked by code: a sentence naming no source the
+    prompt listed is dropped, never shown. The model phrases; what is known
+    stays the computed profile.
+
+    `sources(profile)` is pure (the server reads the profile under the lock,
+    digests and phrases outside it, invariant 16); a summary is re-phrased
+    only when the digest moved and PROFILE_REFRESH_DAYS have passed (`due`),
+    so its cost is at most one completion (~400 tokens) a user a week, and
+    none while nothing changes. The slipping list is NOT a source: it moves
+    every day and a summary is no place for a nag. Any provider error or
+    unusable answer is None — the card shows the computed profile anyway."""
+
+    def __init__(self, client: LLMClient):
+        self.client = client
+
+    @staticmethod
+    def sources(profile: dict) -> list[tuple[str, str]]:
+        """[(key, line)] — what the summary may rest on: each self fact
+        (`fact:<id>`), each relationship (`edge:<entity>:<relation>`), and the
+        contact pattern (`touches`)."""
+        out = [(f"fact:{f['fact_id']}",
+                f"{_CATEGORY_WORDS.get(f['category'], f['category'])}: {f['text']}")
+               for f in profile["about"]]
+        for e in profile["relationships"]:
+            rel = e["relation"].replace("_", " ")
+            out.append((f"edge:{e['entity_id']}:{e['relation']}",
+                        f"you {rel} {e['name']}" if e["direction"] == "out"
+                        else f"{e['name']} {rel} you"))
+        pat = profile["pattern"]
+        if pat["people"]:
+            mix = ", ".join(f"{n} {c}" for c, n in pat["channels"].items())
+            most = ", ".join(f"{t['name']} ({t['days']} days)" for t in pat["top"])
+            out.append(("touches", f"in the last {pat['days']} days you were in "
+                        f"touch with {pat['people']} people ({mix}); most "
+                        f"often {most}"))
+        return out
+
+    @staticmethod
+    def digest(sources: list[tuple[str, str]]) -> str:
+        return hashlib.sha256("\n".join(
+            f"{k}\t{line}" for k, line in sources).encode()).hexdigest()
+
+    @staticmethod
+    def due(stored: dict | None, digest: str, now_ts: float) -> bool:
+        """Re-phrase? Never phrased yet, or the profile moved and the last
+        phrasing is at least PROFILE_REFRESH_DAYS old."""
+        if stored is None:
+            return True
+        return (stored["input_hash"] != digest and
+                now_ts - stored["created_at"] >= PROFILE_REFRESH_DAYS * 86400)
+
+    @staticmethod
+    def prompt(sources: list[tuple[str, str]]) -> str:
+        return PROFILE_PROMPT.format(n=PROFILE_MAX_SENTENCES, sources="\n".join(
+            f"S{i} {line}" for i, (_, line) in enumerate(sources, 1)))
+
+    def __call__(self, sources: list[tuple[str, str]]) -> list[dict] | None:
+        """[{text, sources: [key, …]}] — only sentences citing at least one
+        listed source, at most PROFILE_MAX_SENTENCES — or None."""
+        if len(sources) < PROFILE_MIN_SOURCES:
+            return None
+        try:
+            raw = self.client.complete(self.prompt(sources),
+                                       max_tokens=PROFILE_MAX_TOKENS,
+                                       temperature=0.2, json_mode=True)
+            data = json.loads(clean_json(raw or ""))
+        except Exception:                       # a nicety, never a failure
+            return None
+        keys = {f"S{i}": k for i, (k, _) in enumerate(sources, 1)}
+        out = []
+        items = data.get("sentences") if isinstance(data, dict) else None
+        for s in items if isinstance(items, list) else ():
+            if not isinstance(s, dict) or not isinstance(s.get("text"), str):
+                continue
+            text = " ".join(s["text"].split())[:PROFILE_SENTENCE_CHARS]
+            cited = s.get("sources")
+            cited = [keys[c] for c in cited if isinstance(c, str) and c in keys] \
+                if isinstance(cited, list) else []
+            if text and cited:
+                out.append({"text": text, "sources": list(dict.fromkeys(cited))})
+        return out[:PROFILE_MAX_SENTENCES] or None

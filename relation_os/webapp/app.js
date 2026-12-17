@@ -264,6 +264,35 @@ async function person(id) {
     }) }, "add")));
   show(nodes);
 }
+// ---- You: the note-taker's own card (/facts?person=me) — the computed
+// profile, and the grounded summary when the server has one switched on.
+const CATEGORY = { wrk: "Work", int: "Interests", fam: "Family", hea: "Health", pre: "Preferences", evt: "Events" };
+async function you() {
+  const card = await api("GET", "/facts?person=me&limit=20");
+  const p = card.profile, nodes = [h("h2", null, "You")];
+  if (card.summary) nodes.push(h("div", { class: "card" },
+    card.summary.sentences.map((s) => h("div", { class: "hl" }, s.text))));
+  const byCat = {};
+  for (const f of p.about) (byCat[f.category] = byCat[f.category] || []).push(f.text);
+  nodes.push(h("h3", null, "About you"));
+  if (!p.about.length) nodes.push(h("p", { class: "muted" }, "Nothing yet — tell me about yourself in a note (\"I work at…\", \"I love hiking\")."));
+  for (const [cat, texts] of Object.entries(byCat))
+    nodes.push(h("div", { class: "small" }, `${CATEGORY[cat] || cat}: ${texts.join("; ")}`));
+  if (p.relationships.length) nodes.push(h("h3", null, "Your people"),
+    p.relationships.map((e) => h("div", { class: "row tap", onclick: () => go("person", e.entity_id) },
+      h("div", { class: "grow small" }, e.direction === "out"
+        ? `${e.relation.replace(/_/g, " ")} ${e.name}` : `your ${e.relation.replace(/_/g, " ")} ${e.name}`))));
+  const pat = p.pattern;
+  nodes.push(h("h3", null, `Last ${pat.days} days`), h("div", { class: "small muted" }, pat.people
+    ? `${pat.people} people · ` + Object.entries(pat.channels).map(([c, n]) => `${n} ${c}`).join(", ")
+    : "No conversations logged."));
+  nodes.push(pat.top.map((t) => h("div", { class: "row tap", onclick: () => go("person", t.entity_id) },
+    h("div", { class: "grow small" }, `${t.name} — ${t.days} day(s)`))));
+  if (p.slipping.length) nodes.push(h("h3", null, "Slipping"),
+    p.slipping.map((s) => h("div", { class: "row tap", onclick: () => go("person", s.entity_id) },
+      h("div", { class: "grow small" }, `☕ ${s.name} — ${s.days} days (you aim for ${s.phrase})`))));
+  show(nodes);
+}
 function factRow(f, name, top, reload) {
   const acts = h("div", { class: "acts" });
   if (f.is_loop) acts.append(h("button", { onclick: guard(async () => {
@@ -338,7 +367,7 @@ function result(r) {
   return [h("p", null, "👋")];
 }
 
-const VIEWS = { today, people: peopleView, person, review, note };
+const VIEWS = { today, people: peopleView, person, review, note, you };
 
 function start() {
   if (tg) { tg.ready(); tg.expand(); tg.BackButton.onClick(back); }

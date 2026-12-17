@@ -160,6 +160,14 @@ class BriefingConfig:
 
 
 @dataclass
+class ProfileConfig:
+    """The note-taker's own card (`/me`). The computed profile is always on;
+    `summary` adds a few model-phrased sentences on top, each citing what it
+    rests on (one LLM call when the profile has moved, at most weekly)."""
+    summary: bool = False
+
+
+@dataclass
 class Config:
     db_path: str = "relation_os.db"
     media_dir: str = "media"
@@ -169,6 +177,7 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
+    profile: ProfileConfig = field(default_factory=ProfileConfig)
 
 
 class ConfigError(ValueError):
@@ -178,7 +187,7 @@ class ConfigError(ValueError):
 
 _SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
              "server": ServerConfig, "telegram": TelegramConfig,
-             "briefing": BriefingConfig}
+             "briefing": BriefingConfig, "profile": ProfileConfig}
 _DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
 
 
@@ -402,6 +411,18 @@ def build_opener(cfg: Config):
         return None
     from .answer import Opener
     return Opener(llm)
+
+
+def build_profile_writer(cfg: Config):
+    """The profile summary phraser, or None: off by default
+    (`profile.summary`), and nothing to phrase with under 'rule'."""
+    if not cfg.profile.summary:
+        return None
+    llm = build_llm(cfg)
+    if llm is None:
+        return None
+    from .answer import ProfileWriter
+    return ProfileWriter(llm)
 
 
 def _llm_key(cfg: Config) -> str:

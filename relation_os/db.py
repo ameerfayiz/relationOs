@@ -654,6 +654,18 @@ def _v8_edge_target(con: sqlite3.Connection) -> None:
                 "ON edge(tenant_id, entity_b, relation, status)")
 
 
+def _v9_profile_summary(con: sqlite3.Connection) -> None:
+    """The note-taker's grounded profile summary (opt-in, `profile.summary`):
+    one row per tenant — a CACHE of a model's phrasing of `Engine.profile`,
+    each sentence carrying the source keys it rests on, replaced whole when
+    the profile's digest has moved. Not graph: never exported, never fed
+    back into extraction, ER or synthesis; wiped with the tenant."""
+    con.execute("CREATE TABLE profile_summary("
+                "tenant_id INTEGER PRIMARY KEY REFERENCES tenant(id), "
+                "sentences TEXT NOT NULL, input_hash TEXT NOT NULL, "
+                "created_at REAL NOT NULL)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -669,6 +681,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(7, "delivery ledger, keep-in-touch cadence, dated-fact index",
               _v7_proactive, rebuilds=("notification_log",)),
     Migration(8, "edge target index (circle members)", _v8_edge_target),
+    Migration(9, "profile summary cache", _v9_profile_summary),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

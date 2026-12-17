@@ -85,6 +85,7 @@ import logging
 import math
 import sys
 import threading
+import time
 import zoneinfo
 from typing import Annotated, Literal
 
@@ -278,6 +279,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
     opener = cfg_mod.build_opener(cfg)  # None unless briefing.opener
+    profile_writer = cfg_mod.build_profile_writer(cfg)  # None unless profile.summary
     classifier = cfg_mod.build_intent_classifier(cfg)
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
@@ -490,6 +492,29 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return None
         return {"date": touch[0], "channel": touch[1],
                 "ago": eng.day_delta_phrase(touch[0])}
+
+    def _profile_summary(eng: Engine, profile: dict) -> dict | None:
+        """The grounded summary for your own card — three phases like every
+        model call: the stored summary and the profile were read under the
+        lock; phrasing (when `ProfileWriter.due`) runs outside it; the answer
+        is saved under `_relock` only if the profile still digests the same
+        (a note that landed meanwhile is phrased next time). A provider
+        failure keeps the last summary: the card never fails for it."""
+        sources = profile_writer.sources(profile)
+        digest = profile_writer.digest(sources)
+        with _relock(eng):
+            stored = eng.profile_summary()
+        if profile_writer.due(stored, digest, time.time()):
+            _log_llm_input("profile", "\n".join(line for _, line in sources), "")
+            sentences = profile_writer(sources)
+            if sentences:
+                with _relock(eng):
+                    if profile_writer.digest(
+                            profile_writer.sources(eng.profile())) == digest:
+                        eng.save_profile_summary(digest, sentences)
+                        stored = eng.profile_summary()
+        return None if stored is None else {
+            "sentences": stored["sentences"], "created_at": stored["created_at"]}
 
     def _replay(caller: db.Identity, idempotency_key, *request):
         """(engine, request, earlier result or None): the idempotency check every
@@ -1075,6 +1100,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             if entity_id is not None:
                 card = eng.card(entity_id)
                 card["last_touch"] = _touch_body(eng, card["last_touch"])
+        if "profile" in card and profile_writer is not None:   # your own card
+            card["summary"] = _profile_summary(eng, card["profile"])
         return {**paging, "facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
              "category": r["category"], "text": r["text"],

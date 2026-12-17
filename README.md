@@ -234,6 +234,13 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   went?" unless you already called. With `briefing.opener: true` (and an LLM
   configured) a keep-in-touch push also suggests a one-line message, written
   only from the facts in that push.
+- **You.** `/me` (or `GET /v1/facts?person=me`, the Mini App's You tab) shows
+  what it knows about you: what you said about yourself, your people, who you
+  talked to in the last 90 days and how, and who is slipping past their
+  rhythm — computed from the graph, no model. With `profile.summary: true`
+  (and an LLM configured) it adds a few sentences about you, each citing the
+  facts it rests on; a sentence that cites nothing is dropped, and it is
+  re-written at most weekly, only when something changed.
 - **Circles.** `/tag Arjun, Meera = college` (or `POST /v1/circles/tag
   {"members": [...], "circle": "college"}`) puts people in a named circle.
   `/every college 2m` then sets one rhythm for every member; a member's own

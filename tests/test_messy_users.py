@@ -3471,3 +3471,45 @@ def test_the_bot_says_busy_not_broken():
     assert friendly_error(503, "the language model is busy right now — try "
                           "again in a minute").startswith("⏳")
     assert "settings" in friendly_error(502, "refused")
+
+
+# ------------------------------------------------- the self-reflector (/me)
+# A user who talks about themselves as much as about others, then asks the
+# bot what it knows about them:
+#   * "me" used to be scored like a stranger's name on every read path — /me
+#     had nothing to open, and "/facts me" answered "unknown person";
+#   * the card for SELF must not offer touch chips (you cannot call yourself).
+
+def test_the_self_reflector_sees_themselves_in_one_glance(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    empty = bot.route(90, _msg(1, "/me"))
+    assert "nothing about you yet" in empty and "no conversations logged" in empty
+    bot.route(90, _msg(2, "person: me; wrk: nurse at Aster; int: crosswords"))
+    bot.route(90, _msg(3, "person: Dad; hea: knee surgery"))   # B14: your Dad
+    bot.route(90, _msg(4, f"person: Dad; call: @{_day(-1)}"))
+    bot.route(90, _msg(5, f"person: Meera; met: lunch @{_day(-2)}"))
+    me = bot.route(90, _msg(6, "/me"))
+    assert me.startswith("👤 You")
+    assert "• work: nurse at Aster" in me and "• interests: crosswords" in me
+    assert "your parent Dad" in me
+    assert "last 90 days: 2 people · 1 call, 1 met" in me
+    assert bot.route(90, _msg(7, "/facts me")) == me      # one read, one renderer
+    from relation_os import telegram_bot as tb
+    reply = tb.Bot.route(bot, 90, _msg(8, "/me"))
+    assert not getattr(reply, "buttons", None)          # no touch chips on you
+    assert "/me" in tb._HELP_TEXT
+
+
+def test_the_page_has_a_you_tab_over_your_own_card(tmp_path):
+    """Every tab names a view the script defines, and You reads the same
+    /facts?person=me card the bot's /me does — no page-only route."""
+    import re as _re
+    c = _screen(tmp_path)
+    tabs = _re.findall(r'data-view="(\w+)"', c.get("/app/").text)
+    js = c.get("/app/app.js").text
+    views = _re.search(r"const VIEWS = \{([^}]*)\}", js).group(1)
+    assert "you" in tabs
+    for tab in tabs:
+        assert _re.search(rf"\b{tab}\b", views), tab
+    assert '"/facts?person=me' in js

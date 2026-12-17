@@ -128,6 +128,8 @@ _HELP_TEXT = (
     "/brief <person> - show the top-3 briefing for a person\n"
     "/entities [page] - list entities, 50 per page (/entities 2 for the next)\n"
     "/facts [person] - list active facts with ids (all, or one person's)\n"
+    "/me - what I know about you: what you told me, your people, how you "
+    "keep in touch lately, who is slipping\n"
     "/graph [person] - show nodes and active edges (with edge ids; all, "
     "or one person's connected neighborhood)\n"
     "/photo <person> - send that person's latest photo\n"
@@ -161,6 +163,46 @@ class Reply:
 # One-tap touch chips: (channel, label). The channel names are the server's
 # interaction vocabulary (extract.INTERACTIONS) — the bot never imports it.
 TOUCH_CHIPS = (("call", "📞"), ("met", "☕"), ("message", "💬"))
+
+
+_CATEGORY_WORDS = {"wrk": "work", "int": "interests", "fam": "family",
+                   "hea": "health", "pre": "preferences", "evt": "events"}
+
+
+def _render_profile(r: dict) -> str:
+    """Your own card (`/me`): the server's computed profile — and its grounded
+    summary when one is on — in a few glanceable lines. Every value is the
+    server's (counts, cadence phrases); nothing here is inferred."""
+    p, lines = r["profile"], ["👤 You"]
+    summary = r.get("summary")
+    if summary:
+        lines.append("✍️ " + " ".join(s["text"] for s in summary["sentences"]))
+    by_cat: dict[str, list[str]] = {}
+    for f in p["about"]:
+        by_cat.setdefault(f["category"], []).append(f["text"])
+    lines += [f"• {_CATEGORY_WORDS.get(c, c)}: {'; '.join(t)}"
+              for c, t in by_cat.items()]
+    if not by_cat:
+        lines.append("• nothing about you yet — tell me ('I work at …', "
+                     "'I love hiking')")
+    if p["relationships"]:
+        lines.append("people: " + ", ".join(
+            (f"{e['relation'].replace('_', ' ')} {e['name']}"
+             if e["direction"] == "out"
+             else f"your {e['relation'].replace('_', ' ')} {e['name']}")
+            for e in p["relationships"]))
+    pat = p["pattern"]
+    if pat["people"]:
+        mix = ", ".join(f"{n} {c}" for c, n in pat["channels"].items())
+        most = ", ".join(f"{t['name']} ({t['days']}d)" for t in pat["top"])
+        lines.append(f"last {pat['days']} days: {pat['people']} people · {mix}"
+                     f" · most: {most}")
+    else:
+        lines.append(f"last {pat['days']} days: no conversations logged")
+    for s in p["slipping"]:
+        lines.append(f"☕ {s['name']} — {s['days']} days (you aim for "
+                     f"{s['phrase']})")
+    return "\n".join(lines)
 
 
 def _touch_row(entity_id: int, name: str | None = None) -> list[dict]:
@@ -743,6 +785,8 @@ class Bot:
                 f"no active facts for {who}" if who else "no active facts")
         if r.get("entity_id") is None:          # the whole graph's listing
             return text
+        if r.get("profile") is not None:         # "/facts me": your own card
+            return _render_profile(r)
         # One person's listing is their card: when you last talked, and the
         # one-tap log of the next time.
         touch = r.get("last_touch")
@@ -1117,6 +1161,8 @@ class Bot:
                                  f"({r['total']} total)")
                 footer = _page_footer(r, len(lines), page, "/entities")
                 return "\n".join(lines + ([footer] if footer else []))
+            if text == "/me" or text.startswith("/me "):
+                text = "/facts me"     # your card: the same read, the same renderer
             if text.startswith("/facts"):
                 who = text[len("/facts"):].strip()
                 url = f"{self.api}/facts"

@@ -56,7 +56,15 @@ CALENDAR_AHEAD_DAYS = 90
 # the last RECENT_DAYS, latest first; people past their rhythm, furthest first.
 ENTITY_VIEWS = ("name", "recent", "overdue")
 RECENT_DAYS = 365
-OPEN_QUESTIONS_CAP = 50   # parked references a Review screen lists at once       # and a calendar import forward
+OPEN_QUESTIONS_CAP = 50   # parked references a Review screen lists at once
+# The note-taker's own profile (Engine.profile): what they said about
+# themselves, their relationships, and how they keep in touch lately.
+PROFILE_DAYS = 90              # the contact-pattern window
+PROFILE_ABOUT_CAP = 3          # self facts shown per category, newest first
+PROFILE_EDGES_CAP = 12         # relationships shown, named relations before "knows"
+PROFILE_TOP = 5                # people you talked to on the most days
+PROFILE_SLIPPING = 3           # people furthest past their rhythm
+PROFILE_CATEGORIES = ("wrk", "int", "pre", "fam", "hea", "evt")  # display order       # and a calendar import forward
 FOLLOWUP_CAP = 3               # "ask how it went" pushes per day
 FOLLOWUP_DAYS = (1, 3)         # a one-shot event this many days ago is worth asking about
 FOLLOWUP_CATEGORIES = ("hea", "evt", "fam")
@@ -2067,10 +2075,16 @@ class Engine:
         user idly listed a name and never tapped — the junk accumulation
         invariant 3 exists to prevent.
 
+        A self mention ("me", "myself") is the reserved SELF node (invariant
+        10), never scored — the same routing ingest applies — so "/facts me"
+        is the note-taker's own card, with its `profile`.
+
         The mention IS the whole query here, so `transcript=name`: there is no
         surrounding note for s_ctx to score against. Pass `note_vec` to keep the
         embed outside the DB lock (invariant 16).
         """
+        if is_self_mention(name):            # "me": the one reserved node
+            return self.BIND, self.self_id, [self.self_id]
         kind = kind if kind in KINDS else "person"
         return self._resolve_mention(
             name, kind, name, note_vec,
@@ -3163,23 +3177,31 @@ class Engine:
             (self.tenant_id, circle_id))}
 
     def _recent_touches(self, lo: str, hi: str) -> dict[int, str]:
-        """{entity: latest touch day} over touches dated lo..hi, subject or
-        participant — a range on fact_dated (every touch is dated, B13)."""
+        """{entity: latest touch day} over touches dated lo..hi."""
         out: dict[int, str] = {}
+        for eid, _, d, _ in self._window_touches(lo, hi):
+            if d > out.get(eid, ""):
+                out[eid] = d
+        return out
+
+    def _window_touches(self, lo: str, hi: str):
+        """Every live touch dated lo..hi as (entity, fact id, day, channel),
+        subject or participant — a range on fact_dated (every touch is dated,
+        B13). The one windowed interaction read: the People list's `recent`
+        view takes each entity's latest day, the profile its pattern."""
         for r in self.con.execute(
-                "SELECT f.entity_id AS eid, f.event_date AS d FROM fact f "
+                "SELECT f.entity_id AS eid, f.id, f.event_date AS d, f.interaction "
+                "FROM fact f "
                 "WHERE f.tenant_id=? AND f.status='active' AND f.recurrence IS NULL "
                 "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
                 "AND f.interaction IS NOT NULL "
-                "UNION ALL SELECT fp.entity_id, f.event_date FROM fact f "
-                "JOIN fact_participant fp ON fp.fact_id=f.id "
+                "UNION ALL SELECT fp.entity_id, f.id, f.event_date, f.interaction "
+                "FROM fact f JOIN fact_participant fp ON fp.fact_id=f.id "
                 "WHERE f.tenant_id=? AND f.status='active' AND f.recurrence IS NULL "
                 "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
                 "AND f.interaction IS NOT NULL",
                 (self.tenant_id, lo, hi, self.tenant_id, lo, hi)):
-            if r["d"] > out.get(r["eid"], ""):
-                out[r["eid"]] = r["d"]
-        return out
+            yield r["eid"], r["id"], r["d"], r["interaction"]
 
     def list_entities(self, q: str | None = None, circle: int | None = None,
                       view: str = "name", limit: int = 50, offset: int = 0,
@@ -3274,7 +3296,99 @@ class Engine:
             "gifts": [dict(r) for r in self.con.execute(
                 "SELECT item, direction, occasion, event_date FROM gift "
                 "WHERE tenant_id=? AND entity_id=? AND status='active' "
-                "ORDER BY id DESC", (self.tenant_id, entity_id))]}
+                "ORDER BY id DESC", (self.tenant_id, entity_id))],
+            **({"profile": self.profile()} if entity_id == self.self_id else {})}
+
+    def profile(self, today: _dt.date | None = None) -> dict:
+        """The note-taker as the graph knows them — computed on read, never
+        stored, no model: `about` (what they said about themselves: SELF's
+        active facts that are neither loops nor touches, ≤PROFILE_ABOUT_CAP per
+        category, newest first), `relationships` (SELF's active edges, either
+        direction, named relations before "knows", ≤PROFILE_EDGES_CAP),
+        `pattern` (the last PROFILE_DAYS of touches: how many people, the
+        channel mix by touch, the PROFILE_TOP people talked to on the most
+        distinct days) and `slipping` (the PROFILE_SLIPPING people furthest past
+        their rhythm — `_past_rhythm`, the one overdue computation). Every read
+        is an index seek or a bounded range: SELF's facts on fact_tenant_entity,
+        its edges on both edge ends, a quarter of touches on fact_dated, the
+        opt-in rhythms."""
+        today = today or self.today_date()
+        sid, tid = self.self_id, self.tenant_id
+        rank = {c: i for i, c in enumerate(PROFILE_CATEGORIES)}
+        about = sorted((dict(r) for r in self.con.execute(
+            "SELECT id AS fact_id, category, text FROM ("
+            " SELECT f.id, f.category, f.text, ROW_NUMBER() OVER ("
+            "  PARTITION BY f.category ORDER BY f.id DESC) AS n FROM fact f"
+            " WHERE f.tenant_id=? AND f.entity_id=? AND f.status='active'"
+            " AND f.is_loop=0 AND f.interaction IS NULL) WHERE n<=?",
+            (tid, sid, PROFILE_ABOUT_CAP))),
+            key=lambda r: (rank.get(r["category"], len(rank)), -r["fact_id"]))
+        # Unary + keeps a term out of index choice: without ANALYZE the planner
+        # takes edge_tenant (every active edge of the tenant) over the edge's
+        # own end — UNIQUE(entity_a, …) for SELF's edges, edge_target for
+        # edges into SELF.
+        rels = [dict(r, direction="out") for r in self.con.execute(
+            "SELECT e.relation, p.id AS entity_id, p.canonical_name AS name, "
+            "p.kind FROM edge e JOIN entity p ON p.id=e.entity_b "
+            "WHERE +e.tenant_id=? AND e.entity_a=? AND +e.status='active'",
+            (tid, sid))]
+        rels += [dict(r, direction="in") for r in self.con.execute(
+            "SELECT e.relation, p.id AS entity_id, p.canonical_name AS name, "
+            "p.kind FROM edge e JOIN entity p ON p.id=e.entity_a "
+            "WHERE e.tenant_id=? AND e.entity_b=? AND +e.status='active'",
+            (tid, sid))]
+        rels.sort(key=lambda r: (r["relation"] == "knows", r["relation"],
+                                 r["name"], r["entity_id"]))
+        lo = (today - _dt.timedelta(days=PROFILE_DAYS - 1)).isoformat()
+        days: dict[int, set[str]] = {}
+        channels: dict[str, set[int]] = {}
+        for eid, fid, d, channel in self._window_touches(lo, today.isoformat()):
+            if eid == sid:
+                continue
+            days.setdefault(eid, set()).add(d)
+            channels.setdefault(channel, set()).add(fid)
+        # most days first; a tie goes to the one talked to more recently
+        top = sorted(days, key=lambda i: (-len(days[i]), -_dt.date.fromisoformat(
+            max(days[i])).toordinal(), i))[:PROFILE_TOP]
+        past = sorted(self._past_rhythm(today).items(),
+                      key=lambda kv: (-kv[1][0] / kv[1][1], kv[0]))[:PROFILE_SLIPPING]
+        names = self._people([*top, *(i for i, _ in past)])
+        return {
+            "about": about,
+            "relationships": rels[:PROFILE_EDGES_CAP],
+            "pattern": {
+                "days": PROFILE_DAYS, "people": len(days),
+                "touches": sum(len(v) for v in channels.values()),
+                "channels": dict(sorted(((c, len(f)) for c, f in channels.items()),
+                                        key=lambda cf: (-cf[1], cf[0]))),
+                "top": [{"entity_id": i, "name": names[i]["canonical_name"],
+                         "days": len(days[i])} for i in top if i in names]},
+            "slipping": [{"entity_id": i, "name": names[i]["canonical_name"],
+                          "days": d, "every_days": every,
+                          "phrase": cadence_phrase(every), "circle": circle}
+                         for i, (d, every, circle, _) in past if i in names]}
+
+    def profile_summary(self) -> dict | None:
+        """The stored grounded summary of `profile()` — `{sentences: [{text,
+        sources}], input_hash, created_at}` — or None. A cache, not graph."""
+        row = self.con.execute(
+            "SELECT sentences, input_hash, created_at FROM profile_summary "
+            "WHERE tenant_id=?", (self.tenant_id,)).fetchone()
+        return None if row is None else {
+            "sentences": json.loads(row["sentences"]),
+            "input_hash": row["input_hash"], "created_at": row["created_at"]}
+
+    def save_profile_summary(self, input_hash: str, sentences: list[dict],
+                             ts: float | None = None) -> None:
+        """Replace the summary (one row per tenant). The caller phrased it
+        outside the lock from a digest of the profile, and saves it only if
+        the profile still has that digest."""
+        self.con.execute(
+            "INSERT OR REPLACE INTO profile_summary(tenant_id, sentences, "
+            "input_hash, created_at) VALUES(?,?,?,?)",
+            (self.tenant_id, json.dumps(sentences, ensure_ascii=False),
+             input_hash, now() if ts is None else ts))
+        self.con.commit()
 
     def cadence_of(self, entity_id: int) -> int | None:
         row = self.con.execute(
@@ -3369,7 +3483,8 @@ class Engine:
 
     # Wipe order: children before parents. Every one of these tables is
     # tenant-scoped, so a wipe never reaches another tenant's rows.
-    _WIPE_ORDER = ("conversation_turn", "notification_log", "fact_vec",
+    _WIPE_ORDER = ("profile_summary", "conversation_turn", "notification_log",
+                   "fact_vec",
                    "pending_reference", "er_log",
                    "media", "gift", "contact", "edge", "fact_participant",
                    "fact", "alias_token", "alias", "note", "entity")
