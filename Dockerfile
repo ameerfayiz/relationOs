@@ -11,7 +11,11 @@
 
 # A different base (a registry mirror, an image carrying a corporate CA) is a
 # build argument; the Python minor version must be one pyproject supports.
-ARG PYTHON_IMAGE=python:3.12-slim
+# Bookworm, not the trixie that bare `-slim` now means: trixie's OpenSSL 3.5
+# sends a post-quantum key share (a ~1.8 KB ClientHello) that some networks'
+# middleboxes drop, so `pip wheel` timed out on every handshake to PyPI while
+# OpenSSL 3.0 (bookworm, and most hosts) got through.
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 
 # ---- build: the package and every pinned dependency, as wheels ------------
 FROM ${PYTHON_IMAGE} AS build
