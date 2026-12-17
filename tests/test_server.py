@@ -528,6 +528,75 @@ def test_bot_retries_transient_poll_timeout(monkeypatch):
     assert bot.offset == 2
 
 
+def _poll_run(monkeypatch, outcomes):
+    """Drive Bot.run's poll loop through `outcomes` (an exception to raise or
+    a getUpdates result) and return the sleeps it chose."""
+    import relation_os.telegram_bot as tb
+
+    class StopBot(BaseException):
+        pass
+
+    seq, sleeps = list(outcomes), []
+
+    def fake_http(method, url, payload=None, headers=None):
+        assert "getUpdates?" in url, url
+        if not seq:
+            raise StopBot()
+        o = seq.pop(0)
+        if isinstance(o, BaseException):
+            raise o
+        return o
+
+    monkeypatch.setattr(tb, "_http", fake_http)
+    monkeypatch.setattr(tb.time, "sleep", sleeps.append)
+    try:
+        Bot(Config()).run()
+    except StopBot:
+        pass
+    return sleeps
+
+
+def _http_error(code, body=b"{}"):
+    import io
+    import urllib.error
+    return urllib.error.HTTPError("https://api.telegram.org/x", code, "err",
+                                  {}, io.BytesIO(body))
+
+
+def test_bot_poll_backs_off_while_telegram_is_unreachable(monkeypatch):
+    """A Telegram outage (or a DNS failure) used to be retried every second
+    for as long as it lasted — a log line a second. The wait now doubles up to
+    a cap and starts over after a good poll."""
+    import urllib.error
+
+    import relation_os.telegram_bot as tb
+
+    down = urllib.error.URLError("Name or service not known")
+    sleeps = _poll_run(monkeypatch, [down, down, down, TimeoutError("read"),
+                                     {"result": []}, down])
+    assert sleeps == [1, 2, 4, 8, 1]
+    assert tb._poll_wait(50) == tb._POLL_MAX_WAIT_S
+
+
+def test_bot_poll_retries_telegram_rate_limits_and_server_errors(monkeypatch):
+    """A 429 or 5xx from Telegram is transient (invariant 14): it used to stop
+    the bot outright. Telegram's own retry_after is honoured."""
+    limited = _http_error(429, b'{"ok":false,"parameters":{"retry_after":17}}')
+    sleeps = _poll_run(monkeypatch, [limited, _http_error(502),
+                                     {"result": []}])
+    assert sleeps == [17, 2]
+
+
+def test_bot_poll_stops_on_a_wrong_token(monkeypatch):
+    """401 (a wrong bot_token) or 409 (another poller) is the operator's to
+    fix: the bot stops visibly instead of retrying forever."""
+    import urllib.error
+
+    for code in (401, 404, 409):
+        with pytest.raises(urllib.error.HTTPError):
+            _poll_run(monkeypatch, [_http_error(code)])
+
+
 def test_bot_help_lists_supported_commands():
     bot = Bot(Config())
     help_text = bot.handle(1, "/help", user_id=1)
