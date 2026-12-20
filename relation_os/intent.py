@@ -16,6 +16,8 @@ import json
 import re
 from dataclasses import dataclass
 
+from .extract import CATEGORIES, KINDS as ENTITY_KINDS, ListSelector
+
 # Kinds are a closed set: adding one means teaching every router about it.
 NOTE = "note"           # a statement of fact worth remembering
 QUESTION = "question"   # a query over the graph -> synthesis
@@ -31,6 +33,8 @@ class Intent:
     kind: str
     text: str                    # payload to act on (usually the original text)
     person: str | None = None    # subject, when the kind names one (PHOTO)
+    # what a list question selects (QUESTION only): the WHAT axis of its scope
+    listing: ListSelector | None = None
 
 
 class RuleIntentClassifier:
@@ -61,6 +65,25 @@ class RuleIntentClassifier:
     _WASNT = re.compile(r"\bwasn'?t\s+\w+.*?\b(?:it|that)\s+was\b", re.I)
 
     @staticmethod
+    def _listing(low: str) -> ListSelector | None:
+        """The offline list grammar: `list` + the vocabularies' own words —
+        a category code, an entity kind (plural allowed), `open` ("list open
+        hea", "list things"). A grammar like RuleExtractor's heads, not a
+        phrasebook: natural phrasing is the LLM classifier's to read."""
+        words = low.split()
+        if len(words) < 2 or words[0] != "list":
+            return None
+        sel: dict = {}
+        for w in words[1:]:
+            if w in CATEGORIES:
+                sel["category"] = w
+            elif w in ENTITY_KINDS or (w.endswith("s") and w[:-1] in ENTITY_KINDS):
+                sel["kind"] = w if w in ENTITY_KINDS else w[:-1]
+            elif w == "open":
+                sel["open"] = True
+        return ListSelector.parse(sel)
+
+    @staticmethod
     def _ask_token(low: str) -> str:
         """First token, apostrophes stripped — so what's/Whats -> whats."""
         if not low:
@@ -87,7 +110,7 @@ class RuleIntentClassifier:
         if low in self._CHITCHAT:
             return Intent(CHITCHAT, s)
         if self._is_question(s, low):
-            return Intent(QUESTION, s)
+            return Intent(QUESTION, s, listing=self._listing(low))
         # a correction retracts something already stored; check before NOTE
         if (self._CONTRAST.search(low) or self._REATTR.search(low)
                 or self._WASNT.search(low) or any(
@@ -128,8 +151,14 @@ Kinds:
 
 person: the person named, for kind=photo. Otherwise null.
 
+list: for a question asking for ALL of something or HOW MANY ("all my open
+  to-dos", "every book I mentioned", "how many health things"), an object with
+  any of: category (fam family, wrk work, hea health, int interests,
+  pre preferences, evt events), kind (person|org|place|event|group|thing),
+  open (true for to-dos, pending tasks, reminders). Otherwise null.
+
 Respond with ONLY this JSON, no markdown, no commentary:
-{{"kind":"note|correction|question|photo|chitchat","person":null}}"""
+{{"kind":"note|correction|question|photo|chitchat","person":null,"list":null}}"""
 
 
 class LLMIntentClassifier:
@@ -157,6 +186,8 @@ class LLMIntentClassifier:
             person = j.get("person") or None
             if kind == PHOTO and not person:      # photo without a subject is unroutable
                 raise ValueError("photo intent without person")
-            return Intent(kind, s, person)
+            # a malformed selector is dropped, never a failed classification
+            listing = ListSelector.parse(j.get("list")) if kind == QUESTION else None
+            return Intent(kind, s, person, listing)
         except Exception:                                          # noqa: BLE001
             return self.fallback.classify(s)

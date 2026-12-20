@@ -72,6 +72,7 @@ CALENDAR_AHEAD_DAYS = 90
 # The People list's views (list_entities): by name; people you talked to in
 # the last RECENT_DAYS, latest first; people past their rhythm, furthest first.
 ENTITY_VIEWS = ("name", "recent", "overdue")
+LIST_TOP_K = 20        # rows a list question's listing block shows (the total is counted)
 RECENT_DAYS = 365
 OPEN_QUESTIONS_CAP = 50   # parked references a Review screen lists at once
 # The note-taker's own profile (Engine.profile): what they said about
@@ -2044,11 +2045,15 @@ class Engine:
         form made the planner walk EVERY active fact of the tenant with a
         correlated probe per row — a person's card, briefing or retrieval
         cost the whole graph. The participant arm carries no status; every
-        caller filters the outer row on it."""
+        caller filters the outer row on it. The subject arm's status is a
+        unary `+`: with two or more ids, a bare status made the planner take
+        `fact_tenant (tenant_id, status)` — every active fact of the tenant —
+        over `fact_tenant_entity`, so a question naming two people paid for
+        the graph; `+` leaves the status test on the covering index entry."""
         ids = list(entity_ids)
         ph = ",".join("?" * len(ids))
         return (f"{col} IN (SELECT id FROM fact WHERE tenant_id=? AND entity_id "
-                f"IN ({ph}) AND status='active' UNION SELECT fact_id FROM "
+                f"IN ({ph}) AND +status='active' UNION SELECT fact_id FROM "
                 f"fact_participant WHERE tenant_id=? AND entity_id IN ({ph}))",
                 (self.tenant_id, *ids, self.tenant_id, *ids))
 
@@ -2637,6 +2642,48 @@ class Engine:
             "SELECT f.id, v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
             f"WHERE f.tenant_id=? AND f.status='active' {'AND ' + held if held else ''}",
             (self.tenant_id, *hargs)))
+
+    def facts_listed(self, sel, entity_ids=None,
+                     limit: int = LIST_TOP_K) -> tuple[list[sqlite3.Row], int]:
+        """(rows newest first, total): the active facts a `ListSelector`
+        selects — its category, open loops, the kind of entity they hang off —
+        optionally only those `entity_ids` hold (`facts_held`). The WHAT axis
+        read, what answers "all my open to-dos" or "how many health notes":
+        ranking returns the few facts most LIKE a question, never a set or its
+        size. The total is counted here so the model copies it (invariant 11's
+        rule for numbers it would otherwise have to tally).
+
+        Touches are not listed: a call log is the `recent` view and the WHEN
+        axis, and one imported chat is a year of `evt` rows that would bury
+        every real event. Each selector seeks its own partial index
+        (`fact_category`, `fact_open` — migration 12), newest first by the
+        rowid the index ends in; with people named, their facts are the seek
+        and the unary `+` keeps the selector's index out of the plan."""
+        if not sel.selects_facts():
+            raise ValueError("a fact listing needs a category or open loops")
+        where = ["f.tenant_id=?", "f.status='active'", "f.interaction IS NULL"]
+        args: list = [self.tenant_id]
+        plus = "+" if entity_ids else ""
+        if sel.category:
+            where.append(f"{plus}f.category=?")
+            args.append(sel.category)
+        if sel.open_loops:
+            where.append(f"{plus}f.is_loop=1")
+        if sel.kind:
+            where.append("p.kind=?")
+            args.append(sel.kind)
+        if entity_ids:
+            held, hargs = self.facts_held(entity_ids)
+            where.append(held)
+            args.extend(hargs)
+        cond = " AND ".join(where)
+        join = "JOIN entity p ON p.id=f.entity_id"
+        total = self.con.execute(
+            f"SELECT COUNT(*) FROM fact f {join} WHERE {cond}", args).fetchone()[0]
+        rows = self.con.execute(
+            f"SELECT f.*, p.canonical_name FROM fact f {join} WHERE {cond} "
+            "ORDER BY f.id DESC LIMIT ?", (*args, limit)).fetchall()
+        return rows, total
 
     def facts_in_window(self, start: str, end: str,
                         entity_ids: list[int] | None = None,
@@ -3363,11 +3410,13 @@ class Engine:
 
     def list_entities(self, q: str | None = None, circle: int | None = None,
                       view: str = "name", limit: int = 50, offset: int = 0,
-                      today: _dt.date | None = None) -> dict:
+                      today: _dt.date | None = None,
+                      kind: str | None = None) -> dict:
         """One page of the People list (never SELF): `{entities, total}`.
 
         `q` narrows by name prefix (`search_entities`), `circle` to a group's
-        members (`circle_members`); `view` orders — `name` (people first, then
+        members (`circle_members`), `kind` to one entity kind (`entity_kind`,
+        migration 12 — "every thing I told you about" is this read); `view` orders — `name` (people first, then
         by name, ending in id: names are not unique and pages must not
         reshuffle mid-walk), `recent` (only people touched in the last
         RECENT_DAYS, latest first) or `overdue` (only people past their rhythm,
@@ -3376,6 +3425,8 @@ class Engine:
         Counts and last touch are read for the returned page only."""
         if view not in ENTITY_VIEWS:
             raise ValueError(f"view: one of {', '.join(ENTITY_VIEWS)}")
+        if kind is not None and kind not in KINDS:
+            raise ValueError(f"kind: one of {', '.join(KIND_ORDER)}")
         today = today or self.today_date()
         keep: set[int] | None = None
         if q is not None:
@@ -3385,14 +3436,15 @@ class Engine:
             keep = members if keep is None else keep & members
         extra: dict[int, dict] = {}
         if view == "name" and keep is None:
+            only, kargs = ("kind=?", (kind,)) if kind else ("kind != 'self'", ())
             total = self.con.execute(
-                "SELECT COUNT(*) FROM entity WHERE tenant_id=? AND kind != 'self'",
-                (self.tenant_id,)).fetchone()[0]
+                f"SELECT COUNT(*) FROM entity WHERE tenant_id=? AND {only}",
+                (self.tenant_id, *kargs)).fetchone()[0]
             page = self.con.execute(
                 "SELECT id, canonical_name, kind FROM entity "
-                "WHERE tenant_id=? AND kind != 'self' "
+                f"WHERE tenant_id=? AND {only} "
                 "ORDER BY kind='person' DESC, canonical_name, id LIMIT ? OFFSET ?",
-                (self.tenant_id, limit, offset)).fetchall()
+                (self.tenant_id, *kargs, limit, offset)).fetchall()
         else:
             if view == "name":
                 order = {i: () for i in keep}
@@ -3409,7 +3461,8 @@ class Engine:
                          for i, (days, every, _, _) in past.items()}
             if keep is not None:
                 order = {i: k for i, k in order.items() if i in keep}
-            rows = [r for r in self._people(order).values() if r["kind"] != "self"]
+            rows = [r for r in self._people(order).values() if r["kind"] != "self"
+                    and (kind is None or r["kind"] == kind)]
             rows.sort(key=lambda r: (*order[r["id"]], r["kind"] != "person",
                                      r["canonical_name"], r["id"]))
             total, page = len(rows), rows[offset:offset + limit]
@@ -3514,12 +3567,14 @@ class Engine:
         about = sorted((dict(r) for r in self.con.execute(
             "SELECT id AS fact_id, category, text FROM ("
             " SELECT f.id, f.category, f.text, ROW_NUMBER() OVER ("
-            "  PARTITION BY f.category ORDER BY f.id DESC) AS n FROM fact f"
+            "  PARTITION BY +f.category ORDER BY f.id DESC) AS n FROM fact f"
             " WHERE f.tenant_id=? AND f.entity_id=? AND f.status='active'"
             " AND f.is_loop=0 AND f.interaction IS NULL) WHERE n<=?",
             (tid, sid, PROFILE_ABOUT_CAP))),
             key=lambda r: (rank.get(r["category"], len(rank)), -r["fact_id"]))
-        # Unary + keeps a term out of index choice: without ANALYZE the planner
+        # Unary + keeps a term out of index choice (above: PARTITION BY a
+        # bare category sends the planner down fact_category — every active
+        # fact of the tenant — to skip sorting SELF's few). Without ANALYZE the planner
         # takes edge_tenant (every active edge of the tenant) over the edge's
         # own end — UNIQUE(entity_a, …) for SELF's edges, edge_target for
         # edges into SELF.

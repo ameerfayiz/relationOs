@@ -683,7 +683,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return {"intent": intent.kind, **_small_talk(eng, intent.text)}
         if intent.kind == intent_mod.QUESTION:
             return {"intent": intent.kind,
-                    **_synthesize(intent.text, caller)}
+                    **_synthesize(intent.text, caller, intent.listing)}
         if intent.kind == intent_mod.CORRECTION:
             kind, answer = _apply_correction(eng, intent.text, req)
         else:
@@ -944,18 +944,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "event_date": r["event_date"], "event_time": r["event_time"]}
             for r in rows]}
 
-    def _synthesize(q: str, caller: db.Identity) -> dict:
+    def _synthesize(q: str, caller: db.Identity, listing=None) -> dict:
         """Answer a question: DB reads under the lock, LLM call outside it,
         then the Q/A turn recorded under the lock again — the recorded turn
         is what lets the NEXT question ("how do you know?") inherit this
-        one's anchors instead of falling to whole-graph retrieval."""
+        one's anchors instead of falling to whole-graph retrieval. `listing`
+        = the WHAT axis the intent classifier read on /message."""
         if llm is None:
             raise HTTPException(
                 501, "synthesis needs llm.provider anthropic|groq in config.yaml")
         with lock:                       # detection + the vectors to rank
             eng = _require_tenant(caller)
             synth = Synthesizer(eng, llm)
-            plan = synth.plan(q)
+            plan = synth.plan(q, listing)
         synth.rank(plan)                 # embed + score: outside the lock
         with _relock(eng):               # context reads the DB
             prep = synth.prepare(q, plan)
@@ -1020,6 +1021,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             q: str | None = None,
             circle: SqlInt | None = None,
             view: str = "name",
+            kind: str | None = None,
             caller: db.Identity = CALLER,
     ):
         """One page of entities (`Engine.list_entities`). A 10k-entity graph
@@ -1028,15 +1030,17 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         a name-prefix search, `circle` a group's members, `view` the order:
         `name` (people first, by name — ending in id, because names are not
         unique and pages must not reshuffle mid-walk), `recent` (people you
-        talked to this year, latest first) or `overdue` (past their rhythm).
-        Each row carries its last touch, its distance precomputed."""
+        talked to this year, latest first) or `overdue` (past their rhythm);
+        `kind` keeps one entity kind (`thing`: what you told me about; 422 for
+        a kind there is not). Each row carries its last touch, its distance
+        precomputed."""
         limit = max(1, min(limit, ENTITIES_MAX_PAGE))
         offset = max(0, offset)
         with lock:
             eng = _require_tenant(caller)
             try:
                 page = eng.list_entities(q=q, circle=circle, view=view,
-                                         limit=limit, offset=offset)
+                                         limit=limit, offset=offset, kind=kind)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             except LookupError as exc:

@@ -3212,6 +3212,12 @@ def test_a_person_page_reads_their_facts_not_the_whole_graph():
     e.active_facts(arjun)
     e.ask("chess", entity_id=arjun)
     e.facts_in_window("2026-01-01", "2026-12-31", entity_ids=[arjun])
+    # a question naming TWO people: with 2+ ids the held-facts subquery used
+    # to take fact_tenant too (its status test was not a unary +)
+    meera = _pid(e, "Meera")
+    e.facts_in_window("2026-01-01", "2026-12-31", entity_ids=[arjun, meera])
+    from relation_os.answer import Synthesizer
+    Synthesizer(e, None)._same_moment("", [arjun, meera])
     e.con.set_trace_callback(None)
     walks = []
     for sql in traced:
@@ -3219,7 +3225,8 @@ def test_a_person_page_reads_their_facts_not_the_whole_graph():
             continue
         plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
         walks += [p for p in plan
-                  if p.endswith("USING INDEX fact_tenant (tenant_id=? AND status=?)")]
+                  if p.endswith("fact_tenant (tenant_id=? AND status=?)")
+                  or "edge_source_note" in p or "edge_tenant" in p]
     assert walks == []
     assert {r["text"] for r in e.active_facts(arjun)} == {"knee", "chess", "pens"}
 
@@ -3836,3 +3843,231 @@ def test_a_chip_reads_each_edge_from_the_right_side():
     e.ingest("org: Zohi; person: Doshak; edge: Doshak works_at Zohi")
     assert e.describe_entity(_pid(e, "Nisha"))["hint"] == "your child"
     assert e.describe_entity(_pid(e, "Zohi"))["hint"] == "Doshak works at"
+
+
+# ============ the list maker: "all my…", "how many…", "every thing I…" =========
+# A user who asks for SETS: every open to-do, all their health notes, every
+# book a friend recommended, how many of something. Retrieval returns the
+# eight facts most LIKE a question, so "what's still open?" saw eight of
+# twenty-five loops and the model, never told there were more, answered as if
+# that was all. The intent classifier now reads the set (`ListSelector`, the
+# WHAT axis), `Engine.facts_listed` / `list_entities(kind=)` read it by index,
+# and the context block says how many there are.
+
+class _ListModel:
+    """Both model calls of a /message question: the classifier answers the
+    canned intent JSON for each message (keyed by its text), synthesis
+    records its prompt."""
+
+    def __init__(self, intents):
+        self.intents, self.prompts = intents, []
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+        if prompt.startswith("Classify what the user wants"):
+            text = prompt.split('Message: "', 1)[1].split('"\n', 1)[0]
+            return self.intents[text]
+        self.prompts.append(prompt)
+        return "here you go"
+
+
+def _lister(tmp_path, monkeypatch, intents):
+    import relation_os.config as cfg_mod
+    import relation_os.llm as llm_mod
+    from relation_os.config import LLMConfig
+    from relation_os.extract import RuleExtractor
+    model = _ListModel(intents)
+    monkeypatch.setattr(llm_mod.LLMClient, "complete",
+                        lambda self, *a, **k: model.complete(*a, **k))
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
+    c = TestClient(create_app(Config(
+        db_path=str(tmp_path / "t.db"), server=ServerConfig(),
+        llm=LLMConfig(provider="groq", groq_api_key="x"))),
+        raise_server_exceptions=False)
+    return c, model
+
+
+_H7 = {"X-User-Id": "telegram:7"}
+
+
+def _ask(c, model, text):
+    r = c.post("/v1/message", json={"text": text}, headers=_H7)
+    assert r.status_code == 200, r.text
+    return r.json(), model.prompts[-1]
+
+
+def test_a_list_question_sees_the_whole_set_and_how_many_there_are(tmp_path,
+                                                                    monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what's still on my plate?":
+            '{"kind":"question","person":null,"list":{"open":true}}'})
+    for i in range(25):
+        c.post("/v1/notes", json={"text": f"person: Arjun; loop: errand number {i}"},
+               headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery; met:"},
+           headers=_H7)
+    body, prompt = _ask(c, model, "what's still on my plate?")
+    assert body["scope"]["listing"] == {"category": None, "kind": None,
+                                        "open": True}
+    assert "# listing — open loops: 20 of 25 shown, newest first (5 more not shown)" \
+        in prompt
+    listed = prompt.split("# listing", 1)[1].split("\n#", 1)[0]
+    assert all(f"errand number {i}" in listed for i in range(5, 25))
+    assert "knee surgery" not in listed and " met" not in listed  # not a loop, a touch
+
+
+def test_how_many_is_counted_for_the_model_and_a_short_set_says_all(tmp_path,
+                                                                   monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "how many health things did I tell you?":
+            '{"kind":"question","person":null,"list":{"category":"hea"}}',
+        "anything about my hobbies?":
+            '{"kind":"question","person":null,"list":{"category":"int"}}'})
+    c.post("/v1/notes", json={"text": "person: user; hea: migraine; hea: low iron"},
+           headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Meera; hea: asthma; wrk: architect"},
+           headers=_H7)
+    _, prompt = _ask(c, model, "how many health things did I tell you?")
+    assert "# listing — hea: all 3:" in prompt                 # "my" ≠ only mine
+    assert "asthma" in prompt.split("# listing", 1)[1]
+    _, prompt = _ask(c, model, "anything about my hobbies?")
+    assert "# listing — int: none recorded" in prompt          # never "you told me nothing"
+
+
+def test_every_thing_i_told_you_about_lists_things_with_whose_each_is(tmp_path,
+                                                                      monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what things have I told you about?":
+            '{"kind":"question","person":null,"list":{"kind":"thing"}}'})
+    for note in ("thing: car; edge: user owns car; evt: service due",
+                 "person: Arjun; thing: Deep Work; edge: Arjun recommended Deep Work",
+                 "thing: passport; pre: in the blue folder"):
+        c.post("/v1/notes", json={"text": note}, headers=_H7)
+    _, prompt = _ask(c, model, "what things have I told you about?")
+    listed = prompt.split("# listing — thing: all 3:", 1)[1].split("\n#", 1)[0]
+    assert "car | k:thing | yours" in listed
+    assert "Deep Work | k:thing | Arjun recommended" in listed
+    assert "passport | k:thing | in the blue folder" in listed
+    assert "Arjun | k:person" not in listed                    # people are not things
+    page = c.get("/v1/entities", params={"kind": "thing"}, headers=_H7).json()
+    assert page["total"] == 3 and {r["kind"] for r in page["entities"]} == {"thing"}
+    assert c.get("/v1/entities", params={"kind": "book"},
+                 headers=_H7).status_code == 422
+
+
+def test_a_list_about_a_named_person_is_theirs_only(tmp_path, monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what do I still owe Arjun?":
+            '{"kind":"question","person":null,"list":{"open":true}}'})
+    c.post("/v1/notes", json={"text": "person: Arjun; loop: return his drill"},
+           headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Meera; loop: send her the photos"},
+           headers=_H7)
+    _, prompt = _ask(c, model, "what do I still owe Arjun?")
+    listed = prompt.split("# listing — open loops: all 1:", 1)[1].split("\n#", 1)[0]
+    assert "return his drill" in listed and "photos" not in listed
+
+
+def test_a_model_that_garbles_the_selector_still_gets_an_answer(tmp_path,
+                                                                monkeypatch):
+    """A selector outside the vocabularies is dropped, never guessed at (a
+    wrong set reads as "you told me nothing") and never fails the question."""
+    c, model = _lister(tmp_path, monkeypatch, {
+        "all my health stuff":
+            '{"kind":"question","person":null,"list":{"category":"health"}}',
+        "every book":
+            '{"kind":"question","person":null,"list":"books"}',
+        "remember: Arjun loves kites":
+            '{"kind":"note","person":null,"list":{"open":true}}'})
+    c.post("/v1/notes", json={"text": "person: user; hea: migraine"}, headers=_H7)
+    body, prompt = _ask(c, model, "all my health stuff")
+    assert body["answer"] == "here you go" and body["scope"]["listing"] is None
+    assert "# listing" not in prompt
+    body, _ = _ask(c, model, "every book")
+    assert body["scope"]["listing"] is None
+    r = c.post("/v1/message", json={"text": "remember: Arjun loves kites"},
+               headers=_H7).json()
+    assert r["intent"] == "note"                              # a note lists nothing
+
+
+def test_a_follow_up_keeps_the_set_it_was_about(tmp_path, monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what's on my to-do list?":
+            '{"kind":"question","person":null,"list":{"open":true}}',
+        "which one is oldest?": '{"kind":"question","person":null,"list":null}'})
+    c.post("/v1/notes", json={"text": "person: Arjun; loop: return his drill"},
+           headers=_H7)
+    _ask(c, model, "what's on my to-do list?")
+    body, prompt = _ask(c, model, "which one is oldest?")
+    assert body["scope"]["inherited"] is True
+    assert body["scope"]["listing"]["open"] is True
+    assert "# listing — open loops: all 1:" in prompt
+
+
+def test_the_offline_grammar_reads_a_list_from_the_vocabularies():
+    from relation_os.extract import ListSelector
+    from relation_os.intent import RuleIntentClassifier
+    r = RuleIntentClassifier()
+    assert r.classify("list open hea").listing == ListSelector("hea", None, True)
+    assert r.classify("list things").listing == ListSelector(kind="thing")
+    assert r.classify("list my stuff").listing is None        # not a phrasebook
+    assert r.classify("who is Arjun").listing is None
+
+
+def test_list_reads_are_index_searches_and_two_people_do_not_cost_the_graph():
+    """Each selector seeks its own partial index; a per-person listing — and
+    every reader of facts held by TWO OR MORE people — seeks those people's
+    facts. With 2+ ids, `facts_held` used to walk `fact_tenant` (every active
+    fact of the tenant) for any question naming two people."""
+    from relation_os.extract import ListSelector as L
+    e = make_engine("7")
+    plans: list[str] = []
+
+    def trace(sql):
+        if sql.lstrip().startswith("SELECT"):
+            plans.append(" | ".join(r[3] for r in e.con.execute(
+                "EXPLAIN QUERY PLAN " + sql)))
+    e.con.set_trace_callback(trace)
+    for sel, ids in ((L("hea"), None), (L(open_loops=True), None),
+                     (L("hea", "thing"), None), (L("hea"), [1, 2, 3]),
+                     (L(open_loops=True), [1, 2])):
+        plans.clear()
+        e.facts_listed(sel, ids)
+        joined = " ".join(plans)
+        assert "SCAN" not in joined, (sel, joined)
+        assert "fact_tenant (" not in joined.replace(
+            "fact_tenant (tenant_id=? AND status=? AND rowid=?)", ""), (sel, joined)
+        assert ("fact_tenant_entity" if ids else
+                "fact_category" if sel.category else "fact_open") in joined
+    plans.clear()
+    e.list_entities(kind="thing")
+    assert all("entity_kind (tenant_id=? AND kind=?)" in p for p in plans), plans
+    e.con.set_trace_callback(None)
+
+
+def test_an_older_file_gains_the_list_indexes_and_keeps_every_row(tmp_path,
+                                                                 monkeypatch):
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v11.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest(
+        "person: Arjun; loop: return his drill; hea: knee surgery")
+    con.close()
+    monkeypatch.setattr(db, "MIGRATIONS",
+                        tuple(m for m in db.MIGRATIONS if m.version <= 11))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 11)
+    db.upgrade_file(path)
+    con = db.connect(path)
+    before = [tuple(r) for r in con.execute("SELECT * FROM fact ORDER BY id")]
+    con.close()
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    assert [tuple(r) for r in con.execute("SELECT * FROM fact ORDER BY id")] == before
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    e = Engine(con, RuleExtractor(), tids["7"])
+    rows, total = e.facts_listed(__import__(
+        "relation_os.extract", fromlist=["ListSelector"]).ListSelector(open_loops=True))
+    assert total == 1 and rows[0]["text"] == "return his drill"

@@ -706,6 +706,29 @@ def _v11_thing_kind(con: sqlite3.Connection) -> None:
                 "WHERE touch_every_days IS NOT NULL")
 
 
+def _v12_listing_indexes(con: sqlite3.Connection) -> None:
+    """A list question ("all my health notes", "my open to-dos", "every thing
+    I told you about") selects facts by category, by open loop, or by the kind
+    of entity they hang off (`Engine.facts_listed`). Each selector is an index
+    seek, newest first by the rowid every index ends in — never a walk over
+    the tenant's facts.
+
+    The fact indexes are PARTIAL, over what a list reads (active facts; active
+    loops): without ANALYZE the planner prefers the index with the most
+    equality columns, and a full `(tenant_id, is_loop, status)` index took the
+    card's per-person count and the corrector's per-person read away from
+    `fact_tenant_entity` — a walk over the tenant. A partial index can serve
+    only a query whose WHERE implies its condition, so it can take nothing
+    else's plan. Each still names its filtered columns: the planner counts
+    equality columns, and a bare `fact_open(tenant_id)` lost to
+    `fact_tenant(tenant_id, status)` — every active fact of the tenant."""
+    con.execute("CREATE INDEX fact_category ON fact(tenant_id, category) "
+                "WHERE status='active'")
+    con.execute("CREATE INDEX fact_open ON fact(tenant_id, is_loop, status) "
+                "WHERE is_loop=1 AND status='active'")
+    con.execute("CREATE INDEX entity_kind ON entity(tenant_id, kind)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -724,6 +747,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(9, "profile summary cache", _v9_profile_summary),
     Migration(10, "parked notes keep their extraction", _v10_parked_extraction),
     Migration(11, "things are entities", _v11_thing_kind, rebuilds=("entity",)),
+    Migration(12, "list selectors: category, open loop, kind", _v12_listing_indexes),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

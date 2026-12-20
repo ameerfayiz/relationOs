@@ -825,6 +825,52 @@ def find_window(text: str, today: _dt.date) -> DateWindow | None:
     return DateWindow(min(w.start for w in hits), max(w.end for w in hits))
 
 
+@dataclass(frozen=True)
+class ListSelector:
+    """WHAT a list question selects ("all my open to-dos", "every book I
+    mentioned", "how many health notes?") — the read path's third axis,
+    beside WHO (entity ids) and WHEN (`DateWindow`). Retrieval ranks the few
+    facts most like the question; a list question asks for a SET and its
+    size, which no ranking answers. Read by the intent classifier (the one
+    intent reader, invariant 9) and validated here against the vocabularies'
+    homes: a category from `CATEGORIES`, an entity kind from `KINDS`, and
+    `open_loops` for unfinished things. Facts are selected when a category or
+    `open_loops` is given (`Engine.facts_listed`), entities of a kind when
+    only the kind is (`Engine.list_entities(kind=)`)."""
+    category: str | None = None
+    kind: str | None = None
+    open_loops: bool = False
+
+    @staticmethod
+    def parse(obj) -> "ListSelector | None":
+        """A model's (or a stored scope's) selector dict -> ListSelector, or
+        None when it selects nothing. An unknown value is dropped, never
+        guessed at: a selector the vocabularies do not hold would select an
+        empty set and read as "you told me nothing"."""
+        if not isinstance(obj, dict):
+            return None
+        cat = str(obj.get("category") or "").strip().lower() or None
+        kind = str(obj.get("kind") or "").strip().lower() or None
+        sel = ListSelector(cat if cat in CATEGORIES else None,
+                           kind if kind in KINDS else None,
+                           obj.get("open") is True
+                           or obj.get("open_loops") is True)
+        return sel if (sel.category or sel.kind or sel.open_loops) else None
+
+    def selects_facts(self) -> bool:
+        return bool(self.category or self.open_loops)
+
+    def as_dict(self) -> dict:
+        return {"category": self.category, "kind": self.kind,
+                "open": self.open_loops}
+
+    def label(self) -> str:
+        """How a listing block names its set ("open loops · hea · thing")."""
+        return " · ".join(p for p in (
+            "open loops" if self.open_loops else None, self.category,
+            self.kind) if p)
+
+
 def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
                           tz=None) -> None:
     text = (transcript or "").lower()
