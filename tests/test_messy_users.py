@@ -3212,6 +3212,12 @@ def test_a_person_page_reads_their_facts_not_the_whole_graph():
     e.active_facts(arjun)
     e.ask("chess", entity_id=arjun)
     e.facts_in_window("2026-01-01", "2026-12-31", entity_ids=[arjun])
+    # a question naming TWO people: with 2+ ids the held-facts subquery used
+    # to take fact_tenant too (its status test was not a unary +)
+    meera = _pid(e, "Meera")
+    e.facts_in_window("2026-01-01", "2026-12-31", entity_ids=[arjun, meera])
+    from relation_os.answer import Synthesizer
+    Synthesizer(e, None)._same_moment("", [arjun, meera])
     e.con.set_trace_callback(None)
     walks = []
     for sql in traced:
@@ -3219,7 +3225,8 @@ def test_a_person_page_reads_their_facts_not_the_whole_graph():
             continue
         plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
         walks += [p for p in plan
-                  if p.endswith("USING INDEX fact_tenant (tenant_id=? AND status=?)")]
+                  if p.endswith("fact_tenant (tenant_id=? AND status=?)")
+                  or "edge_source_note" in p or "edge_tenant" in p]
     assert walks == []
     assert {r["text"] for r in e.active_facts(arjun)} == {"knee", "chess", "pens"}
 
@@ -3636,3 +3643,698 @@ def test_a_greeting_teaches_the_next_thing_worth_knowing(tmp_path, monkeypatch):
     assert "Meera" in later and "tell me about someone" not in later
     notes = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()["notes"]
     assert len(notes) == 1                                 # greetings stored nothing
+
+
+# ============ the second-brain keeper: things and their connections ===========
+# A user who tells the bot about their car, their passport, the books friends
+# recommend and the ideas they have — not only about people. Before migration
+# 11 a thing had no node: "car service due Saturday" was text under "you", so
+# nothing could link to the car, "/facts car" found nobody, and "Arjun
+# recommended Deep Work" had nowhere to point.
+
+def _thing_note(e, ext, text="note"):
+    e.extractor = _Fixed(lambda: ext)
+    return e.ingest(text)
+
+
+def _kinds(e):
+    return {r["canonical_name"]: r["kind"] for r in e.con.execute(
+        "SELECT canonical_name, kind FROM entity WHERE tenant_id=? "
+        "AND kind!='self'", (e.tenant_id,))}
+
+
+def _edges_named(e):
+    return sorted((r["a"], r["relation"], r["b"]) for r in e.con.execute(
+        "SELECT pa.canonical_name a, ed.relation, pb.canonical_name b "
+        "FROM edge ed JOIN entity pa ON pa.id=ed.entity_a "
+        "JOIN entity pb ON pb.id=ed.entity_b "
+        "WHERE ed.tenant_id=? AND ed.status='active'", (e.tenant_id,)))
+
+
+def test_an_older_file_upgrades_to_hold_things_and_keeps_every_row(tmp_path,
+                                                                   monkeypatch):
+    """Migration 11 rebuilds the entity table (SQLite cannot alter a CHECK):
+    a v10 file keeps every entity id, alias, fact, edge and rhythm, and then
+    accepts a thing — the same shape a fresh file has."""
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v10.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest(
+        "person: Arjun; alias: AJ; wrk: photographer; edge: Arjun friend user")
+    con.close()
+    v10 = tuple(m for m in db.MIGRATIONS if m.version <= 10)
+    monkeypatch.setattr(db, "MIGRATIONS", v10)
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 10)
+    db.upgrade_file(path)
+    con = db.connect(path)
+    con.execute("UPDATE entity SET touch_every_days=30, touch_every_since="
+                "'2026-01-01' WHERE canonical_name='Arjun'")
+    con.commit()
+    before = [tuple(r) for r in con.execute("SELECT * FROM entity ORDER BY id")]
+    rows = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("alias", "fact", "edge")}
+    con.close()
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    assert [tuple(r) for r in con.execute("SELECT * FROM entity ORDER BY id")
+            ] == before
+    assert {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in rows} == rows
+    assert list(con.execute("PRAGMA foreign_key_check")) == []
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    e = Engine(con, RuleExtractor(), tids["7"])
+    e.ingest("thing: car; evt: service due")
+    assert _kinds(e)["car"] == "thing"
+    assert e.cadence_of(_pid(e, "Arjun")) == 30
+
+
+def test_a_thing_is_a_node_its_facts_and_owner_hang_off():
+    e = make_engine("7")
+    e.ingest("thing: car; evt: service at the Maruti showroom @2026-12-26; "
+             "edge: user owns car")
+    e.ingest("thing: car; pre: needs new tyres")          # the same car, no ask
+    assert _kinds(e) == {"car": "thing"}
+    car = _pid(e, "car")
+    assert {f["text"] for f in e.active_facts(car)} == {
+        "service at the Maruti showroom", "needs new tyres"}
+    assert ("me", "owns", "car") in _edges_named(e)
+    assert e.describe_entity(car)["hint"] == "yours"       # never "your owns"
+
+
+def test_kinds_never_cross_match_and_a_name_lookup_finds_either():
+    """A thing named like a person stays two nodes; a lookup by name alone
+    asks between them — two exact holders in two kinds have no safe winner —
+    and one holder of any kind binds."""
+    e = make_engine("7")
+    e.ingest("person: Rust; wrk: plumber")
+    e.ingest("thing: Rust; int: want to learn it this year")
+    assert sorted(r[0] for r in e.con.execute(
+        "SELECT kind FROM entity WHERE canonical_name='Rust'")) == ["person", "thing"]
+    decision, _, ids = e.resolve_lookup("rust", None)
+    assert decision == e.ASK and len(ids) == 2
+    e.ingest("thing: Deep Work; int: on focus")
+    assert e.resolve_lookup("deep work", None)[:2] == (e.BIND, _pid(e, "Deep Work"))
+    assert e.resolve_lookup("deep work")[0] == e.NEW      # kind=person: nobody
+
+
+def test_an_undeclared_owned_or_made_thing_is_not_a_person():
+    """B16: the far end of owns/created never is a person — a model that
+    names the laptop only on the edge must not mint a person "laptop"; a
+    declared kind still wins ("Arjun owns a bakery" declared an org), and
+    "has" stays out of owns (kinship: "Arjun has a daughter")."""
+    from relation_os.extract import normalize_relation
+    e = make_engine("7")
+    _thing_note(e, Extraction(
+        entities=[EntityOut("Arjun", "person"), EntityOut("Crumbs", "org")],
+        edges=[EdgeOut("user", "owns", "laptop"), EdgeOut("Arjun", "owner", "Crumbs"),
+               EdgeOut("James Clear", "author", "Atomic Habits")]))
+    kinds = _kinds(e)
+    assert (kinds["laptop"], kinds["Crumbs"], kinds["Atomic Habits"]) == (
+        "thing", "org", "thing")
+    assert ("James Clear", "created", "Atomic Habits") in _edges_named(e)
+    assert normalize_relation("has") == "has"
+
+
+def test_a_recommendation_connects_a_friend_to_a_book(tmp_path, monkeypatch):
+    """"Arjun recommended Deep Work": the book is a node, the edge points from
+    the friend, and the book's own graph shows who it came from."""
+    c = _client(tmp_path)
+    h = {"X-User-Id": "telegram:7"}
+    _thing_note(c.app.state.make_engine("telegram:7"), Extraction(
+        entities=[EntityOut("Arjun", "person"), EntityOut("Deep Work", "thing")],
+        facts=[FactOut("Deep Work", "book on focus", "int")],
+        edges=[EdgeOut("Arjun", "suggested", "Deep Work")]),
+        "Arjun recommended Deep Work")
+    g = c.get("/v1/graph", params={"person": "deep work"}, headers=h).json()
+    assert {n["name"] for n in g["nodes"]} == {"Deep Work", "Arjun"}
+    assert [(x["relation"]) for x in g["edges"]] == ["recommended"]
+    book = c.get("/v1/facts", params={"person": "deep work"}, headers=h).json()
+    assert book["kind"] == "thing" and book["touchable"] is False
+    assert [f["text"] for f in book["facts"]] == ["book on focus"]
+
+
+def test_a_things_card_offers_no_touch_and_a_touch_on_it_is_refused(tmp_path,
+                                                                     monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "thing: passport; evt: expires @2027-03-15"))
+    from relation_os import telegram_bot as tb
+    raw = tb.Bot.route(bot, 70, _msg(2, "/facts passport"))
+    assert "expires" in _text(raw) and not getattr(raw, "buttons", None)
+    assert "conversation" not in _text(raw)
+    h = {"X-User-Id": "telegram:7"}
+    pid = c.get("/v1/facts", params={"person": "passport"}, headers=h
+                ).json()["entity_id"]
+    r = c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"}, headers=h)
+    assert r.status_code == 404 and "not someone you talk to" in r.json()["detail"]
+    assert "[thing]" in bot.route(70, _msg(3, "/entities"))
+
+
+def test_a_timed_errand_on_a_thing_is_no_meeting_push():
+    """The pre-meeting push is about meeting someone: "car service at 10:00"
+    is the note-taker's own errand, like their own appointment."""
+    e = _utc_engine()
+    e.ingest("thing: car; evt: service @2026-04-16 10:00")
+    e.ingest("person: Arjun; evt: coffee @2026-04-16 10:00")
+    got = _claim(e, _ts(2026, 4, 16, 9, 45))
+    assert [d["entity"] for d in got if d["reason"] == "meeting"] == ["Arjun"]
+
+
+def test_namesake_things_are_asked_about_with_whose_each_is():
+    """Two things called "car" (mine, Arjun's) are a namesake question like
+    two Arjuns, and each chip says whose it is."""
+    e = make_engine("7")
+    e.ingest("thing: car; edge: user owns car")
+    e.ingest("person: Arjun")
+    asked = e.defer_or_ingest("thing: another car; edge: Arjun owns car")
+    ref = asked["pending_reference"]                # "another" never binds silently
+    assert ref.kind == "thing" and [e.describe_entity(i)["hint"]
+                                    for i in ref.candidate_ids] == ["yours"]
+    e.select_reference(ref.id, None)                # "someone else": Arjun's car
+    cars = [r[0] for r in e.con.execute(
+        "SELECT id FROM entity WHERE canonical_name='car' ORDER BY id")]
+    assert len(cars) == 2
+    hints = {e.describe_entity(i)["hint"] for i in cars}
+    assert hints == {"yours", "Arjun owns"}
+
+
+def test_a_restore_keeps_things_and_the_prompt_teaches_them():
+    from relation_os.llm_extract import PROMPT
+    e = make_engine("7")
+    e.ingest("thing: car; edge: user owns car; evt: service due")
+    dump = e.export()
+    e2 = make_engine("8")
+    e2.import_graph(e2.prepare_import(dump))
+    assert _kinds(e2) == {"car": "thing"}
+    assert ("me", "owns", "car") in _edges_named(e2)
+    assert "kind: person | org | place | event | group | thing." in PROMPT
+    assert '("Arjun\'s car")' in PROMPT
+
+
+def test_a_chip_reads_each_edge_from_the_right_side():
+    """"you parent Nisha" makes Nisha your child, and from an org's side its
+    hint names who works there — never "your parent" / "works at Doshak"."""
+    e = make_engine("7")
+    e.ingest("person: Nisha; edge: user parent Nisha")
+    e.ingest("org: Zohi; person: Doshak; edge: Doshak works_at Zohi")
+    assert e.describe_entity(_pid(e, "Nisha"))["hint"] == "your child"
+    assert e.describe_entity(_pid(e, "Zohi"))["hint"] == "Doshak works at"
+
+
+# ============ the list maker: "all my…", "how many…", "every thing I…" =========
+# A user who asks for SETS: every open to-do, all their health notes, every
+# book a friend recommended, how many of something. Retrieval returns the
+# eight facts most LIKE a question, so "what's still open?" saw eight of
+# twenty-five loops and the model, never told there were more, answered as if
+# that was all. The intent classifier now reads the set (`ListSelector`, the
+# WHAT axis), `Engine.facts_listed` / `list_entities(kind=)` read it by index,
+# and the context block says how many there are.
+
+class _ListModel:
+    """Both model calls of a /message question: the classifier answers the
+    canned intent JSON for each message (keyed by its text), synthesis
+    records its prompt."""
+
+    def __init__(self, intents):
+        self.intents, self.prompts = intents, []
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+        if prompt.startswith("Classify what the user wants"):
+            text = prompt.split('Message: "', 1)[1].split('"\n', 1)[0]
+            return self.intents[text]
+        self.prompts.append(prompt)
+        return "here you go"
+
+
+def _lister(tmp_path, monkeypatch, intents):
+    import relation_os.config as cfg_mod
+    import relation_os.llm as llm_mod
+    from relation_os.config import LLMConfig
+    from relation_os.extract import RuleExtractor
+    model = _ListModel(intents)
+    monkeypatch.setattr(llm_mod.LLMClient, "complete",
+                        lambda self, *a, **k: model.complete(*a, **k))
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
+    c = TestClient(create_app(Config(
+        db_path=str(tmp_path / "t.db"), server=ServerConfig(),
+        llm=LLMConfig(provider="groq", groq_api_key="x"))),
+        raise_server_exceptions=False)
+    return c, model
+
+
+_H7 = {"X-User-Id": "telegram:7"}
+
+
+def _ask(c, model, text):
+    r = c.post("/v1/message", json={"text": text}, headers=_H7)
+    assert r.status_code == 200, r.text
+    return r.json(), model.prompts[-1]
+
+
+def test_a_list_question_sees_the_whole_set_and_how_many_there_are(tmp_path,
+                                                                    monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what's still on my plate?":
+            '{"kind":"question","person":null,"list":{"open":true}}'})
+    for i in range(25):
+        c.post("/v1/notes", json={"text": f"person: Arjun; loop: errand number {i}"},
+               headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery; met:"},
+           headers=_H7)
+    body, prompt = _ask(c, model, "what's still on my plate?")
+    assert body["scope"]["listing"] == {"category": None, "kind": None,
+                                        "open": True}
+    assert "# listing — open loops: 20 of 25 shown, newest first (5 more not shown)" \
+        in prompt
+    listed = prompt.split("# listing", 1)[1].split("\n#", 1)[0]
+    assert all(f"errand number {i}" in listed for i in range(5, 25))
+    assert "knee surgery" not in listed and " met" not in listed  # not a loop, a touch
+
+
+def test_how_many_is_counted_for_the_model_and_a_short_set_says_all(tmp_path,
+                                                                   monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "how many health things did I tell you?":
+            '{"kind":"question","person":null,"list":{"category":"hea"}}',
+        "anything about my hobbies?":
+            '{"kind":"question","person":null,"list":{"category":"int"}}'})
+    c.post("/v1/notes", json={"text": "person: user; hea: migraine; hea: low iron"},
+           headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Meera; hea: asthma; wrk: architect"},
+           headers=_H7)
+    _, prompt = _ask(c, model, "how many health things did I tell you?")
+    assert "# listing — hea: all 3:" in prompt                 # "my" ≠ only mine
+    assert "asthma" in prompt.split("# listing", 1)[1]
+    _, prompt = _ask(c, model, "anything about my hobbies?")
+    assert "# listing — int: none recorded" in prompt          # never "you told me nothing"
+
+
+def test_every_thing_i_told_you_about_lists_things_with_whose_each_is(tmp_path,
+                                                                      monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what things have I told you about?":
+            '{"kind":"question","person":null,"list":{"kind":"thing"}}'})
+    for note in ("thing: car; edge: user owns car; evt: service due",
+                 "person: Arjun; thing: Deep Work; edge: Arjun recommended Deep Work",
+                 "thing: passport; pre: in the blue folder"):
+        c.post("/v1/notes", json={"text": note}, headers=_H7)
+    _, prompt = _ask(c, model, "what things have I told you about?")
+    listed = prompt.split("# listing — thing: all 3:", 1)[1].split("\n#", 1)[0]
+    assert "car | k:thing | yours" in listed
+    assert "Deep Work | k:thing | Arjun recommended" in listed
+    assert "passport | k:thing | in the blue folder" in listed
+    assert "Arjun | k:person" not in listed                    # people are not things
+    page = c.get("/v1/entities", params={"kind": "thing"}, headers=_H7).json()
+    assert page["total"] == 3 and {r["kind"] for r in page["entities"]} == {"thing"}
+    assert c.get("/v1/entities", params={"kind": "book"},
+                 headers=_H7).status_code == 422
+
+
+def test_a_list_about_a_named_person_is_theirs_only(tmp_path, monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what do I still owe Arjun?":
+            '{"kind":"question","person":null,"list":{"open":true}}'})
+    c.post("/v1/notes", json={"text": "person: Arjun; loop: return his drill"},
+           headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Meera; loop: send her the photos"},
+           headers=_H7)
+    _, prompt = _ask(c, model, "what do I still owe Arjun?")
+    listed = prompt.split("# listing — open loops: all 1:", 1)[1].split("\n#", 1)[0]
+    assert "return his drill" in listed and "photos" not in listed
+
+
+def test_a_model_that_garbles_the_selector_still_gets_an_answer(tmp_path,
+                                                                monkeypatch):
+    """A selector outside the vocabularies is dropped, never guessed at (a
+    wrong set reads as "you told me nothing") and never fails the question."""
+    c, model = _lister(tmp_path, monkeypatch, {
+        "all my health stuff":
+            '{"kind":"question","person":null,"list":{"category":"health"}}',
+        "every book":
+            '{"kind":"question","person":null,"list":"books"}',
+        "remember: Arjun loves kites":
+            '{"kind":"note","person":null,"list":{"open":true}}'})
+    c.post("/v1/notes", json={"text": "person: user; hea: migraine"}, headers=_H7)
+    body, prompt = _ask(c, model, "all my health stuff")
+    assert body["answer"] == "here you go" and body["scope"]["listing"] is None
+    assert "# listing" not in prompt
+    body, _ = _ask(c, model, "every book")
+    assert body["scope"]["listing"] is None
+    r = c.post("/v1/message", json={"text": "remember: Arjun loves kites"},
+               headers=_H7).json()
+    assert r["intent"] == "note"                              # a note lists nothing
+
+
+def test_a_follow_up_keeps_the_set_it_was_about(tmp_path, monkeypatch):
+    c, model = _lister(tmp_path, monkeypatch, {
+        "what's on my to-do list?":
+            '{"kind":"question","person":null,"list":{"open":true}}',
+        "which one is oldest?": '{"kind":"question","person":null,"list":null}'})
+    c.post("/v1/notes", json={"text": "person: Arjun; loop: return his drill"},
+           headers=_H7)
+    _ask(c, model, "what's on my to-do list?")
+    body, prompt = _ask(c, model, "which one is oldest?")
+    assert body["scope"]["inherited"] is True
+    assert body["scope"]["listing"]["open"] is True
+    assert "# listing — open loops: all 1:" in prompt
+
+
+def test_the_offline_grammar_reads_a_list_from_the_vocabularies():
+    from relation_os.extract import ListSelector
+    from relation_os.intent import RuleIntentClassifier
+    r = RuleIntentClassifier()
+    assert r.classify("list open hea").listing == ListSelector("hea", None, True)
+    assert r.classify("list things").listing == ListSelector(kind="thing")
+    assert r.classify("list my stuff").listing is None        # not a phrasebook
+    assert r.classify("who is Arjun").listing is None
+
+
+def test_list_reads_are_index_searches_and_two_people_do_not_cost_the_graph():
+    """Each selector seeks its own partial index; a per-person listing — and
+    every reader of facts held by TWO OR MORE people — seeks those people's
+    facts. With 2+ ids, `facts_held` used to walk `fact_tenant` (every active
+    fact of the tenant) for any question naming two people."""
+    from relation_os.extract import ListSelector as L
+    e = make_engine("7")
+    plans: list[str] = []
+
+    def trace(sql):
+        if sql.lstrip().startswith("SELECT"):
+            plans.append(" | ".join(r[3] for r in e.con.execute(
+                "EXPLAIN QUERY PLAN " + sql)))
+    e.con.set_trace_callback(trace)
+    for sel, ids in ((L("hea"), None), (L(open_loops=True), None),
+                     (L("hea", "thing"), None), (L("hea"), [1, 2, 3]),
+                     (L(open_loops=True), [1, 2])):
+        plans.clear()
+        e.facts_listed(sel, ids)
+        joined = " ".join(plans)
+        assert "SCAN" not in joined, (sel, joined)
+        assert "fact_tenant (" not in joined.replace(
+            "fact_tenant (tenant_id=? AND status=? AND rowid=?)", ""), (sel, joined)
+        assert ("fact_tenant_entity" if ids else
+                "fact_category" if sel.category else "fact_open") in joined
+    plans.clear()
+    e.list_entities(kind="thing")
+    assert all("entity_kind (tenant_id=? AND kind=?)" in p for p in plans), plans
+    e.con.set_trace_callback(None)
+
+
+def test_an_older_file_gains_the_list_indexes_and_keeps_every_row(tmp_path,
+                                                                 monkeypatch):
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v11.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest(
+        "person: Arjun; loop: return his drill; hea: knee surgery")
+    con.close()
+    monkeypatch.setattr(db, "MIGRATIONS",
+                        tuple(m for m in db.MIGRATIONS if m.version <= 11))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 11)
+    db.upgrade_file(path)
+    con = db.connect(path)
+    before = [tuple(r) for r in con.execute("SELECT * FROM fact ORDER BY id")]
+    con.close()
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    assert [tuple(r) for r in con.execute("SELECT * FROM fact ORDER BY id")] == before
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    e = Engine(con, RuleExtractor(), tids["7"])
+    rows, total = e.facts_listed(__import__(
+        "relation_os.extract", fromlist=["ListSelector"]).ListSelector(open_loops=True))
+    assert total == 1 and rows[0]["text"] == "return his drill"
+
+
+# ============ the teacher: every answer about who-is-who is kept ===============
+# er_log held every candidate a name was scored against — never whether it was
+# the one meant, so the "training set" of invariant 7 had no labels and the ER
+# constants could only ever be hand-tuned. A user tells us three ways: tapping
+# "which Arjun?", merging two entities, splitting a note off the wrong one.
+# Each answer now labels the pass it settles (er_log.note_id/outcome, v13).
+
+def _er_rows(e, note_id=None):
+    sql = ("SELECT lower(mention) m, candidate_entity c, decision, note_id, "
+           "outcome FROM er_log WHERE tenant_id=?")
+    args: tuple = (e.tenant_id,)
+    if note_id is not None:
+        sql += " AND note_id=?"
+        args += (note_id,)
+    return [dict(r) for r in e.con.execute(sql + " ORDER BY id", args)]
+
+
+def _two_arjuns(e):
+    """Two people called Arjun, made the way a user makes them: "met another
+    Arjun" asks, and "someone else" creates the namesake."""
+    e.ingest("person: Arjun; wrk: photographer")
+    res = e.defer_or_ingest("person: another Arjun; wrk: surgeon")
+    e.select_reference(res["pending_reference"].id, None)
+    return [r[0] for r in e.con.execute(
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name='Arjun' "
+        "ORDER BY id", (e.tenant_id,))]
+
+
+def test_picking_which_arjun_labels_the_question_that_was_asked():
+    e = make_engine("7")
+    photographer, surgeon = _two_arjuns(e)[:2]
+    res = e.defer_or_ingest("person: Arjun; int: kites")
+    ref, note = res["pending_reference"], res["note_id"]
+    asked = _er_rows(e, note)
+    assert {r["c"] for r in asked} >= {photographer, surgeon}    # the pass is the note's
+    assert all(r["outcome"] is None for r in asked)              # nobody answered yet
+    e.select_reference(ref.id, surgeon)
+    by = {r["c"]: r["outcome"] for r in _er_rows(e, note) if r["m"] == "arjun"}
+    assert by[surgeon] == "same" and by[photographer] == "different"
+
+
+def test_someone_else_says_no_candidate_was_meant():
+    e = make_engine("7")
+    _two_arjuns(e)
+    res = e.defer_or_ingest("person: Arjun; int: kites")
+    e.select_reference(res["pending_reference"].id, None)
+    rows = [r for r in _er_rows(e, res["note_id"]) if r["m"] == "arjun"]
+    assert rows and {r["outcome"] for r in rows} == {"different"}
+
+
+def test_a_merge_says_the_name_was_the_target_after_all():
+    e = make_engine("7")
+    e.ingest("person: Arjun Rao; wrk: photographer at Zoho")
+    target = _pid(e, "Arjun Rao")
+    [pc] = e.ingest("person: Arjun; int: kites", auto_confirm=False)  # CLI: write now
+    note = _er_rows(e)[-1]["note_id"]
+    assert note is not None
+    e.merge_entity(pc.dup_id, target)
+    [row] = [r for r in _er_rows(e, note) if r["c"] == target]
+    assert row["outcome"] == "same"
+
+
+def test_a_split_says_the_silent_bind_was_wrong_and_names_the_right_one():
+    e = make_engine("7")
+    e.ingest("person: Sahal; wrk: photographer")
+    e.ingest("person: Shahal; wrk: trainer")
+    sahal, shahal = _pid(e, "Sahal"), _pid(e, "Shahal")
+    e.ingest("person: Sahal; hea: twisted ankle at the gym")      # bound silently
+    fid = e.con.execute("SELECT id, source_note_id FROM fact WHERE text LIKE "
+                        "'twisted%'").fetchone()
+    rows = _er_rows(e, fid["source_note_id"])
+    assert rows and all(r["outcome"] is None for r in rows)      # unconfirmed ≠ right
+    e.split_fact(fid["id"], target_id=shahal)                    # "it was Shahal"
+    by = {r["c"]: r["outcome"] for r in _er_rows(e, fid["source_note_id"])}
+    assert by == {sahal: "different", shahal: "same"}
+
+
+def test_a_lookup_and_an_import_are_never_labelled_and_erasure_takes_the_labels(
+        tmp_path):
+    c = _client(tmp_path)
+    h = {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: photographer"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun Rao; wrk: surgeon"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: kites"}, headers=h).json()
+    c.get("/v1/facts", params={"person": "Arjun"}, headers=h)    # a read scores too
+    if r.get("pending_references"):
+        ref = r["pending_references"][0]
+        c.post(f"/v1/references/{ref['id']}/select",
+               json={"candidate_id": ref["candidates"][0]["id"]}, headers=h)
+    e = c.app.state.make_engine("telegram:7")
+    rows = _er_rows(e)
+    assert all(r["outcome"] is None for r in rows if r["note_id"] is None)
+    assert any(r["note_id"] is None for r in rows)               # the lookup's pass
+    from relation_os.server import CLEAR_CONFIRM
+    out = c.post("/v1/clear", json={"confirm": CLEAR_CONFIRM, "scope": "account"},
+                 headers=h)
+    assert out.status_code == 200, out.text
+    assert e.con.execute("SELECT COUNT(*) FROM er_log").fetchone()[0] == 0
+
+
+def test_labelling_reads_by_index_never_the_tenant():
+    e = make_engine("7")
+    photographer, surgeon = _two_arjuns(e)[:2]
+    res = e.defer_or_ingest("person: Arjun; int: kites")
+    plans: list[str] = []
+
+    def trace(sql):
+        if sql.lstrip().upper().startswith(("SELECT", "UPDATE")):
+            plans.append(" | ".join(r[3] for r in e.con.execute(
+                "EXPLAIN QUERY PLAN " + sql)))
+    e.con.set_trace_callback(trace)
+    e._record_er_outcome([res["note_id"]], [surgeon], mentions=["Arjun"])
+    e._notes_about(photographer)
+    e._stamp_er_log(res["note_id"], 0)
+    e.con.set_trace_callback(None)
+    joined = " ".join(plans)
+    assert "SCAN" not in joined and "er_log_tenant" not in joined, joined
+    assert "er_log_note" in joined
+
+
+def test_an_older_file_gains_er_outcomes_and_keeps_its_scoring_rows(tmp_path,
+                                                                    monkeypatch):
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v12.db")
+    con, tids = v1_database(path, users=("7",))
+    v1 = V1Engine(con, RuleExtractor(), tids["7"])
+    v1.ingest("person: Arjun Rao; wrk: photographer")
+    v1.ingest("person: Arjun; int: kites")
+    con.close()
+    monkeypatch.setattr(db, "MIGRATIONS",
+                        tuple(m for m in db.MIGRATIONS if m.version <= 12))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 12)
+    db.upgrade_file(path)
+    con = db.connect(path)
+    before = [tuple(r) for r in con.execute("SELECT * FROM er_log ORDER BY id")]
+    assert before
+    con.close()
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    after = [tuple(r) for r in con.execute(
+        "SELECT * FROM er_log ORDER BY id")]
+    assert [a[:len(before[0])] for a in after] == before         # rows kept
+    assert {a[len(before[0]):] for a in after} == {(None, None, None)}
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    assert list(con.execute("PRAGMA foreign_key_check")) == []
+
+
+# ============ the operator: pooled calibration, numbers only ===================
+# The person running a hosted deployment asks "can matching learn from what my
+# users answered?" — without any one user's names leaving their graph, without
+# a handful of users speaking for everyone, and without anything changing
+# until a human reviews it.
+
+def _labelled_deployment(n_tenants, rows_each, w=(1.6, 1.0, -0.4), seed=7,
+                         mention="Zxqv Secretname"):
+    """A deployment whose users answered `rows_each` questions each, the
+    answers drawn from a known P(same) = sigmoid(w·(bits, s_ctx, 1))."""
+    import math
+    import random
+    from relation_os import db
+    rng = random.Random(seed)
+    con = db.connect(":memory:")
+    for t in range(n_tenants):
+        tid = db.ensure_tenant(con, db.Identity("telegram", str(1000 + t)))
+        for _ in range(rows_each):
+            bits, ctx = rng.uniform(-4, 5), rng.uniform(0, 1)
+            p = 1 / (1 + math.exp(-(w[0] * bits + w[1] * ctx + w[2])))
+            con.execute(
+                "INSERT INTO er_log(tenant_id, mention, candidate_entity, p, "
+                "decision, bits, s_ctx, outcome, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,0)",
+                (tid, mention, 1, p, "confirm", bits, ctx,
+                 "same" if rng.random() < p else "different"))
+    con.commit()
+    return con
+
+
+def test_a_proposal_needs_twenty_users_and_says_why_not():
+    from relation_os import calibrate
+    con = _labelled_deployment(19, 80)
+    r = calibrate.propose_er_weights(con)
+    assert r["proposal"] is None and r["tenants"] == 19
+    assert "at least 20 users (have 19)" in calibrate.er_report(con)
+
+
+def test_pooled_answers_recover_the_weights_that_produced_them():
+    from relation_os import calibrate
+    con = _labelled_deployment(25, 80)
+    r = calibrate.propose_er_weights(con)
+    p = r["proposal"]
+    assert abs(p["W_BITS"] - 1.6) < 0.3 and abs(p["BIAS"] + 0.4) < 0.5
+    assert r["proposed"]["log_loss"] <= r["current"]["log_loss"]
+    text = calibrate.er_report(con)
+    assert "proposed W_BITS=" in text and "nothing was written" in text
+
+
+def test_one_heavy_user_cannot_outvote_everyone_and_no_name_is_read():
+    from relation_os import calibrate
+    con = _labelled_deployment(24, 40)
+    heavy = _labelled_deployment(1, 3000, w=(-2.0, 0.0, 0.0), seed=9)
+    tid = con.execute("INSERT INTO tenant(created_at) VALUES(0)").lastrowid
+    con.executemany(
+        "INSERT INTO er_log(tenant_id, mention, candidate_entity, p, decision, "
+        "bits, s_ctx, outcome, created_at) VALUES(?,?,?,?,?,?,?,?,0)",
+        [(tid, *r) for r in heavy.execute(
+            "SELECT mention, candidate_entity, p, decision, bits, s_ctx, outcome "
+            "FROM er_log")])
+    con.commit()
+    samples, tenants = calibrate.labelled_samples(con)
+    assert tenants == 25
+    assert len(samples) == 24 * 40 + calibrate.MAX_ROWS_PER_TENANT
+    read: list[str] = []
+    con.set_trace_callback(read.append)
+    before = con.total_changes
+    report = calibrate.er_report(con)
+    con.set_trace_callback(None)
+    assert con.total_changes == before                      # never writes
+    assert not any("mention" in sql for sql in read)        # never reads a name
+    assert "Zxqv" not in report and "Secretname" not in report
+    assert calibrate.propose_er_weights(con)["proposal"]["W_BITS"] > 0
+
+
+def test_answers_that_ignore_the_name_get_no_proposal():
+    from relation_os import calibrate
+    con = _labelled_deployment(25, 80, w=(-1.0, 0.5, 0.0))
+    r = calibrate.propose_er_weights(con)
+    assert r["proposal"] is None and "W_BITS" in r["reason"]
+
+
+def test_calibrate_reads_a_real_deployment_and_touches_nothing(tmp_path,
+                                                              capsys):
+    """Twenty users each answer one "which Arjun?" — the labels pool across
+    the deployment; the command opens the file read-only and leaves it
+    byte-identical, and a missing file is reported, never created."""
+    import hashlib
+    from relation_os import calibrate, db
+    from relation_os.extract import RuleExtractor
+    path = tmp_path / "graph.db"
+    con = db.connect(str(path))
+    for t in range(20):
+        e = Engine(con, RuleExtractor(),
+                   db.ensure_tenant(con, db.Identity("telegram", str(500 + t))))
+        _two_arjuns(e)
+        res = e.defer_or_ingest("person: Arjun; int: kites")
+        e.select_reference(res["pending_reference"].id,
+                           res["pending_reference"].candidate_ids[0])
+    con.commit()
+    samples, tenants = calibrate.labelled_samples(con)
+    assert tenants == 20 and {s[2] for s in samples} == {0, 1}
+    con.close()
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"db:\n  path: {path}\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert calibrate.main(["--config", str(cfg)]) == 0
+    out = capsys.readouterr().out
+    assert "from 20 user(s)" in out
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    cfg.write_text(f"db:\n  path: {tmp_path / 'nope.db'}\n")
+    calibrate.main(["--config", str(cfg)])
+    assert "no database" in capsys.readouterr().out
+    assert not (tmp_path / "nope.db").exists()

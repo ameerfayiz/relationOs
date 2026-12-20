@@ -19,8 +19,9 @@ import re
 from dataclasses import dataclass
 
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
-from .engine import SEM_TOP_K, Engine
-from .extract import RELATIONS, DateWindow, date_label, find_window, mentions_self
+from .engine import LIST_TOP_K, SEM_TOP_K, Engine
+from .extract import (RELATIONS, DateWindow, ListSelector, date_label, find_window,
+                      mentions_self)
 from .llm import LLMClient, clean_json
 
 PROMPT = """You are relationOs: a private memory of facts they \
@@ -37,7 +38,7 @@ event's calendar day with its weekday, precomputed] \
 follow-up]; categories: fam=family wrk=work hea=health int=interest \
 pre=preference evt=event. A fact may end in "| shared with:P<id>(name)" \
 to name other participants in the same claim/event; it belongs equally to \
-those participants. k:org/place/event/group = the entity's kind when \
+those participants. k:org/place/event/group/thing = the entity's kind when \
 not a person. l:<channel> <when> on a P line = the last time the user was \
 in touch with them (precomputed) — answer "when did I last talk to/see X" \
 from it. E lines are relationships, read left to right ("A parent B" = \
@@ -181,7 +182,8 @@ class QueryScope:
 
     A question addresses orthogonal axes: WHO (resolved entity ids, never
     names — invariant 12), WHEN (a DateWindow from the shared calendar,
-    never model arithmetic — invariant 11), and the structural flags that
+    never model arithmetic — invariant 11), WHAT (a ListSelector the intent
+    classifier read — "all my open to-dos"), and the structural flags that
     stay derivable from the text. Before this existed, "is it a follow-up?"
     was answered by what the question LACKED (no names, no self-word), so
     "Anything coming up next month?" — which resolves a window and nothing
@@ -195,10 +197,12 @@ class QueryScope:
     entities: tuple[tuple[int, str], ...] = ()
     window: DateWindow | None = None
     inherited: bool = False
+    listing: ListSelector | None = None
 
     def as_dict(self) -> dict:
         return {"entities": [[pid, nm] for pid, nm in self.entities],
                 "window": list(self.window) if self.window else None,
+                "listing": self.listing.as_dict() if self.listing else None,
                 "inherited": self.inherited}
 
     def to_json(self) -> str:
@@ -214,7 +218,8 @@ class QueryScope:
             ents = tuple((int(p), str(n)) for p, n in (d.get("entities") or []))
             w = d.get("window")
             return QueryScope(
-                ents, DateWindow(str(w[0]), str(w[1])) if w else None)
+                ents, DateWindow(str(w[0]), str(w[1])) if w else None,
+                listing=ListSelector.parse(d.get("listing")))
         except Exception:                                      # noqa: BLE001
             return None
 
@@ -249,13 +254,16 @@ class QueryPlan:
     inherited: bool
     vectors: object = None            # embed.Vectors, released once ranked
     nearest: list[int] | None = None
+    listing: ListSelector | None = None
 
 
-def _self_only(question: str, people, window) -> bool:
+def _self_only(question: str, people, window, listing=None) -> bool:
     """Does content retrieval search only the note-taker's own facts? The one
-    rule `context` branches on and `plan` scopes the vectors by."""
-    return (not people and window is None and mentions_self(question)
-            and not _is_graph_question(question))
+    rule `context` branches on and `plan` scopes the vectors by. A listing
+    is an axis like the others: "list my open to-dos" says "my" and means
+    every open loop, not SELF's."""
+    return (not people and window is None and listing is None
+            and mentions_self(question) and not _is_graph_question(question))
 
 
 def _render_history(turns) -> str:
@@ -361,14 +369,20 @@ class Synthesizer:
                 f"AND status='active' AND source_note_id IS NOT NULL",
                 (tid, *args))
         }
+        # Each end on its own index, as traversal reads (`Engine._expand`):
+        # the one-query OR form planned as a walk over every edge of the tenant
+        # that has a source note. UNION ALL — a UNION's merge wants
+        # source_note_id order and buys it with that same walk; the set dedupes.
         note_ids |= {
             r["source_note_id"]
             for r in self.eng.con.execute(
-                f"SELECT source_note_id FROM edge "
-                f"WHERE tenant_id=? AND status='active' "
-                f"AND source_note_id IS NOT NULL "
-                f"AND (entity_a IN ({ph}) OR entity_b IN ({ph}))",
-                (tid, *pids, *pids))
+                f"SELECT source_note_id FROM edge WHERE +tenant_id=? "
+                f"AND entity_a IN ({ph}) AND +status='active' "
+                f"AND +source_note_id IS NOT NULL UNION ALL "
+                f"SELECT source_note_id FROM edge WHERE tenant_id=? "
+                f"AND entity_b IN ({ph}) AND +status='active' "
+                f"AND +source_note_id IS NOT NULL",
+                (tid, *pids, tid, *pids))
         }
         if not note_ids:
             return ""
@@ -377,7 +391,9 @@ class Synthesizer:
             f"SELECT DISTINCT f.id, f.category, f.text, f.event_date, "
             f"f.event_time, f.created_at, p.canonical_name FROM fact f "
             f"JOIN entity p ON p.id = f.entity_id "
-            f"WHERE f.tenant_id=? AND f.status='active' "
+            # +status: the seek is the notes (fact_source_note); a bare status
+            # made the planner walk every active fact of the tenant instead
+            f"WHERE f.tenant_id=? AND +f.status='active' "
             f"AND f.source_note_id IN ({nh}) "
             f"AND f.entity_id NOT IN ({ph}) "
             f"LIMIT 10",
@@ -471,6 +487,41 @@ class Synthesizer:
                          + "\n".join(saved))
         return "".join(parts)
 
+    def _list_lines(self, listing: ListSelector, pids: list[int],
+                    already: str) -> str:
+        """The set a list question selects (the WHAT axis), under a header
+        that carries its size — "12 of 34 shown" — so "how many?" is copied,
+        never tallied from a capped block, and a partial list never reads as
+        the whole. Facts when the selector names a category or open loops
+        (`Engine.facts_listed`, ∩ the people the question names); entities of
+        a kind otherwise (`Engine.list_entities(kind=)`), each with its one
+        distinguishing hint ("Deep Work — Arjun recommended"). With people
+        named, a bare kind is their neighborhood's, which the E lines already
+        carry, so it lists nothing more. Composes with a date window as two
+        labelled blocks, the window block's own rule."""
+        if listing.selects_facts():
+            rows, total = self.eng.facts_listed(listing, pids or None,
+                                                limit=LIST_TOP_K)
+            lines = [_fact_line(self.eng, r) + event_suffix(r)
+                     + shared_participants_suffix(self.eng, r["id"])
+                     + (" !loop" if r["is_loop"] else "") for r in rows]
+        elif not pids:
+            page = self.eng.list_entities(kind=listing.kind, limit=LIST_TOP_K)
+            total = page["total"]
+            lines = []
+            for e in page["entities"]:
+                hint = self.eng.describe_entity(e["id"])["hint"]
+                lines.append(f"P{e['id']} {e['canonical_name']} | k:{e['kind']}"
+                             + (f" | {hint}" if hint else ""))
+        else:
+            return ""
+        shown = len(lines)
+        head = (f"\n# listing — {listing.label()}: all {total}" if shown == total
+                else f"\n# listing — {listing.label()}: {shown} of {total} "
+                     f"shown, newest first ({total - shown} more not shown)")
+        return (head + ":\n" + "\n".join(lines)) if lines else (
+            f"\n# listing — {listing.label()}: none recorded")
+
     def _augment(self, question: str, already: str,
                  nearest: list[int] | None = None) -> str:
         """Content-RRF safety net for a person/place-anchored context (ARCH-4):
@@ -494,12 +545,13 @@ class Synthesizer:
 
     def context(self, question: str, people: list[tuple[int, str]],
                 window: DateWindow | None = None,
-                nearest: list[int] | None = None) -> str:
+                nearest: list[int] | None = None,
+                listing: ListSelector | None = None) -> str:
         """Assemble context from the resolved axes. Axes COMPOSE (AND), they
         never compete: 'what's coming up for Arjun next month' is Arjun's
         slice ∩ the window, which the old people-else-window-else-global
         branching could not even represent."""
-        if people or window:
+        if people or window or listing:
             pids = [pid for pid, _ in people]
             ctx = ""
             if people:
@@ -511,6 +563,8 @@ class Synthesizer:
                        + self._same_moment(slices, pids))
             if window:
                 ctx += self._window_lines(window, pids, ctx)
+            if listing:
+                ctx += self._list_lines(listing, pids, ctx)
             out = (ctx + self._augment(question, ctx, nearest)).lstrip("\n")
             return out or "(no matching facts)"
         if _self_only(question, people, window):
@@ -543,15 +597,17 @@ class Synthesizer:
         return "\n".join(dict.fromkeys(lines)) or "(no matching facts)"
 
     # ---- the synthesis call ----
-    def plan(self, question: str) -> QueryPlan:
+    def plan(self, question: str,
+             listing: ListSelector | None = None) -> QueryPlan:
         """Resolve the question to its axes and read what retrieval will rank
-        — DB reads only, under the lock (see `prepare`)."""
+        — DB reads only, under the lock (see `prepare`). `listing` is the
+        WHAT axis the intent classifier read; it is not re-derived here."""
         people = self.detect_people(question)
         window = find_window(question, self.eng.today_date())
         turns = self.eng.recent_turns(limit=MAX_TURNS, max_age_s=TURN_TTL_S)
         retrieval_q = question
         inherited = False
-        if turns and not people and window is None \
+        if turns and not people and window is None and listing is None \
                 and not mentions_self(question):
             last = turns[-1]
             stored = QueryScope.parse(last["scope"]) if last["scope"] else None
@@ -562,12 +618,15 @@ class Synthesizer:
                     f"{last['question']} {last['answer']}")
             if stored and stored.window:
                 window = stored.window
+            if stored and stored.listing:
+                listing = stored.listing
             # fallback query expansion for content retrieval
             retrieval_q = f"{last['question']} {last['answer']} {question}"
-            inherited = bool(people or window)
-        own = _self_only(retrieval_q, people, window)
+            inherited = bool(people or window or listing)
+        own = _self_only(retrieval_q, people, window, listing)
         return QueryPlan(question, people, window, turns, retrieval_q, inherited,
-                         self.eng.vectors(self.eng.self_id if own else None))
+                         self.eng.vectors(self.eng.self_id if own else None),
+                         listing=listing)
 
     def rank(self, plan: QueryPlan) -> QueryPlan:
         """Embed the retrieval text and rank the plan's vectors — NO DB access,
@@ -577,8 +636,8 @@ class Synthesizer:
         plan.vectors = None
         return plan
 
-    def prepare(self, question: str,
-                plan: QueryPlan | None = None) -> PreparedAnswer:
+    def prepare(self, question: str, plan: QueryPlan | None = None,
+                listing: ListSelector | None = None) -> PreparedAnswer:
         """Resolve the question to a QueryScope, then assemble context and
         prompt — DB reads only. `plan` = `rank(plan(question))`, made by the
         server across the lock; without it both run here (offline, tests).
@@ -595,18 +654,20 @@ class Synthesizer:
         rewrite LLM call: the antecedent of a conversational follow-up is
         the last thing said (same principle as reattribution's "that")."""
         if plan is None:
-            plan = self.rank(self.plan(question))
+            plan = self.rank(self.plan(question, listing))
         people, window = plan.people, plan.window
-        scope = QueryScope(tuple(people), window, plan.inherited)
-        ctx = self.context(plan.retrieval_q, people, window, plan.nearest)
+        scope = QueryScope(tuple(people), window, plan.inherited, plan.listing)
+        ctx = self.context(plan.retrieval_q, people, window, plan.nearest,
+                           plan.listing)
         history = _render_history(plan.turns)
         now = self.eng.local_now().strftime("%Y-%m-%d %H:%M (%A)")
         prompt = PROMPT.format(now=now, context=ctx, history=history,
                                question=question)
         return PreparedAnswer(question, people, ctx, history, prompt, scope)
 
-    def answer(self, question: str) -> dict:
-        prep = self.prepare(question)
+    def answer(self, question: str,
+               listing: ListSelector | None = None) -> dict:
+        prep = self.prepare(question, listing=listing)
         text = self.client.complete(prep.prompt, temperature=0.3)
         self.eng.record_turn(question, text, prep.scope.to_json())
         return {"answer": text,

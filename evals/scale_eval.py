@@ -91,14 +91,15 @@ llm.post = _metered_post
 # message in flight. Prompts are still built by the real code, so their size
 # is real; tokens are estimated as chars / CHARS_PER_TOKEN.
 CHARS_PER_TOKEN = 4
-STUB = {"kind": "note", "ext": {}}
+STUB = {"kind": "note", "ext": {}, "list": None}
 
 
 def _stub_post(url, body, headers):
     prompt = json.loads(body)["messages"][0]["content"]
     p = _purpose()
     if p.startswith("intent."):
-        out = json.dumps({"kind": STUB["kind"], "person": None})
+        out = json.dumps({"kind": STUB["kind"], "person": None,
+                          "list": STUB["list"]})
     elif p.startswith("llm_extract."):
         out = json.dumps(STUB["ext"])
     elif p.startswith("correct."):
@@ -358,8 +359,9 @@ class Run:
         return {"status": r.status_code, "wall": wall, "model": model,
                 "server": wall - model, "calls": calls, "body": body}
 
-    def message(self, text: str, kind: str = "note", ext: dict | None = None) -> dict:
-        STUB["kind"], STUB["ext"] = kind, ext or {}
+    def message(self, text: str, kind: str = "note", ext: dict | None = None,
+                listing: dict | None = None) -> dict:
+        STUB["kind"], STUB["ext"], STUB["list"] = kind, ext or {}, listing
         self.n += 1
         m = self.request("POST", "/message", json={"text": text},
                          headers={"Idempotency-Key": f"scale-{self.n}"})
@@ -406,6 +408,8 @@ def probes(run: Run, stage: str, k: int) -> list[dict]:
         ("ask_connection", lambda: run.message("How do I know Vikram Rao?", "question")),
         ("ask_org", lambda: run.message("Who do I know at Zoho?", "question")),
         ("ask_window", lambda: run.message("Anything coming up next month?", "question")),
+        ("ask_list", lambda: run.message("What's still open on my plate?", "question",
+                                         listing={"open": True})),
         ("small_talk", lambda: run.message("hey, good morning!", "chitchat")),
         ("correction", lambda: run.message(
             f"Actually Neha Kapoor runs {org}, not Bloomline.", "correction",

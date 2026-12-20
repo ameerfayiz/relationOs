@@ -19,7 +19,7 @@ from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
-                      INTERACTIONS, KINDS, NESTED_RELATIONS, ROLE_REF,
+                      INTERACTIONS, KIND_ORDER, KINDS, NESTED_RELATIONS, ROLE_REF, ROLE_WALK,
                       Extraction, FactOut, FactParticipantOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
@@ -44,6 +44,21 @@ DATE_TAU_DAYS = 14.0
 # fact over it, and only falls back to it when there is nothing else to say.
 _GENERIC_SELF_RELATIONS = {"knows"}
 
+# A relation read from the note-taker's side when SELF is its subject ("you
+# own it"): "your <relation>" only reads right for a noun relation held
+# toward you ("your spouse"). Unlisted ones fall back to "you: <relation>".
+_SELF_SUBJECT_HINTS = {"owns": "yours", "works_at": "where you work",
+                       "studied_at": "where you studied", "leads": "you lead it",
+                       "located_in": "where you are", "member_of": "your circle",
+                       "recommended": "you recommended it",
+                       "created": "you made it"}
+
+_INVERSE_RELATIONS = {"parent": "child", "child": "parent"}
+
+# Kinds no one meets, calls or messages: the note-taker, and things. They are
+# never a touch's subject, a meeting's counterpart, or offered touch chips.
+UNTOUCHABLE_KINDS = ("self", "thing")
+
 # Proactive pushes.
 LEASE_S = 600                  # a claimed, unacknowledged push is retried after this
 REMINDER_GRACE_S = 6 * 3600    # a reminder this late is stale, not urgent
@@ -57,6 +72,7 @@ CALENDAR_AHEAD_DAYS = 90
 # The People list's views (list_entities): by name; people you talked to in
 # the last RECENT_DAYS, latest first; people past their rhythm, furthest first.
 ENTITY_VIEWS = ("name", "recent", "overdue")
+LIST_TOP_K = 20        # rows a list question's listing block shows (the total is counted)
 RECENT_DAYS = 365
 OPEN_QUESTIONS_CAP = 50   # parked references a Review screen lists at once
 # The note-taker's own profile (Engine.profile): what they said about
@@ -596,6 +612,9 @@ class Engine:
             (entity_id, self.tenant_id)).fetchone()
         if row is None or row["kind"] == "self":
             raise ValueError(f"unknown entity: {entity_id}")
+        if row["kind"] in UNTOUCHABLE_KINDS:
+            raise ValueError(f"{row['canonical_name']} is a {row['kind']}, "
+                             f"not someone you talk to")
         return row["canonical_name"]
 
     def prepare_touch(self, entity_id: int, name: str, channel: str,
@@ -913,6 +932,7 @@ class Engine:
         if note_id is None:
             note_id = self._new_note(transcript, ts)
         bindings = bindings or {}
+        er_since = self._er_mark()        # what this write scores is this note's
 
         pending: list[PendingConfirm] = []
         pid_of: dict[str, int] = {}
@@ -1090,6 +1110,7 @@ class Engine:
                  g.direction if g.direction in ("given", "received") else "given",
                  g.occasion, date, note_id, ts))
 
+        self._stamp_er_log(note_id, er_since)
         self.con.commit()
         return pending
 
@@ -1240,7 +1261,7 @@ class Engine:
         if base_id is None:
             # Role phrases bind people/orgs/places — try each entity kind.
             ids = []
-            for kind in ("person", "org", "place", "group", "event"):
+            for kind in KIND_ORDER:
                 ids = self._exact_candidates(base, kind)
                 if ids:
                     break
@@ -1274,7 +1295,7 @@ class Engine:
         for mention, pid in pid_of.items():
             if self._reference_key(mention) == key:
                 return pid
-        for kind in ("person", "org", "place", "group", "event"):
+        for kind in KIND_ORDER:
             ids = self._exact_candidates(base, kind)
             if ids:
                 return ids[0] if len(ids) == 1 else None
@@ -1669,13 +1690,91 @@ class Engine:
 
     def _analyze_references(self, transcript: str, bindings: dict[str, int],
                             ts: float, ext: Extraction | None = None,
-                            note_vec: list[float] | None = None) -> _Analysis:
+                            note_vec: list[float] | None = None,
+                            note_id: int | None = None) -> _Analysis:
         """Resolve every mention in the note, stopping at the first that needs
         the user. Extraction (a network call) may be supplied pre-computed so it
         can happen OUTSIDE the lock; only the analysis below touches the DB.
 
         Confident matches are bound here, so ingest does not re-resolve them.
+        The er_log rows the pass writes are stamped with `note_id`: the note a
+        later answer about this mention labels (`_record_er_outcome`).
         """
+        since = self._er_mark()
+        try:
+            return self._analyze(transcript, bindings, ts, ext, note_vec)
+        finally:
+            if note_id is not None:
+                self._stamp_er_log(note_id, since)
+
+    def _er_mark(self) -> int:
+        """The newest er_log row now — rows after it are the ones a pass about
+        to run writes (the server holds the lock; a CLI is the one writer)."""
+        return self.con.execute("SELECT COALESCE(MAX(id), 0) FROM er_log"
+                                ).fetchone()[0]
+
+    def _stamp_er_log(self, note_id: int, since: int) -> None:
+        """Tie the scoring rows written after `since` to the note they scored
+        (er_log.note_id, migration 13) — a rowid range, never a scan."""
+        self.con.execute("UPDATE er_log SET note_id=? WHERE id>? AND tenant_id=? "
+                         "AND note_id IS NULL", (note_id, since, self.tenant_id))
+
+    def _record_er_outcome(self, note_ids, same=(), *, mentions=None,
+                           candidates=None) -> int:
+        """THE er_log labeller: the scoring rows of `note_ids` — narrowed to
+        `mentions` (case-folded) and/or `candidates` — become `same` when their
+        candidate is in `same`, else `different`. Called where the user states
+        identity: an answered question (`select_reference`), a merge
+        (`merge_entity`), a split (`split_fact`). The latest answer wins: a split
+        after a confirmed pick relabels. Returns the rows labelled."""
+        notes = [n for n in dict.fromkeys(note_ids) if n is not None]
+        same = list(same)
+        labelled = 0
+        for i in range(0, len(notes), 400):
+            part = notes[i:i + 400]
+            where = [f"tenant_id=? AND note_id IN ({','.join('?' * len(part))})"]
+            args: list = [self.tenant_id, *part]
+            if mentions is not None:
+                ms = list({m.casefold() for m in mentions})
+                where.append(f"lower(mention) IN ({','.join('?' * len(ms))})")
+                args += ms
+            if candidates is not None:
+                cs = list(candidates)
+                where.append(f"candidate_entity IN ({','.join('?' * len(cs))})")
+                args += cs
+            labelled += self.con.execute(
+                "UPDATE er_log SET outcome=CASE WHEN candidate_entity IN "
+                f"({','.join('?' * len(same)) or 'NULL'}) THEN 'same' "
+                "ELSE 'different' END, decided_at=? WHERE " + " AND ".join(where),
+                (*same, now(), *args)).rowcount
+        return labelled
+
+    def _notes_about(self, entity_id: int) -> set[int]:
+        """Every note that wrote a row about `entity_id`, in any status — the
+        notes whose mention was bound to it (provenance, invariant 2). Each
+        table on its own (tenant, entity) index."""
+        tid = self.tenant_id
+        out: set[int] = set()
+        for sql, args in (
+                ("SELECT source_note_id FROM fact WHERE tenant_id=? AND entity_id=?",
+                 (tid, entity_id)),
+                ("SELECT f.source_note_id FROM fact_participant fp JOIN fact f "
+                 "ON f.id=fp.fact_id WHERE fp.tenant_id=? AND fp.entity_id=?",
+                 (tid, entity_id)),
+                ("SELECT source_note_id FROM edge WHERE entity_a=? AND +tenant_id=?",
+                 (entity_id, tid)),
+                ("SELECT source_note_id FROM edge WHERE tenant_id=? AND entity_b=?",
+                 (tid, entity_id)),
+                ("SELECT source_note_id FROM contact WHERE tenant_id=? AND entity_id=?",
+                 (tid, entity_id)),
+                ("SELECT source_note_id FROM gift WHERE tenant_id=? AND entity_id=?",
+                 (tid, entity_id))):
+            out |= {r[0] for r in self.con.execute(sql, args) if r[0] is not None}
+        return out
+
+    def _analyze(self, transcript: str, bindings: dict[str, int], ts: float,
+                 ext: Extraction | None, note_vec: list[float] | None
+                 ) -> _Analysis:
         ext = self._extract(transcript, ts) if ext is None else ext
         bindings = dict(bindings)
         self._add_inferred_shared_participants(ext, bindings)
@@ -1791,7 +1890,7 @@ class Engine:
             self._retire_revised(revised_id, note_id)
         a = self._analyze_references(transcript, prepared.bindings, ts,
                                      ext=prepared.extraction,
-                                     note_vec=prepared.note_vec)
+                                     note_vec=prepared.note_vec, note_id=note_id)
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
                     "pending_reference": self._park(note_id, a, ts),
@@ -1874,9 +1973,15 @@ class Engine:
             "UPDATE pending_reference SET status='resolved', bindings=? "
             "WHERE id=? AND tenant_id=?",
             (json.dumps(bindings), reference_id, self.tenant_id))
+        # The answer labels the pass that asked: the picked candidate was the
+        # one meant, every other one scored for this mention was not ("someone
+        # else" = none of them). A role/pronoun question scored nothing.
+        self._record_er_outcome([row["note_id"]], [candidate_id],
+                                mentions=[row["reference"]])
         a = self._analyze_references(prepared.transcript, bindings, prepared.ts,
                                      ext=prepared.extraction,
-                                     note_vec=prepared.note_vec)
+                                     note_vec=prepared.note_vec,
+                                     note_id=row["note_id"])
         if a.reference is not None:
             return {"note_id": row["note_id"], "pending_confirms": [],
                     "pending_reference": self._park(row["note_id"], a, now()),
@@ -2026,11 +2131,15 @@ class Engine:
         form made the planner walk EVERY active fact of the tenant with a
         correlated probe per row — a person's card, briefing or retrieval
         cost the whole graph. The participant arm carries no status; every
-        caller filters the outer row on it."""
+        caller filters the outer row on it. The subject arm's status is a
+        unary `+`: with two or more ids, a bare status made the planner take
+        `fact_tenant (tenant_id, status)` — every active fact of the tenant —
+        over `fact_tenant_entity`, so a question naming two people paid for
+        the graph; `+` leaves the status test on the covering index entry."""
         ids = list(entity_ids)
         ph = ",".join("?" * len(ids))
         return (f"{col} IN (SELECT id FROM fact WHERE tenant_id=? AND entity_id "
-                f"IN ({ph}) AND status='active' UNION SELECT fact_id FROM "
+                f"IN ({ph}) AND +status='active' UNION SELECT fact_id FROM "
                 f"fact_participant WHERE tenant_id=? AND entity_id IN ({ph}))",
                 (self.tenant_id, *ids, self.tenant_id, *ids))
 
@@ -2132,7 +2241,7 @@ class Engine:
             f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) LIMIT {int(cap)}",
             (self.tenant_id, *reach, *reach)).fetchall()
 
-    def resolve_lookup(self, name: str, kind: str = "person",
+    def resolve_lookup(self, name: str, kind: str | None = "person",
                        note_vec: list[float] | None = None
                        ) -> tuple[str, int | None, list[int]]:
         """Resolve a name a READ path was handed: (decision, entity_id, ids).
@@ -2157,13 +2266,44 @@ class Engine:
         The mention IS the whole query here, so `transcript=name`: there is no
         surrounding note for s_ctx to score against. Pass `note_vec` to keep the
         embed outside the DB lock (invariant 16).
+
+        `kind=None` is a lookup by name alone ("/facts car", "/brief Zoho"):
+        whatever the name names, of any kind. Kinds never cross-match, so each
+        kind is resolved on its own and the answers compete under invariant
+        3's own rule — an exact name is structural: holders in ONE kind settle
+        the kind (the ordinary per-kind rules then apply, a namesake still
+        asks); holders in two kinds are a question; with no exact holder the
+        kinds whose ER found anyone are unioned, one kind binds as it would
+        alone, several ask.
         """
         if is_self_mention(name):            # "me": the one reserved node
             return self.BIND, self.self_id, [self.self_id]
+        if kind is None:
+            return self._resolve_any_kind(name, note_vec)
         kind = kind if kind in KINDS else "person"
         return self._resolve_mention(
             name, kind, name, note_vec,
             er.Corpus.load(self.con, self.tenant_id, kind))
+
+    def _resolve_any_kind(self, name: str, note_vec: list[float] | None
+                          ) -> tuple[str, int | None, list[int]]:
+        exact = {k: ids for k in KIND_ORDER
+                 if (ids := self._exact_candidates(name, k))}
+        if len(exact) > 1:
+            return self.ASK, None, [i for ids in exact.values() for i in ids]
+        kinds = tuple(exact) or KIND_ORDER
+        found = []
+        for k in kinds:
+            decision, pid, ids = self._resolve_mention(
+                name, k, name, note_vec, er.Corpus.load(self.con, self.tenant_id, k))
+            if decision != self.NEW or ids:
+                found.append((decision, pid, ids))
+        if len(found) == 1:
+            return found[0]
+        if not found:
+            return self.NEW, None, []
+        return self.ASK, None, [i for _, pid, ids in found
+                                for i in (ids or [pid]) if i is not None]
 
     def describe_entity(self, pid: int) -> dict:
         """Identify an entity well enough for a human to recognise it in a
@@ -2180,13 +2320,14 @@ class Engine:
         # the user) neither reads well as "your knows" nor tells two duplicates
         # apart, so it yields to a real distinguishing fact.
         self_edge = self.con.execute(
-            "SELECT relation FROM edge WHERE tenant_id=? AND status='active' AND "
+            "SELECT relation, entity_a FROM edge WHERE tenant_id=? "
+            "AND status='active' AND "
             "((entity_a=? AND entity_b=?) OR (entity_a=? AND entity_b=?)) "
             "LIMIT 1",
             (self.tenant_id, pid, self.self_id, self.self_id, pid)).fetchone()
         hint = None
         if self_edge and self_edge["relation"] not in _GENERIC_SELF_RELATIONS:
-            hint = f"your {self_edge['relation'].replace('_', ' ')}"
+            hint = self._self_hint(self_edge)
         if hint is None:                        # the single most-distinguishing fact
             top = self.briefing_by_id(pid, top=1)
             if top:
@@ -2202,12 +2343,29 @@ class Engine:
                 % ",".join("?" * len(_GENERIC_SELF_RELATIONS)),
                 (self.tenant_id, pid, pid, *_GENERIC_SELF_RELATIONS)).fetchone()
             if e:
-                other = e["nb"] if e["entity_a"] == pid else e["na"]
-                hint = f"{e['relation'].replace('_', ' ')} {other}"
+                rel = e["relation"].replace("_", " ")
+                # From the subject's side "works at Zoho"; from the object's
+                # "Doshak works at" — never "works at Doshak" for the org.
+                hint = (f"{rel} {e['nb']}" if e["entity_a"] == pid
+                        else f"{e['na']} {rel}")
         if hint is None and self_edge:          # last resort: "your knows" beats nothing
-            hint = f"your {self_edge['relation'].replace('_', ' ')}"
+            hint = self._self_hint(self_edge)
         return {"id": pid, "name": p["canonical_name"], "kind": p["kind"],
                 "hint": hint}
+
+    def _self_hint(self, edge) -> str:
+        """An edge with the note-taker, phrased from their side: "your spouse"
+        when it points at you, "yours" / "where you work" when you are its
+        subject — "your owns" and "your works at" read as nonsense."""
+        rel = edge["relation"]
+        if edge["entity_a"] == self.self_id:
+            if ROLE_WALK.get(rel) == "either":      # symmetric: spouse, friend …
+                pass
+            elif rel in _INVERSE_RELATIONS:          # "you parent X": your child
+                rel = _INVERSE_RELATIONS[rel]
+            else:
+                return _SELF_SUBJECT_HINTS.get(rel, f"you: {rel.replace('_', ' ')}")
+        return f"your {rel.replace('_', ' ')}"
 
     def merge_entity(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
@@ -2223,6 +2381,16 @@ class Engine:
             raise ValueError(f"cannot merge #{dup_id} into itself")
         c = self.con
         tid = self.tenant_id
+        # The merge answers what every note bound to dup was scored on: its
+        # mention (one of dup's names) was the target after all. Read before
+        # the rows move; only rows naming the target are labelled — the other
+        # candidates of those passes are unknown, not wrong.
+        names = [r[0] for r in c.execute(
+            "SELECT name FROM alias WHERE entity_id=? AND tenant_id=?",
+            (dup_id, tid))]
+        if names:
+            self._record_er_outcome(self._notes_about(dup_id), [target_id],
+                                    mentions=names, candidates=[target_id])
         c.execute("UPDATE fact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
         c.execute("UPDATE OR IGNORE fact_participant SET entity_id=? "
@@ -2369,6 +2537,11 @@ class Engine:
             new_name_out = (new_name or ent["canonical_name"]).strip()
         retract_ref = correction_note_id or note_id
         c, tid = self.con, self.tenant_id
+        # The split answers the pass that bound this note: `wrong` was not the
+        # one meant; a named existing target was (a fresh namesake was never
+        # scored — nothing to label).
+        same = [target_id] if target_id is not None else []
+        self._record_er_outcome([note_id], same, candidates=[wrong, *same])
 
         moved_facts = 0
         for old in c.execute(          # fetchall: the loop inserts into `fact`
@@ -2447,7 +2620,7 @@ class Engine:
             ids = [pid] if (self._owns_entity(pid) and pid != self.self_id) else []
         else:
             ids = []
-            for kind in ("person", "org", "place", "group", "event"):
+            for kind in KIND_ORDER:
                 ids = self._exact_candidates(name, kind)
                 if ids:
                     break
@@ -2570,6 +2743,48 @@ class Engine:
             "SELECT f.id, v.embedding FROM fact_vec v JOIN fact f ON f.id=v.fact_id "
             f"WHERE f.tenant_id=? AND f.status='active' {'AND ' + held if held else ''}",
             (self.tenant_id, *hargs)))
+
+    def facts_listed(self, sel, entity_ids=None,
+                     limit: int = LIST_TOP_K) -> tuple[list[sqlite3.Row], int]:
+        """(rows newest first, total): the active facts a `ListSelector`
+        selects — its category, open loops, the kind of entity they hang off —
+        optionally only those `entity_ids` hold (`facts_held`). The WHAT axis
+        read, what answers "all my open to-dos" or "how many health notes":
+        ranking returns the few facts most LIKE a question, never a set or its
+        size. The total is counted here so the model copies it (invariant 11's
+        rule for numbers it would otherwise have to tally).
+
+        Touches are not listed: a call log is the `recent` view and the WHEN
+        axis, and one imported chat is a year of `evt` rows that would bury
+        every real event. Each selector seeks its own partial index
+        (`fact_category`, `fact_open` — migration 12), newest first by the
+        rowid the index ends in; with people named, their facts are the seek
+        and the unary `+` keeps the selector's index out of the plan."""
+        if not sel.selects_facts():
+            raise ValueError("a fact listing needs a category or open loops")
+        where = ["f.tenant_id=?", "f.status='active'", "f.interaction IS NULL"]
+        args: list = [self.tenant_id]
+        plus = "+" if entity_ids else ""
+        if sel.category:
+            where.append(f"{plus}f.category=?")
+            args.append(sel.category)
+        if sel.open_loops:
+            where.append(f"{plus}f.is_loop=1")
+        if sel.kind:
+            where.append("p.kind=?")
+            args.append(sel.kind)
+        if entity_ids:
+            held, hargs = self.facts_held(entity_ids)
+            where.append(held)
+            args.extend(hargs)
+        cond = " AND ".join(where)
+        join = "JOIN entity p ON p.id=f.entity_id"
+        total = self.con.execute(
+            f"SELECT COUNT(*) FROM fact f {join} WHERE {cond}", args).fetchone()[0]
+        rows = self.con.execute(
+            f"SELECT f.*, p.canonical_name FROM fact f {join} WHERE {cond} "
+            "ORDER BY f.id DESC LIMIT ?", (*args, limit)).fetchall()
+        return rows, total
 
     def facts_in_window(self, start: str, end: str,
                         entity_ids: list[int] | None = None,
@@ -2942,8 +3157,10 @@ class Engine:
                 "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
                 "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
                 "AND f.event_date BETWEEN ? AND ? AND f.is_loop=0 "
-                "AND f.event_time IS NOT NULL AND p.kind!='self' "
-                "ORDER BY f.event_date, f.event_time", (self.tenant_id, lo, hi)):
+                "AND f.event_time IS NOT NULL AND p.kind NOT IN (%s) "
+                "ORDER BY f.event_date, f.event_time"
+                % ",".join("?" * len(UNTOUCHABLE_KINDS)),
+                (self.tenant_id, lo, hi, *UNTOUCHABLE_KINDS)):
             try:
                 at = _dt.datetime.combine(
                     _dt.date.fromisoformat(f["event_date"]),
@@ -3294,11 +3511,13 @@ class Engine:
 
     def list_entities(self, q: str | None = None, circle: int | None = None,
                       view: str = "name", limit: int = 50, offset: int = 0,
-                      today: _dt.date | None = None) -> dict:
+                      today: _dt.date | None = None,
+                      kind: str | None = None) -> dict:
         """One page of the People list (never SELF): `{entities, total}`.
 
         `q` narrows by name prefix (`search_entities`), `circle` to a group's
-        members (`circle_members`); `view` orders — `name` (people first, then
+        members (`circle_members`), `kind` to one entity kind (`entity_kind`,
+        migration 12 — "every thing I told you about" is this read); `view` orders — `name` (people first, then
         by name, ending in id: names are not unique and pages must not
         reshuffle mid-walk), `recent` (only people touched in the last
         RECENT_DAYS, latest first) or `overdue` (only people past their rhythm,
@@ -3307,6 +3526,8 @@ class Engine:
         Counts and last touch are read for the returned page only."""
         if view not in ENTITY_VIEWS:
             raise ValueError(f"view: one of {', '.join(ENTITY_VIEWS)}")
+        if kind is not None and kind not in KINDS:
+            raise ValueError(f"kind: one of {', '.join(KIND_ORDER)}")
         today = today or self.today_date()
         keep: set[int] | None = None
         if q is not None:
@@ -3316,14 +3537,15 @@ class Engine:
             keep = members if keep is None else keep & members
         extra: dict[int, dict] = {}
         if view == "name" and keep is None:
+            only, kargs = ("kind=?", (kind,)) if kind else ("kind != 'self'", ())
             total = self.con.execute(
-                "SELECT COUNT(*) FROM entity WHERE tenant_id=? AND kind != 'self'",
-                (self.tenant_id,)).fetchone()[0]
+                f"SELECT COUNT(*) FROM entity WHERE tenant_id=? AND {only}",
+                (self.tenant_id, *kargs)).fetchone()[0]
             page = self.con.execute(
                 "SELECT id, canonical_name, kind FROM entity "
-                "WHERE tenant_id=? AND kind != 'self' "
+                f"WHERE tenant_id=? AND {only} "
                 "ORDER BY kind='person' DESC, canonical_name, id LIMIT ? OFFSET ?",
-                (self.tenant_id, limit, offset)).fetchall()
+                (self.tenant_id, *kargs, limit, offset)).fetchall()
         else:
             if view == "name":
                 order = {i: () for i in keep}
@@ -3340,7 +3562,8 @@ class Engine:
                          for i, (days, every, _, _) in past.items()}
             if keep is not None:
                 order = {i: k for i, k in order.items() if i in keep}
-            rows = [r for r in self._people(order).values() if r["kind"] != "self"]
+            rows = [r for r in self._people(order).values() if r["kind"] != "self"
+                    and (kind is None or r["kind"] == kind)]
             rows.sort(key=lambda r: (*order[r["id"]], r["kind"] != "person",
                                      r["canonical_name"], r["id"]))
             total, page = len(rows), rows[offset:offset + limit]
@@ -3373,6 +3596,7 @@ class Engine:
         return {
             "entity_id": entity_id, "name": row["canonical_name"],
             "kind": row["kind"], "every_days": row["touch_every_days"],
+            "touchable": row["kind"] not in UNTOUCHABLE_KINDS,
             "rhythm": None if rhythm is None else {
                 "every_days": rhythm[0], "phrase": cadence_phrase(rhythm[0]),
                 "circle": rhythm[2]},
@@ -3444,12 +3668,14 @@ class Engine:
         about = sorted((dict(r) for r in self.con.execute(
             "SELECT id AS fact_id, category, text FROM ("
             " SELECT f.id, f.category, f.text, ROW_NUMBER() OVER ("
-            "  PARTITION BY f.category ORDER BY f.id DESC) AS n FROM fact f"
+            "  PARTITION BY +f.category ORDER BY f.id DESC) AS n FROM fact f"
             " WHERE f.tenant_id=? AND f.entity_id=? AND f.status='active'"
             " AND f.is_loop=0 AND f.interaction IS NULL) WHERE n<=?",
             (tid, sid, PROFILE_ABOUT_CAP))),
             key=lambda r: (rank.get(r["category"], len(rank)), -r["fact_id"]))
-        # Unary + keeps a term out of index choice: without ANALYZE the planner
+        # Unary + keeps a term out of index choice (above: PARTITION BY a
+        # bare category sends the planner down fact_category — every active
+        # fact of the tenant — to skip sorting SELF's few). Without ANALYZE the planner
         # takes edge_tenant (every active edge of the tenant) over the edge's
         # own end — UNIQUE(entity_a, …) for SELF's edges, edge_target for
         # edges into SELF.

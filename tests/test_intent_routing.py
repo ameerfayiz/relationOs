@@ -147,7 +147,7 @@ def test_intent_prompt_treats_self_states_as_notes():
     assert "not chitchat" in PROMPT.lower()
     # the exact phrasing that used to fall through must now be an explicit note
     assert "headache" in PROMPT.lower()
-    assert '{{"kind":"note|correction|question|photo|chitchat","person":null}}' in PROMPT
+    assert '{{"kind":"note|correction|question|photo|chitchat","person":null,"list":null}}' in PROMPT
 
 
 def test_llm_classifier_falls_back_to_rules_for_whats():

@@ -675,6 +675,83 @@ def _v10_parked_extraction(con: sqlite3.Connection) -> None:
     con.execute("ALTER TABLE pending_reference ADD COLUMN extraction TEXT")
 
 
+def _v11_thing_kind(con: sqlite3.Connection) -> None:
+    """Entities may be things: an object, a document, a book, a project, an
+    idea, a skill — whatever the note-taker will name again ("the car", "Deep
+    Work"). SQLite cannot alter a CHECK, so the entity table is rebuilt with
+    every column and index it holds at v10 (ids kept: every row pointing at an
+    entity still points at the same one)."""
+    con.execute("""CREATE TABLE entity_v11(
+      id INTEGER PRIMARY KEY,
+      tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+      canonical_name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'person'
+           CHECK(kind IN ('person','org','place','event','group','thing','self')),
+      importance REAL NOT NULL DEFAULT 1.0,
+      created_at REAL NOT NULL,
+      touch_every_days INTEGER,
+      touch_every_since TEXT
+    )""")
+    con.execute(
+        "INSERT INTO entity_v11(id, tenant_id, canonical_name, kind, importance, "
+        "created_at, touch_every_days, touch_every_since) "
+        "SELECT id, tenant_id, canonical_name, kind, importance, created_at, "
+        "touch_every_days, touch_every_since FROM entity")
+    con.execute("DROP TABLE entity")
+    con.execute("ALTER TABLE entity_v11 RENAME TO entity")
+    con.execute("CREATE INDEX entity_tenant ON entity(tenant_id)")
+    con.execute("CREATE UNIQUE INDEX entity_tenant_self ON entity(tenant_id) "
+                "WHERE kind='self'")
+    con.execute("CREATE INDEX entity_cadence ON entity(tenant_id) "
+                "WHERE touch_every_days IS NOT NULL")
+
+
+def _v12_listing_indexes(con: sqlite3.Connection) -> None:
+    """A list question ("all my health notes", "my open to-dos", "every thing
+    I told you about") selects facts by category, by open loop, or by the kind
+    of entity they hang off (`Engine.facts_listed`). Each selector is an index
+    seek, newest first by the rowid every index ends in — never a walk over
+    the tenant's facts.
+
+    The fact indexes are PARTIAL, over what a list reads (active facts; active
+    loops): without ANALYZE the planner prefers the index with the most
+    equality columns, and a full `(tenant_id, is_loop, status)` index took the
+    card's per-person count and the corrector's per-person read away from
+    `fact_tenant_entity` — a walk over the tenant. A partial index can serve
+    only a query whose WHERE implies its condition, so it can take nothing
+    else's plan. Each still names its filtered columns: the planner counts
+    equality columns, and a bare `fact_open(tenant_id)` lost to
+    `fact_tenant(tenant_id, status)` — every active fact of the tenant."""
+    con.execute("CREATE INDEX fact_category ON fact(tenant_id, category) "
+                "WHERE status='active'")
+    con.execute("CREATE INDEX fact_open ON fact(tenant_id, is_loop, status) "
+                "WHERE is_loop=1 AND status='active'")
+    con.execute("CREATE INDEX entity_kind ON entity(tenant_id, kind)")
+
+
+# What the user later said about a scored candidate (er_log.outcome). The
+# vocabulary's one home; the column carries no CHECK (a released step cannot
+# follow a vocabulary), the one writer (`Engine._record_er_outcome`) does.
+ER_OUTCOMES = ("same", "different")
+
+
+def _v13_er_outcomes(con: sqlite3.Connection) -> None:
+    """er_log was the calibration set without its labels: every candidate a
+    mention was scored against, never whether that candidate WAS the one meant.
+    The user says so three ways — answering a "which Arjun?" question, merging
+    two entities, splitting a note off the wrong one — so a pass now records the
+    note it scored (`note_id`, stamped by `Engine._analyze_references` /
+    `ingest`: NULL for a lookup or an import, which have no note) and each of
+    those answers labels that note's rows `outcome` = same|different
+    (`decided_at` = when). Labels the user never gave are not invented: a
+    silent bind stays NULL — unconfirmed, not right. Session evidence like the
+    rest of er_log: in `_WIPE_ORDER`, not exported."""
+    con.execute("ALTER TABLE er_log ADD COLUMN note_id INTEGER REFERENCES note(id)")
+    con.execute("ALTER TABLE er_log ADD COLUMN outcome TEXT")
+    con.execute("ALTER TABLE er_log ADD COLUMN decided_at REAL")
+    con.execute("CREATE INDEX er_log_note ON er_log(tenant_id, note_id)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -692,6 +769,10 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(8, "edge target index (circle members)", _v8_edge_target),
     Migration(9, "profile summary cache", _v9_profile_summary),
     Migration(10, "parked notes keep their extraction", _v10_parked_extraction),
+    Migration(11, "things are entities", _v11_thing_kind, rebuilds=("entity",)),
+    Migration(12, "list selectors: category, open loop, kind", _v12_listing_indexes),
+    Migration(13, "ER outcomes: the user's answer on the pass it settles",
+              _v13_er_outcomes),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -813,7 +894,9 @@ def _is_file_db(path: str) -> bool:
     return bool(path) and path != ":memory:" and not path.startswith("file:")
 
 
-def _open_readonly(path: str) -> sqlite3.Connection:
+def open_readonly(path: str) -> sqlite3.Connection:
+    """A reader of an existing file at ANY version (inspect, backup,
+    calibrate): opening it creates, migrates and writes nothing."""
     con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     return con
@@ -823,7 +906,7 @@ def inspect(path: str) -> SchemaStatus:
     """Where a database file stands, read-only: nothing is created or changed."""
     if not _is_file_db(path) or not os.path.exists(path) or os.path.getsize(path) == 0:
         return SchemaStatus(path, False, 0, MIGRATIONS)
-    con = _open_readonly(path)
+    con = open_readonly(path)
     try:
         if _is_legacy_db(con):
             raise SchemaError(LEGACY_ERROR)
@@ -900,7 +983,7 @@ def backup(src_path: str, dest_path: str) -> Backup:
     partial = dest_path + ".partial"
     os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     try:
-        src = _open_readonly(src_path)
+        src = open_readonly(src_path)
         dst = sqlite3.connect(partial)
         try:
             src.backup(dst)                            # pages=-1: one step

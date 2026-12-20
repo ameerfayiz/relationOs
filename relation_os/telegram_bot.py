@@ -836,6 +836,8 @@ class Bot:
             return text
         if r.get("profile") is not None:         # "/facts me": your own card
             return _render_profile(r)
+        if r.get("touchable") is False:          # a thing: its facts, no chips
+            return text
         # One person's listing is their card: when you last talked, and the
         # one-tap log of the next time.
         touch = r.get("last_touch")
