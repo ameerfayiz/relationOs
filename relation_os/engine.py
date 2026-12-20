@@ -932,6 +932,7 @@ class Engine:
         if note_id is None:
             note_id = self._new_note(transcript, ts)
         bindings = bindings or {}
+        er_since = self._er_mark()        # what this write scores is this note's
 
         pending: list[PendingConfirm] = []
         pid_of: dict[str, int] = {}
@@ -1109,6 +1110,7 @@ class Engine:
                  g.direction if g.direction in ("given", "received") else "given",
                  g.occasion, date, note_id, ts))
 
+        self._stamp_er_log(note_id, er_since)
         self.con.commit()
         return pending
 
@@ -1688,13 +1690,91 @@ class Engine:
 
     def _analyze_references(self, transcript: str, bindings: dict[str, int],
                             ts: float, ext: Extraction | None = None,
-                            note_vec: list[float] | None = None) -> _Analysis:
+                            note_vec: list[float] | None = None,
+                            note_id: int | None = None) -> _Analysis:
         """Resolve every mention in the note, stopping at the first that needs
         the user. Extraction (a network call) may be supplied pre-computed so it
         can happen OUTSIDE the lock; only the analysis below touches the DB.
 
         Confident matches are bound here, so ingest does not re-resolve them.
+        The er_log rows the pass writes are stamped with `note_id`: the note a
+        later answer about this mention labels (`_record_er_outcome`).
         """
+        since = self._er_mark()
+        try:
+            return self._analyze(transcript, bindings, ts, ext, note_vec)
+        finally:
+            if note_id is not None:
+                self._stamp_er_log(note_id, since)
+
+    def _er_mark(self) -> int:
+        """The newest er_log row now — rows after it are the ones a pass about
+        to run writes (the server holds the lock; a CLI is the one writer)."""
+        return self.con.execute("SELECT COALESCE(MAX(id), 0) FROM er_log"
+                                ).fetchone()[0]
+
+    def _stamp_er_log(self, note_id: int, since: int) -> None:
+        """Tie the scoring rows written after `since` to the note they scored
+        (er_log.note_id, migration 13) — a rowid range, never a scan."""
+        self.con.execute("UPDATE er_log SET note_id=? WHERE id>? AND tenant_id=? "
+                         "AND note_id IS NULL", (note_id, since, self.tenant_id))
+
+    def _record_er_outcome(self, note_ids, same=(), *, mentions=None,
+                           candidates=None) -> int:
+        """THE er_log labeller: the scoring rows of `note_ids` — narrowed to
+        `mentions` (case-folded) and/or `candidates` — become `same` when their
+        candidate is in `same`, else `different`. Called where the user states
+        identity: an answered question (`select_reference`), a merge
+        (`merge_entity`), a split (`split_fact`). The latest answer wins: a split
+        after a confirmed pick relabels. Returns the rows labelled."""
+        notes = [n for n in dict.fromkeys(note_ids) if n is not None]
+        same = list(same)
+        labelled = 0
+        for i in range(0, len(notes), 400):
+            part = notes[i:i + 400]
+            where = [f"tenant_id=? AND note_id IN ({','.join('?' * len(part))})"]
+            args: list = [self.tenant_id, *part]
+            if mentions is not None:
+                ms = list({m.casefold() for m in mentions})
+                where.append(f"lower(mention) IN ({','.join('?' * len(ms))})")
+                args += ms
+            if candidates is not None:
+                cs = list(candidates)
+                where.append(f"candidate_entity IN ({','.join('?' * len(cs))})")
+                args += cs
+            labelled += self.con.execute(
+                "UPDATE er_log SET outcome=CASE WHEN candidate_entity IN "
+                f"({','.join('?' * len(same)) or 'NULL'}) THEN 'same' "
+                "ELSE 'different' END, decided_at=? WHERE " + " AND ".join(where),
+                (*same, now(), *args)).rowcount
+        return labelled
+
+    def _notes_about(self, entity_id: int) -> set[int]:
+        """Every note that wrote a row about `entity_id`, in any status — the
+        notes whose mention was bound to it (provenance, invariant 2). Each
+        table on its own (tenant, entity) index."""
+        tid = self.tenant_id
+        out: set[int] = set()
+        for sql, args in (
+                ("SELECT source_note_id FROM fact WHERE tenant_id=? AND entity_id=?",
+                 (tid, entity_id)),
+                ("SELECT f.source_note_id FROM fact_participant fp JOIN fact f "
+                 "ON f.id=fp.fact_id WHERE fp.tenant_id=? AND fp.entity_id=?",
+                 (tid, entity_id)),
+                ("SELECT source_note_id FROM edge WHERE entity_a=? AND +tenant_id=?",
+                 (entity_id, tid)),
+                ("SELECT source_note_id FROM edge WHERE tenant_id=? AND entity_b=?",
+                 (tid, entity_id)),
+                ("SELECT source_note_id FROM contact WHERE tenant_id=? AND entity_id=?",
+                 (tid, entity_id)),
+                ("SELECT source_note_id FROM gift WHERE tenant_id=? AND entity_id=?",
+                 (tid, entity_id))):
+            out |= {r[0] for r in self.con.execute(sql, args) if r[0] is not None}
+        return out
+
+    def _analyze(self, transcript: str, bindings: dict[str, int], ts: float,
+                 ext: Extraction | None, note_vec: list[float] | None
+                 ) -> _Analysis:
         ext = self._extract(transcript, ts) if ext is None else ext
         bindings = dict(bindings)
         self._add_inferred_shared_participants(ext, bindings)
@@ -1810,7 +1890,7 @@ class Engine:
             self._retire_revised(revised_id, note_id)
         a = self._analyze_references(transcript, prepared.bindings, ts,
                                      ext=prepared.extraction,
-                                     note_vec=prepared.note_vec)
+                                     note_vec=prepared.note_vec, note_id=note_id)
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
                     "pending_reference": self._park(note_id, a, ts),
@@ -1893,9 +1973,15 @@ class Engine:
             "UPDATE pending_reference SET status='resolved', bindings=? "
             "WHERE id=? AND tenant_id=?",
             (json.dumps(bindings), reference_id, self.tenant_id))
+        # The answer labels the pass that asked: the picked candidate was the
+        # one meant, every other one scored for this mention was not ("someone
+        # else" = none of them). A role/pronoun question scored nothing.
+        self._record_er_outcome([row["note_id"]], [candidate_id],
+                                mentions=[row["reference"]])
         a = self._analyze_references(prepared.transcript, bindings, prepared.ts,
                                      ext=prepared.extraction,
-                                     note_vec=prepared.note_vec)
+                                     note_vec=prepared.note_vec,
+                                     note_id=row["note_id"])
         if a.reference is not None:
             return {"note_id": row["note_id"], "pending_confirms": [],
                     "pending_reference": self._park(row["note_id"], a, now()),
@@ -2295,6 +2381,16 @@ class Engine:
             raise ValueError(f"cannot merge #{dup_id} into itself")
         c = self.con
         tid = self.tenant_id
+        # The merge answers what every note bound to dup was scored on: its
+        # mention (one of dup's names) was the target after all. Read before
+        # the rows move; only rows naming the target are labelled — the other
+        # candidates of those passes are unknown, not wrong.
+        names = [r[0] for r in c.execute(
+            "SELECT name FROM alias WHERE entity_id=? AND tenant_id=?",
+            (dup_id, tid))]
+        if names:
+            self._record_er_outcome(self._notes_about(dup_id), [target_id],
+                                    mentions=names, candidates=[target_id])
         c.execute("UPDATE fact SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
         c.execute("UPDATE OR IGNORE fact_participant SET entity_id=? "
@@ -2441,6 +2537,11 @@ class Engine:
             new_name_out = (new_name or ent["canonical_name"]).strip()
         retract_ref = correction_note_id or note_id
         c, tid = self.con, self.tenant_id
+        # The split answers the pass that bound this note: `wrong` was not the
+        # one meant; a named existing target was (a fresh namesake was never
+        # scored — nothing to label).
+        same = [target_id] if target_id is not None else []
+        self._record_er_outcome([note_id], same, candidates=[wrong, *same])
 
         moved_facts = 0
         for old in c.execute(          # fetchall: the loop inserts into `fact`

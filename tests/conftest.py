@@ -62,7 +62,7 @@ class V1Engine(Engine):
     files: the current engine reads and writes columns later migrations added
     (note `client_key`, v3; note `client_fingerprint`/`revises_note_id` and
     `tenant.generation`, v4; fact `interaction`, v6; pending_reference
-    `extraction`, v10), which a v1 file does not
+    `extraction`, v10; er_log `note_id`, v13), which a v1 file does not
     have. Each later
     migration that adds a column the engine touches extends this double, so the
     upgrade tests keep starting from data an old release could really have
@@ -70,6 +70,9 @@ class V1Engine(Engine):
 
     def _read_generation(self):              # tenant.generation is v4
         return 0
+
+    def _stamp_er_log(self, note_id, since):  # er_log.note_id is v13
+        pass
 
     def _new_note(self, transcript, ts, request=None, revises_note_id=None):
         return self.con.execute(

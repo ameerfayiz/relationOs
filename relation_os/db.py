@@ -729,6 +729,29 @@ def _v12_listing_indexes(con: sqlite3.Connection) -> None:
     con.execute("CREATE INDEX entity_kind ON entity(tenant_id, kind)")
 
 
+# What the user later said about a scored candidate (er_log.outcome). The
+# vocabulary's one home; the column carries no CHECK (a released step cannot
+# follow a vocabulary), the one writer (`Engine._record_er_outcome`) does.
+ER_OUTCOMES = ("same", "different")
+
+
+def _v13_er_outcomes(con: sqlite3.Connection) -> None:
+    """er_log was the calibration set without its labels: every candidate a
+    mention was scored against, never whether that candidate WAS the one meant.
+    The user says so three ways — answering a "which Arjun?" question, merging
+    two entities, splitting a note off the wrong one — so a pass now records the
+    note it scored (`note_id`, stamped by `Engine._analyze_references` /
+    `ingest`: NULL for a lookup or an import, which have no note) and each of
+    those answers labels that note's rows `outcome` = same|different
+    (`decided_at` = when). Labels the user never gave are not invented: a
+    silent bind stays NULL — unconfirmed, not right. Session evidence like the
+    rest of er_log: in `_WIPE_ORDER`, not exported."""
+    con.execute("ALTER TABLE er_log ADD COLUMN note_id INTEGER REFERENCES note(id)")
+    con.execute("ALTER TABLE er_log ADD COLUMN outcome TEXT")
+    con.execute("ALTER TABLE er_log ADD COLUMN decided_at REAL")
+    con.execute("CREATE INDEX er_log_note ON er_log(tenant_id, note_id)")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -748,6 +771,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(10, "parked notes keep their extraction", _v10_parked_extraction),
     Migration(11, "things are entities", _v11_thing_kind, rebuilds=("entity",)),
     Migration(12, "list selectors: category, open loop, kind", _v12_listing_indexes),
+    Migration(13, "ER outcomes: the user's answer on the pass it settles",
+              _v13_er_outcomes),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

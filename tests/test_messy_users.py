@@ -4071,3 +4071,154 @@ def test_an_older_file_gains_the_list_indexes_and_keeps_every_row(tmp_path,
     rows, total = e.facts_listed(__import__(
         "relation_os.extract", fromlist=["ListSelector"]).ListSelector(open_loops=True))
     assert total == 1 and rows[0]["text"] == "return his drill"
+
+
+# ============ the teacher: every answer about who-is-who is kept ===============
+# er_log held every candidate a name was scored against — never whether it was
+# the one meant, so the "training set" of invariant 7 had no labels and the ER
+# constants could only ever be hand-tuned. A user tells us three ways: tapping
+# "which Arjun?", merging two entities, splitting a note off the wrong one.
+# Each answer now labels the pass it settles (er_log.note_id/outcome, v13).
+
+def _er_rows(e, note_id=None):
+    sql = ("SELECT lower(mention) m, candidate_entity c, decision, note_id, "
+           "outcome FROM er_log WHERE tenant_id=?")
+    args: tuple = (e.tenant_id,)
+    if note_id is not None:
+        sql += " AND note_id=?"
+        args += (note_id,)
+    return [dict(r) for r in e.con.execute(sql + " ORDER BY id", args)]
+
+
+def _two_arjuns(e):
+    """Two people called Arjun, made the way a user makes them: "met another
+    Arjun" asks, and "someone else" creates the namesake."""
+    e.ingest("person: Arjun; wrk: photographer")
+    res = e.defer_or_ingest("person: another Arjun; wrk: surgeon")
+    e.select_reference(res["pending_reference"].id, None)
+    return [r[0] for r in e.con.execute(
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name='Arjun' "
+        "ORDER BY id", (e.tenant_id,))]
+
+
+def test_picking_which_arjun_labels_the_question_that_was_asked():
+    e = make_engine("7")
+    photographer, surgeon = _two_arjuns(e)[:2]
+    res = e.defer_or_ingest("person: Arjun; int: kites")
+    ref, note = res["pending_reference"], res["note_id"]
+    asked = _er_rows(e, note)
+    assert {r["c"] for r in asked} >= {photographer, surgeon}    # the pass is the note's
+    assert all(r["outcome"] is None for r in asked)              # nobody answered yet
+    e.select_reference(ref.id, surgeon)
+    by = {r["c"]: r["outcome"] for r in _er_rows(e, note) if r["m"] == "arjun"}
+    assert by[surgeon] == "same" and by[photographer] == "different"
+
+
+def test_someone_else_says_no_candidate_was_meant():
+    e = make_engine("7")
+    _two_arjuns(e)
+    res = e.defer_or_ingest("person: Arjun; int: kites")
+    e.select_reference(res["pending_reference"].id, None)
+    rows = [r for r in _er_rows(e, res["note_id"]) if r["m"] == "arjun"]
+    assert rows and {r["outcome"] for r in rows} == {"different"}
+
+
+def test_a_merge_says_the_name_was_the_target_after_all():
+    e = make_engine("7")
+    e.ingest("person: Arjun Rao; wrk: photographer at Zoho")
+    target = _pid(e, "Arjun Rao")
+    [pc] = e.ingest("person: Arjun; int: kites", auto_confirm=False)  # CLI: write now
+    note = _er_rows(e)[-1]["note_id"]
+    assert note is not None
+    e.merge_entity(pc.dup_id, target)
+    [row] = [r for r in _er_rows(e, note) if r["c"] == target]
+    assert row["outcome"] == "same"
+
+
+def test_a_split_says_the_silent_bind_was_wrong_and_names_the_right_one():
+    e = make_engine("7")
+    e.ingest("person: Sahal; wrk: photographer")
+    e.ingest("person: Shahal; wrk: trainer")
+    sahal, shahal = _pid(e, "Sahal"), _pid(e, "Shahal")
+    e.ingest("person: Sahal; hea: twisted ankle at the gym")      # bound silently
+    fid = e.con.execute("SELECT id, source_note_id FROM fact WHERE text LIKE "
+                        "'twisted%'").fetchone()
+    rows = _er_rows(e, fid["source_note_id"])
+    assert rows and all(r["outcome"] is None for r in rows)      # unconfirmed ≠ right
+    e.split_fact(fid["id"], target_id=shahal)                    # "it was Shahal"
+    by = {r["c"]: r["outcome"] for r in _er_rows(e, fid["source_note_id"])}
+    assert by == {sahal: "different", shahal: "same"}
+
+
+def test_a_lookup_and_an_import_are_never_labelled_and_erasure_takes_the_labels(
+        tmp_path):
+    c = _client(tmp_path)
+    h = {"X-User-Id": "telegram:7"}
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: photographer"}, headers=h)
+    c.post("/v1/notes", json={"text": "person: Arjun Rao; wrk: surgeon"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "person: Arjun; int: kites"}, headers=h).json()
+    c.get("/v1/facts", params={"person": "Arjun"}, headers=h)    # a read scores too
+    if r.get("pending_references"):
+        ref = r["pending_references"][0]
+        c.post(f"/v1/references/{ref['id']}/select",
+               json={"candidate_id": ref["candidates"][0]["id"]}, headers=h)
+    e = c.app.state.make_engine("telegram:7")
+    rows = _er_rows(e)
+    assert all(r["outcome"] is None for r in rows if r["note_id"] is None)
+    assert any(r["note_id"] is None for r in rows)               # the lookup's pass
+    from relation_os.server import CLEAR_CONFIRM
+    out = c.post("/v1/clear", json={"confirm": CLEAR_CONFIRM, "scope": "account"},
+                 headers=h)
+    assert out.status_code == 200, out.text
+    assert e.con.execute("SELECT COUNT(*) FROM er_log").fetchone()[0] == 0
+
+
+def test_labelling_reads_by_index_never_the_tenant():
+    e = make_engine("7")
+    photographer, surgeon = _two_arjuns(e)[:2]
+    res = e.defer_or_ingest("person: Arjun; int: kites")
+    plans: list[str] = []
+
+    def trace(sql):
+        if sql.lstrip().upper().startswith(("SELECT", "UPDATE")):
+            plans.append(" | ".join(r[3] for r in e.con.execute(
+                "EXPLAIN QUERY PLAN " + sql)))
+    e.con.set_trace_callback(trace)
+    e._record_er_outcome([res["note_id"]], [surgeon], mentions=["Arjun"])
+    e._notes_about(photographer)
+    e._stamp_er_log(res["note_id"], 0)
+    e.con.set_trace_callback(None)
+    joined = " ".join(plans)
+    assert "SCAN" not in joined and "er_log_tenant" not in joined, joined
+    assert "er_log_note" in joined
+
+
+def test_an_older_file_gains_er_outcomes_and_keeps_its_scoring_rows(tmp_path,
+                                                                    monkeypatch):
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v12.db")
+    con, tids = v1_database(path, users=("7",))
+    v1 = V1Engine(con, RuleExtractor(), tids["7"])
+    v1.ingest("person: Arjun Rao; wrk: photographer")
+    v1.ingest("person: Arjun; int: kites")
+    con.close()
+    monkeypatch.setattr(db, "MIGRATIONS",
+                        tuple(m for m in db.MIGRATIONS if m.version <= 12))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 12)
+    db.upgrade_file(path)
+    con = db.connect(path)
+    before = [tuple(r) for r in con.execute("SELECT * FROM er_log ORDER BY id")]
+    assert before
+    con.close()
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    after = [tuple(r) for r in con.execute(
+        "SELECT * FROM er_log ORDER BY id")]
+    assert [a[:len(before[0])] for a in after] == before         # rows kept
+    assert {a[len(before[0]):] for a in after} == {(None, None, None)}
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    assert list(con.execute("PRAGMA foreign_key_check")) == []
