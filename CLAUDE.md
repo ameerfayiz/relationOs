@@ -512,7 +512,7 @@ graph unchanged. Not "the test passes now".
   run by pytest, not packaged): personas — sales networker, busy parent,
   founder (US tz), caregiver, code-switcher (Hinglish/Manglish), voice rambler,
   corrector, namesakes, event-goer, cross-timezone, adversary, small talker, relocator,
-  keeper — talk to `create_app` through `/v1/message` on a temp DB, and the
+  keeper, second brain (things with owners, list questions read by the classifier) — talk to `create_app` through `/v1/message` on a temp DB, and the
   graph is checked by read-only SQL, every check tagged with the layer it
   tests (intent/entity/edge/date/time/interaction/loop/gift/contact/correction/
   namesake/answer/safety). An ask is answered as a user taps it and counted as
@@ -523,7 +523,7 @@ graph unchanged. Not "the test passes now".
   persona chats through `/v1/message` (`Life` = seeded notes, each with the
   extraction a correct model would return), then the export is padded with
   synthetic people (`--pad`) and restored; a fixed probe set (note, person /
-  connection / org / date-window questions, small talk, correction, /brief,
+  connection / org / date-window / list questions, small talk, correction, /brief,
   card, overdue, due) runs at every size. Every model call is metered at
   `llm.post` (purpose = the calling relation_os function, provider-reported
   tokens) and each request's server time = wall − model time. `--stub` answers

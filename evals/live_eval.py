@@ -781,6 +781,43 @@ def relocator(u: User):
     u.ask("where is Quillsoft?", all_of=[("Infopark",)])
 
 
+@persona(215, "Asia/Kolkata")
+def second_brain(u: User):
+    """Things are nodes with owners, and a list question gets the whole set:
+    the classifier reads WHAT is asked for (`list`), the context counts it."""
+    u.note("My car's service is due on the 28th at the Maruti showroom")
+    car = u.one("car", "thing")
+    u.expect("entity", "the car is a thing, not a person",
+             car is not None and not u.find("car", "person"), u.entities())
+    u.note("Arjun recommended the book Deep Work to me")
+    u.expect("edge", "Arjun recommended Deep Work",
+             u.has_edge("Arjun", "recommended", "Deep Work"), u.edges())
+    u.note("I keep my passport in the blue folder in the study")
+    u.note("Need to renew the car insurance before next Friday")
+    u.note("I have to send Meera the trip photos")
+    u.no_junk("after things")
+
+    def listing(q, want_sel, all_of):
+        out = u.say(q)
+        sel = ((out.get("scope") or {}).get("listing")) or {}
+        u.expect("intent", f"{q!r} reads a list selector",
+                 out.get("intent") == "question"
+                 and all(sel.get(k) == v for k, v in want_sel.items()),
+                 json.dumps(out.get("scope"))[:200])
+        low = (out.get("answer") or "").lower()
+        miss = [g for g in all_of if not any(w.lower() in low for w in g)]
+        u.expect("answer", q, not miss,
+                 f"missing={miss} | {(out.get('answer') or '')[:300]!r}")
+    listing("what's still on my to-do list?", {"open": True},
+            [("insurance",), ("photos",)])
+    # "what things have I told you about?" reads as "anything" (live: no
+    # selector, a fair reading of the English) — objects are named here
+    listing("which books and objects have I mentioned?", {"kind": "thing"},
+            [("car",), ("passport",), ("deep work",)])
+    u.ask("where's my passport?", all_of=[("blue folder",)])
+    u.ask("which book did Arjun recommend?", all_of=[("deep work",)])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)
