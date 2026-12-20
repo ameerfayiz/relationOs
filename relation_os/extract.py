@@ -34,8 +34,15 @@ from typing import NamedTuple
 
 # Extractors may emit these; 'self' is reserved. 'event' = a gathering as a
 # node (attendees are edges); 'group' = a named circle ("the gym crew") — only
-# when the note NAMES one, never derived.
-KINDS = {"person", "org", "place", "event", "group"}
+# when the note NAMES one, never derived; 'thing' = anything else the
+# note-taker will name again: an object, a document, a book, a project, an
+# idea, a skill ("the car", "passport", "Deep Work"). One kind, not five: every
+# extra kind is a decision a model can get wrong, and kinds never cross-match
+# in ER — book vs idea is a fact ABOUT a thing, not its identity.
+# KIND_ORDER is the order a name is looked up across kinds when the kind is
+# unknown (a role phrase's base, an explicit alias): people first.
+KIND_ORDER = ("person", "org", "place", "group", "event", "thing")
+KINDS = set(KIND_ORDER)
 
 EDGE_ATTRS = {"role", "since", "date"}      # whitelisted edge attribute keys
 CHANNELS = {"phone", "email", "handle"}     # contact channels; else 'other'
@@ -212,6 +219,18 @@ RELATIONS = {
                     "backer", "backer_of", "funded", "funds"},
     "advises": {"advises", "advisor", "adviser", "advisor_of", "advisor_to",
                 "mentor", "mentor_of", "consultant_for"},
+    # Things (kind 'thing'). "A owns B": B is A's car, laptop, flat; "A
+    # recommended B": a book, a film, a doctor; "A created B": an author, a
+    # maker, a builder. part_of is member_of above ("the visa is part of the
+    # Dubai trip").
+    # Never "has": "Arjun has a daughter" is kinship, and owns types its far
+    # end a thing (B16).
+    "owns": {"owns", "owner", "owner_of", "possesses", "bought", "purchased"},
+    "recommended": {"recommends", "recommended", "suggested", "suggests",
+                    "recommender", "recommender_of"},
+    "created": {"created", "creator", "creator_of", "author", "author_of",
+                "wrote", "writer", "writer_of", "made", "maker", "maker_of",
+                "built", "builder", "directed", "director", "director_of"},
 }
 _REL_LOOKUP = {syn: canon for canon, syns in RELATIONS.items() for syn in syns}
 _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
@@ -262,6 +281,9 @@ ROLE_WALK = {
     "vendor_of": "subject",      # "X's vendor/supplier" → entity_a
     "invested_in": "subject",    # "X's investor" → entity_a
     "advises": "subject",        # "X's advisor" → entity_a
+    "owns": "subject",           # "the flat's owner" → entity_a of "owner owns flat"
+    "recommended": "subject",    # "the book's recommender" → entity_a
+    "created": "subject",        # "Deep Work's author" → entity_a
 }
 
 # Role words that flip the default org/place walk (object vs subject).
@@ -1052,12 +1074,15 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
     return ext
 
 
-# The far end of a relation that only ever ends in an organization or a place
-# ("A works_at B": B is an org). B16 types an undeclared name by it; the
-# person-to-person relations, and the ambiguous ones (member_of: a circle or
-# a club), are absent — no kind is better than a guessed one.
+# The far end of a relation that never ends in a person ("A works_at B": B is
+# an org; "A owns B": B is a thing — a car, or a bakery the note DECLARES an
+# org, since a declared kind always wins). B16 types an undeclared name by it;
+# the person-to-person relations, and the ambiguous ones (member_of: a circle
+# or a club; recommended: a book or a doctor), are absent — no kind is better
+# than a guessed one.
 RELATION_OBJECT_KINDS = {"works_at": "org", "studied_at": "org", "leads": "org",
-                         "located_in": "place"}
+                         "located_in": "place", "owns": "thing",
+                         "created": "thing"}
 
 
 def _one_spelling(ext: "Extraction") -> None:
@@ -1121,9 +1146,11 @@ def _type_relation_objects(ext: "Extraction") -> None:
 
 # Relations a bare role word can hold to the note-taker: person to person.
 # The org/place ones (works_at, leads, ...) have an organization at one end,
-# and "knows" is spelled by words ("met", "contact") that are not names.
+# the thing ones (owns, created, recommended) a thing, and "knows" is spelled
+# by words ("met", "contact") that are not names.
 _SELF_ROLES = set(ROLE_WALK) - {"works_at", "studied_at", "member_of", "leads",
-                                "located_in", "knows"}
+                                "located_in", "knows", "owns", "recommended",
+                                "created"}
 
 
 def _casefold_name(name: str) -> str:

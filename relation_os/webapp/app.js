@@ -234,7 +234,10 @@ async function person(id) {
     ? `you aim for ${card.rhythm.phrase}${card.rhythm.circle ? " with " + card.rhythm.circle : ""}`
     : "no keep-in-touch rhythm";
   const alias = h("input", { type: "text", placeholder: "Add a nickname or spelling…" });
-  nodes.push(
+  // A thing (the server says `touchable: false`) has no conversations and no
+  // keep-in-touch rhythm: its page is its facts and connections.
+  if (card.touchable === false) nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind)));
+  else nodes.push(
     h("h2", null, card.name, " ", kindBadge(card.kind)),
     h("div", { class: "small muted" }, isGroup ? rhythm : `${touchLine(card.last_touch)} · ${rhythm}`),
     isGroup ? null : h("div", { class: "chips" }, touchChips(id)),

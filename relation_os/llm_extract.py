@@ -38,8 +38,8 @@ Note: "{text}"
 
 Rules:
 - entities: every person, organization (company/party/school), place, named
-  gathering, or named circle the note says something about.
-  kind: person | org | place | event | group.
+  gathering, named circle, or thing the note says something about.
+  kind: person | org | place | event | group | thing.
   new: true ONLY when the note EXPLICITLY introduces the entity as a distinct
   new acquaintance — indefinite introductions like "met ANOTHER Sahal",
   "a DIFFERENT Sahal", "met A GUY NAMED Sahal", "a NEW client Sahal",
@@ -56,6 +56,13 @@ Rules:
   who were there get an attended edge to it.
   group = a NAMED circle ("the gym crew") — only when the note names one;
   members get member_of edges. Never invent a group from family words.
+  thing = an object, document, book, film, project, idea or skill the
+  note-taker will mention again ("car", "passport", "Deep Work", "Rust").
+  Name the note-taker's own plainly ("car", not "my car") and someone else's
+  with its owner ("Arjun's car"); whose it is, is also an edge (user owns
+  car; Arjun recommended Deep Work; James Clear created Atomic Habits), and
+  facts about it attach to it ("car service due Saturday" -> person="car").
+  Never a thing for a feeling, an activity or a generic word (gym, coffee).
   Titles and roles (MLA, Dr, CEO, uncle) are NOT entities — "MLA Krishnan" is
   one person, Krishnan; fold the title into a fact ("is an MLA").
 - Unnamed people: when the note refers to a person only by a third-person

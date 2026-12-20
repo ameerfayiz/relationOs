@@ -987,7 +987,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # briefed silently (invariant 3 on a read).
         name_vec = eng.embedder.embed(person)
         with _relock(eng):
-            decision, pid, cands = eng.resolve_lookup(person, note_vec=name_vec)
+            decision, pid, cands = eng.resolve_lookup(person, None,
+                                                      note_vec=name_vec)
             if decision == eng.ASK:
                 return {"person": person, "briefing": [], "ambiguous": {
                     "reference": person,
@@ -1062,7 +1063,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     def facts(
             person: str | None = None,
             entity_id: SqlInt | None = None,
-            kind: str = "person",
+            kind: str | None = None,
             before: SqlInt | None = None,
             limit: SqlInt | None = None,
             caller: db.Identity = CALLER,
@@ -1081,9 +1082,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         `limit` pages the list newest first by keyset (`before` = the last
         fact id seen; `next_before` is where the next page starts, null at the
         end) — never OFFSET, which re-reads every skipped row. Scoped to one
-        entity, the answer is that person's card (`Engine.card`).
+        entity, the answer is that person's card (`Engine.card`). `kind`
+        narrows the name to one entity kind; without it the name may be
+        anyone or anything (`resolve_lookup(kind=None)`).
         """
-        if kind not in KINDS:
+        if kind is not None and kind not in KINDS:
             raise HTTPException(422, f"kind: one of {', '.join(KINDS)}")
         with lock:
             eng = _require_tenant(caller)
@@ -1174,7 +1177,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with lock:
             eng = _require_tenant(caller)
             if entity_id is None and person is not None:
-                decision, pid, cands = eng.resolve_lookup(person,
+                decision, pid, cands = eng.resolve_lookup(person, None,
                                                           note_vec=name_vec)
                 if decision == eng.ASK:
                     return {"nodes": [], "edges": [], "ambiguous": {

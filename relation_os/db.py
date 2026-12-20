@@ -675,6 +675,37 @@ def _v10_parked_extraction(con: sqlite3.Connection) -> None:
     con.execute("ALTER TABLE pending_reference ADD COLUMN extraction TEXT")
 
 
+def _v11_thing_kind(con: sqlite3.Connection) -> None:
+    """Entities may be things: an object, a document, a book, a project, an
+    idea, a skill — whatever the note-taker will name again ("the car", "Deep
+    Work"). SQLite cannot alter a CHECK, so the entity table is rebuilt with
+    every column and index it holds at v10 (ids kept: every row pointing at an
+    entity still points at the same one)."""
+    con.execute("""CREATE TABLE entity_v11(
+      id INTEGER PRIMARY KEY,
+      tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+      canonical_name TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'person'
+           CHECK(kind IN ('person','org','place','event','group','thing','self')),
+      importance REAL NOT NULL DEFAULT 1.0,
+      created_at REAL NOT NULL,
+      touch_every_days INTEGER,
+      touch_every_since TEXT
+    )""")
+    con.execute(
+        "INSERT INTO entity_v11(id, tenant_id, canonical_name, kind, importance, "
+        "created_at, touch_every_days, touch_every_since) "
+        "SELECT id, tenant_id, canonical_name, kind, importance, created_at, "
+        "touch_every_days, touch_every_since FROM entity")
+    con.execute("DROP TABLE entity")
+    con.execute("ALTER TABLE entity_v11 RENAME TO entity")
+    con.execute("CREATE INDEX entity_tenant ON entity(tenant_id)")
+    con.execute("CREATE UNIQUE INDEX entity_tenant_self ON entity(tenant_id) "
+                "WHERE kind='self'")
+    con.execute("CREATE INDEX entity_cadence ON entity(tenant_id) "
+                "WHERE touch_every_days IS NOT NULL")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -692,6 +723,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(8, "edge target index (circle members)", _v8_edge_target),
     Migration(9, "profile summary cache", _v9_profile_summary),
     Migration(10, "parked notes keep their extraction", _v10_parked_extraction),
+    Migration(11, "things are entities", _v11_thing_kind, rebuilds=("entity",)),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

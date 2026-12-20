@@ -3636,3 +3636,203 @@ def test_a_greeting_teaches_the_next_thing_worth_knowing(tmp_path, monkeypatch):
     assert "Meera" in later and "tell me about someone" not in later
     notes = c.get("/v1/export", headers={"X-User-Id": "telegram:7"}).json()["notes"]
     assert len(notes) == 1                                 # greetings stored nothing
+
+
+# ============ the second-brain keeper: things and their connections ===========
+# A user who tells the bot about their car, their passport, the books friends
+# recommend and the ideas they have — not only about people. Before migration
+# 11 a thing had no node: "car service due Saturday" was text under "you", so
+# nothing could link to the car, "/facts car" found nobody, and "Arjun
+# recommended Deep Work" had nowhere to point.
+
+def _thing_note(e, ext, text="note"):
+    e.extractor = _Fixed(lambda: ext)
+    return e.ingest(text)
+
+
+def _kinds(e):
+    return {r["canonical_name"]: r["kind"] for r in e.con.execute(
+        "SELECT canonical_name, kind FROM entity WHERE tenant_id=? "
+        "AND kind!='self'", (e.tenant_id,))}
+
+
+def _edges_named(e):
+    return sorted((r["a"], r["relation"], r["b"]) for r in e.con.execute(
+        "SELECT pa.canonical_name a, ed.relation, pb.canonical_name b "
+        "FROM edge ed JOIN entity pa ON pa.id=ed.entity_a "
+        "JOIN entity pb ON pb.id=ed.entity_b "
+        "WHERE ed.tenant_id=? AND ed.status='active'", (e.tenant_id,)))
+
+
+def test_an_older_file_upgrades_to_hold_things_and_keeps_every_row(tmp_path,
+                                                                   monkeypatch):
+    """Migration 11 rebuilds the entity table (SQLite cannot alter a CHECK):
+    a v10 file keeps every entity id, alias, fact, edge and rhythm, and then
+    accepts a thing — the same shape a fresh file has."""
+    from relation_os import db
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v10.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest(
+        "person: Arjun; alias: AJ; wrk: photographer; edge: Arjun friend user")
+    con.close()
+    v10 = tuple(m for m in db.MIGRATIONS if m.version <= 10)
+    monkeypatch.setattr(db, "MIGRATIONS", v10)
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 10)
+    db.upgrade_file(path)
+    con = db.connect(path)
+    con.execute("UPDATE entity SET touch_every_days=30, touch_every_since="
+                "'2026-01-01' WHERE canonical_name='Arjun'")
+    con.commit()
+    before = [tuple(r) for r in con.execute("SELECT * FROM entity ORDER BY id")]
+    rows = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("alias", "fact", "edge")}
+    con.close()
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    assert [tuple(r) for r in con.execute("SELECT * FROM entity ORDER BY id")
+            ] == before
+    assert {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in rows} == rows
+    assert list(con.execute("PRAGMA foreign_key_check")) == []
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    e = Engine(con, RuleExtractor(), tids["7"])
+    e.ingest("thing: car; evt: service due")
+    assert _kinds(e)["car"] == "thing"
+    assert e.cadence_of(_pid(e, "Arjun")) == 30
+
+
+def test_a_thing_is_a_node_its_facts_and_owner_hang_off():
+    e = make_engine("7")
+    e.ingest("thing: car; evt: service at the Maruti showroom @2026-12-26; "
+             "edge: user owns car")
+    e.ingest("thing: car; pre: needs new tyres")          # the same car, no ask
+    assert _kinds(e) == {"car": "thing"}
+    car = _pid(e, "car")
+    assert {f["text"] for f in e.active_facts(car)} == {
+        "service at the Maruti showroom", "needs new tyres"}
+    assert ("me", "owns", "car") in _edges_named(e)
+    assert e.describe_entity(car)["hint"] == "yours"       # never "your owns"
+
+
+def test_kinds_never_cross_match_and_a_name_lookup_finds_either():
+    """A thing named like a person stays two nodes; a lookup by name alone
+    asks between them — two exact holders in two kinds have no safe winner —
+    and one holder of any kind binds."""
+    e = make_engine("7")
+    e.ingest("person: Rust; wrk: plumber")
+    e.ingest("thing: Rust; int: want to learn it this year")
+    assert sorted(r[0] for r in e.con.execute(
+        "SELECT kind FROM entity WHERE canonical_name='Rust'")) == ["person", "thing"]
+    decision, _, ids = e.resolve_lookup("rust", None)
+    assert decision == e.ASK and len(ids) == 2
+    e.ingest("thing: Deep Work; int: on focus")
+    assert e.resolve_lookup("deep work", None)[:2] == (e.BIND, _pid(e, "Deep Work"))
+    assert e.resolve_lookup("deep work")[0] == e.NEW      # kind=person: nobody
+
+
+def test_an_undeclared_owned_or_made_thing_is_not_a_person():
+    """B16: the far end of owns/created never is a person — a model that
+    names the laptop only on the edge must not mint a person "laptop"; a
+    declared kind still wins ("Arjun owns a bakery" declared an org), and
+    "has" stays out of owns (kinship: "Arjun has a daughter")."""
+    from relation_os.extract import normalize_relation
+    e = make_engine("7")
+    _thing_note(e, Extraction(
+        entities=[EntityOut("Arjun", "person"), EntityOut("Crumbs", "org")],
+        edges=[EdgeOut("user", "owns", "laptop"), EdgeOut("Arjun", "owner", "Crumbs"),
+               EdgeOut("James Clear", "author", "Atomic Habits")]))
+    kinds = _kinds(e)
+    assert (kinds["laptop"], kinds["Crumbs"], kinds["Atomic Habits"]) == (
+        "thing", "org", "thing")
+    assert ("James Clear", "created", "Atomic Habits") in _edges_named(e)
+    assert normalize_relation("has") == "has"
+
+
+def test_a_recommendation_connects_a_friend_to_a_book(tmp_path, monkeypatch):
+    """"Arjun recommended Deep Work": the book is a node, the edge points from
+    the friend, and the book's own graph shows who it came from."""
+    c = _client(tmp_path)
+    h = {"X-User-Id": "telegram:7"}
+    _thing_note(c.app.state.make_engine("telegram:7"), Extraction(
+        entities=[EntityOut("Arjun", "person"), EntityOut("Deep Work", "thing")],
+        facts=[FactOut("Deep Work", "book on focus", "int")],
+        edges=[EdgeOut("Arjun", "suggested", "Deep Work")]),
+        "Arjun recommended Deep Work")
+    g = c.get("/v1/graph", params={"person": "deep work"}, headers=h).json()
+    assert {n["name"] for n in g["nodes"]} == {"Deep Work", "Arjun"}
+    assert [(x["relation"]) for x in g["edges"]] == ["recommended"]
+    book = c.get("/v1/facts", params={"person": "deep work"}, headers=h).json()
+    assert book["kind"] == "thing" and book["touchable"] is False
+    assert [f["text"] for f in book["facts"]] == ["book on focus"]
+
+
+def test_a_things_card_offers_no_touch_and_a_touch_on_it_is_refused(tmp_path,
+                                                                     monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.route(70, _msg(1, "thing: passport; evt: expires @2027-03-15"))
+    from relation_os import telegram_bot as tb
+    raw = tb.Bot.route(bot, 70, _msg(2, "/facts passport"))
+    assert "expires" in _text(raw) and not getattr(raw, "buttons", None)
+    assert "conversation" not in _text(raw)
+    h = {"X-User-Id": "telegram:7"}
+    pid = c.get("/v1/facts", params={"person": "passport"}, headers=h
+                ).json()["entity_id"]
+    r = c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"}, headers=h)
+    assert r.status_code == 404 and "not someone you talk to" in r.json()["detail"]
+    assert "[thing]" in bot.route(70, _msg(3, "/entities"))
+
+
+def test_a_timed_errand_on_a_thing_is_no_meeting_push():
+    """The pre-meeting push is about meeting someone: "car service at 10:00"
+    is the note-taker's own errand, like their own appointment."""
+    e = _utc_engine()
+    e.ingest("thing: car; evt: service @2026-04-16 10:00")
+    e.ingest("person: Arjun; evt: coffee @2026-04-16 10:00")
+    got = _claim(e, _ts(2026, 4, 16, 9, 45))
+    assert [d["entity"] for d in got if d["reason"] == "meeting"] == ["Arjun"]
+
+
+def test_namesake_things_are_asked_about_with_whose_each_is():
+    """Two things called "car" (mine, Arjun's) are a namesake question like
+    two Arjuns, and each chip says whose it is."""
+    e = make_engine("7")
+    e.ingest("thing: car; edge: user owns car")
+    e.ingest("person: Arjun")
+    asked = e.defer_or_ingest("thing: another car; edge: Arjun owns car")
+    ref = asked["pending_reference"]                # "another" never binds silently
+    assert ref.kind == "thing" and [e.describe_entity(i)["hint"]
+                                    for i in ref.candidate_ids] == ["yours"]
+    e.select_reference(ref.id, None)                # "someone else": Arjun's car
+    cars = [r[0] for r in e.con.execute(
+        "SELECT id FROM entity WHERE canonical_name='car' ORDER BY id")]
+    assert len(cars) == 2
+    hints = {e.describe_entity(i)["hint"] for i in cars}
+    assert hints == {"yours", "Arjun owns"}
+
+
+def test_a_restore_keeps_things_and_the_prompt_teaches_them():
+    from relation_os.llm_extract import PROMPT
+    e = make_engine("7")
+    e.ingest("thing: car; edge: user owns car; evt: service due")
+    dump = e.export()
+    e2 = make_engine("8")
+    e2.import_graph(e2.prepare_import(dump))
+    assert _kinds(e2) == {"car": "thing"}
+    assert ("me", "owns", "car") in _edges_named(e2)
+    assert "kind: person | org | place | event | group | thing." in PROMPT
+    assert '("Arjun\'s car")' in PROMPT
+
+
+def test_a_chip_reads_each_edge_from_the_right_side():
+    """"you parent Nisha" makes Nisha your child, and from an org's side its
+    hint names who works there — never "your parent" / "works at Doshak"."""
+    e = make_engine("7")
+    e.ingest("person: Nisha; edge: user parent Nisha")
+    e.ingest("org: Zohi; person: Doshak; edge: Doshak works_at Zohi")
+    assert e.describe_entity(_pid(e, "Nisha"))["hint"] == "your child"
+    assert e.describe_entity(_pid(e, "Zohi"))["hint"] == "Doshak works at"

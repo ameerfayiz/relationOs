@@ -19,7 +19,7 @@ from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
-                      INTERACTIONS, KINDS, NESTED_RELATIONS, ROLE_REF,
+                      INTERACTIONS, KIND_ORDER, KINDS, NESTED_RELATIONS, ROLE_REF, ROLE_WALK,
                       Extraction, FactOut, FactParticipantOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
@@ -43,6 +43,21 @@ DATE_TAU_DAYS = 14.0
 # graph, and "your knows" reads badly besides. describe_entity prefers a real
 # fact over it, and only falls back to it when there is nothing else to say.
 _GENERIC_SELF_RELATIONS = {"knows"}
+
+# A relation read from the note-taker's side when SELF is its subject ("you
+# own it"): "your <relation>" only reads right for a noun relation held
+# toward you ("your spouse"). Unlisted ones fall back to "you: <relation>".
+_SELF_SUBJECT_HINTS = {"owns": "yours", "works_at": "where you work",
+                       "studied_at": "where you studied", "leads": "you lead it",
+                       "located_in": "where you are", "member_of": "your circle",
+                       "recommended": "you recommended it",
+                       "created": "you made it"}
+
+_INVERSE_RELATIONS = {"parent": "child", "child": "parent"}
+
+# Kinds no one meets, calls or messages: the note-taker, and things. They are
+# never a touch's subject, a meeting's counterpart, or offered touch chips.
+UNTOUCHABLE_KINDS = ("self", "thing")
 
 # Proactive pushes.
 LEASE_S = 600                  # a claimed, unacknowledged push is retried after this
@@ -596,6 +611,9 @@ class Engine:
             (entity_id, self.tenant_id)).fetchone()
         if row is None or row["kind"] == "self":
             raise ValueError(f"unknown entity: {entity_id}")
+        if row["kind"] in UNTOUCHABLE_KINDS:
+            raise ValueError(f"{row['canonical_name']} is a {row['kind']}, "
+                             f"not someone you talk to")
         return row["canonical_name"]
 
     def prepare_touch(self, entity_id: int, name: str, channel: str,
@@ -1240,7 +1258,7 @@ class Engine:
         if base_id is None:
             # Role phrases bind people/orgs/places — try each entity kind.
             ids = []
-            for kind in ("person", "org", "place", "group", "event"):
+            for kind in KIND_ORDER:
                 ids = self._exact_candidates(base, kind)
                 if ids:
                     break
@@ -1274,7 +1292,7 @@ class Engine:
         for mention, pid in pid_of.items():
             if self._reference_key(mention) == key:
                 return pid
-        for kind in ("person", "org", "place", "group", "event"):
+        for kind in KIND_ORDER:
             ids = self._exact_candidates(base, kind)
             if ids:
                 return ids[0] if len(ids) == 1 else None
@@ -2132,7 +2150,7 @@ class Engine:
             f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) LIMIT {int(cap)}",
             (self.tenant_id, *reach, *reach)).fetchall()
 
-    def resolve_lookup(self, name: str, kind: str = "person",
+    def resolve_lookup(self, name: str, kind: str | None = "person",
                        note_vec: list[float] | None = None
                        ) -> tuple[str, int | None, list[int]]:
         """Resolve a name a READ path was handed: (decision, entity_id, ids).
@@ -2157,13 +2175,44 @@ class Engine:
         The mention IS the whole query here, so `transcript=name`: there is no
         surrounding note for s_ctx to score against. Pass `note_vec` to keep the
         embed outside the DB lock (invariant 16).
+
+        `kind=None` is a lookup by name alone ("/facts car", "/brief Zoho"):
+        whatever the name names, of any kind. Kinds never cross-match, so each
+        kind is resolved on its own and the answers compete under invariant
+        3's own rule — an exact name is structural: holders in ONE kind settle
+        the kind (the ordinary per-kind rules then apply, a namesake still
+        asks); holders in two kinds are a question; with no exact holder the
+        kinds whose ER found anyone are unioned, one kind binds as it would
+        alone, several ask.
         """
         if is_self_mention(name):            # "me": the one reserved node
             return self.BIND, self.self_id, [self.self_id]
+        if kind is None:
+            return self._resolve_any_kind(name, note_vec)
         kind = kind if kind in KINDS else "person"
         return self._resolve_mention(
             name, kind, name, note_vec,
             er.Corpus.load(self.con, self.tenant_id, kind))
+
+    def _resolve_any_kind(self, name: str, note_vec: list[float] | None
+                          ) -> tuple[str, int | None, list[int]]:
+        exact = {k: ids for k in KIND_ORDER
+                 if (ids := self._exact_candidates(name, k))}
+        if len(exact) > 1:
+            return self.ASK, None, [i for ids in exact.values() for i in ids]
+        kinds = tuple(exact) or KIND_ORDER
+        found = []
+        for k in kinds:
+            decision, pid, ids = self._resolve_mention(
+                name, k, name, note_vec, er.Corpus.load(self.con, self.tenant_id, k))
+            if decision != self.NEW or ids:
+                found.append((decision, pid, ids))
+        if len(found) == 1:
+            return found[0]
+        if not found:
+            return self.NEW, None, []
+        return self.ASK, None, [i for _, pid, ids in found
+                                for i in (ids or [pid]) if i is not None]
 
     def describe_entity(self, pid: int) -> dict:
         """Identify an entity well enough for a human to recognise it in a
@@ -2180,13 +2229,14 @@ class Engine:
         # the user) neither reads well as "your knows" nor tells two duplicates
         # apart, so it yields to a real distinguishing fact.
         self_edge = self.con.execute(
-            "SELECT relation FROM edge WHERE tenant_id=? AND status='active' AND "
+            "SELECT relation, entity_a FROM edge WHERE tenant_id=? "
+            "AND status='active' AND "
             "((entity_a=? AND entity_b=?) OR (entity_a=? AND entity_b=?)) "
             "LIMIT 1",
             (self.tenant_id, pid, self.self_id, self.self_id, pid)).fetchone()
         hint = None
         if self_edge and self_edge["relation"] not in _GENERIC_SELF_RELATIONS:
-            hint = f"your {self_edge['relation'].replace('_', ' ')}"
+            hint = self._self_hint(self_edge)
         if hint is None:                        # the single most-distinguishing fact
             top = self.briefing_by_id(pid, top=1)
             if top:
@@ -2202,12 +2252,29 @@ class Engine:
                 % ",".join("?" * len(_GENERIC_SELF_RELATIONS)),
                 (self.tenant_id, pid, pid, *_GENERIC_SELF_RELATIONS)).fetchone()
             if e:
-                other = e["nb"] if e["entity_a"] == pid else e["na"]
-                hint = f"{e['relation'].replace('_', ' ')} {other}"
+                rel = e["relation"].replace("_", " ")
+                # From the subject's side "works at Zoho"; from the object's
+                # "Doshak works at" — never "works at Doshak" for the org.
+                hint = (f"{rel} {e['nb']}" if e["entity_a"] == pid
+                        else f"{e['na']} {rel}")
         if hint is None and self_edge:          # last resort: "your knows" beats nothing
-            hint = f"your {self_edge['relation'].replace('_', ' ')}"
+            hint = self._self_hint(self_edge)
         return {"id": pid, "name": p["canonical_name"], "kind": p["kind"],
                 "hint": hint}
+
+    def _self_hint(self, edge) -> str:
+        """An edge with the note-taker, phrased from their side: "your spouse"
+        when it points at you, "yours" / "where you work" when you are its
+        subject — "your owns" and "your works at" read as nonsense."""
+        rel = edge["relation"]
+        if edge["entity_a"] == self.self_id:
+            if ROLE_WALK.get(rel) == "either":      # symmetric: spouse, friend …
+                pass
+            elif rel in _INVERSE_RELATIONS:          # "you parent X": your child
+                rel = _INVERSE_RELATIONS[rel]
+            else:
+                return _SELF_SUBJECT_HINTS.get(rel, f"you: {rel.replace('_', ' ')}")
+        return f"your {rel.replace('_', ' ')}"
 
     def merge_entity(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
@@ -2447,7 +2514,7 @@ class Engine:
             ids = [pid] if (self._owns_entity(pid) and pid != self.self_id) else []
         else:
             ids = []
-            for kind in ("person", "org", "place", "group", "event"):
+            for kind in KIND_ORDER:
                 ids = self._exact_candidates(name, kind)
                 if ids:
                     break
@@ -2942,8 +3009,10 @@ class Engine:
                 "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
                 "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
                 "AND f.event_date BETWEEN ? AND ? AND f.is_loop=0 "
-                "AND f.event_time IS NOT NULL AND p.kind!='self' "
-                "ORDER BY f.event_date, f.event_time", (self.tenant_id, lo, hi)):
+                "AND f.event_time IS NOT NULL AND p.kind NOT IN (%s) "
+                "ORDER BY f.event_date, f.event_time"
+                % ",".join("?" * len(UNTOUCHABLE_KINDS)),
+                (self.tenant_id, lo, hi, *UNTOUCHABLE_KINDS)):
             try:
                 at = _dt.datetime.combine(
                     _dt.date.fromisoformat(f["event_date"]),
@@ -3373,6 +3442,7 @@ class Engine:
         return {
             "entity_id": entity_id, "name": row["canonical_name"],
             "kind": row["kind"], "every_days": row["touch_every_days"],
+            "touchable": row["kind"] not in UNTOUCHABLE_KINDS,
             "rhythm": None if rhythm is None else {
                 "every_days": rhythm[0], "phrase": cadence_phrase(rhythm[0]),
                 "circle": rhythm[2]},
