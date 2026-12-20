@@ -630,6 +630,30 @@ def _month_occurrences(today: _dt.date) -> list[tuple[_dt.date, _dt.date]]:
     return out
 
 
+# A bare day of the month — "on the 25th", "by the 1st", "3rd" — names its
+# next occurrence. The ordinal suffix is required: a bare number ("3 more
+# months", "45000") is a count, not a day. Like a verb "may", a stray ordinal
+# ("4th floor") licenses only a date ON that day, which a model has no reason
+# to invent from it.
+_DAY_OF_MONTH = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\b", re.I)
+
+
+def _next_day_of_month(today: _dt.date, day: int) -> _dt.date | None:
+    """The first date on or after `today` whose day of the month is `day`
+    (a month without it — 31 in April, 30 in February — is skipped). The one
+    home of day-of-month arithmetic."""
+    y, m = today.year, today.month
+    for _ in range(13):
+        try:
+            d = _dt.date(y, m, day)
+        except ValueError:
+            d = None
+        if d is not None and d >= today:
+            return d
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return None
+
+
 _FUZZY_DATE = re.compile(                               # a real but imprecise span
     r"\b(?:next|last|this|coming|past|the)\s+(?:month|year|quarter|weekend|fortnight)\b"
     r"|\bin\s+(?:a|an|\d+)\s+(?:day|week|month|year)s?\b"
@@ -801,6 +825,10 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
         if _BARE_WEEKDAY[nm].search(text):
             licensed |= {days[f"this {nm}"].isoformat(),
                          days[f"next {nm}"].isoformat()}
+    # "on the 25th" licenses the 25th's next occurrence — and, through the
+    # repair below, puts a misread month back on it.
+    licensed |= {d.isoformat() for m in _DAY_OF_MONTH.finditer(text)
+                 if (d := _next_day_of_month(today, int(m.group(1))))}
     today_iso = today.isoformat()
     dated = [(f, normalize_event(f.event_date, f.event_time)[0])
              for f in ext.facts]

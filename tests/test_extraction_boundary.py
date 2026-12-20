@@ -231,6 +231,40 @@ def test_b5_a_month_with_no_day_licenses_a_date(transcript):
     assert out[0].event_date == "2027-03-15"
 
 
+@pytest.mark.parametrize("transcript,today,date", [
+    # live: Gemini stored 2026-12-25 for this, correctly, and B5 dropped it
+    ("Remind me to pay the electricity bill on the 25th", (2026, 12, 20),
+     "2026-12-25"),
+    ("pay rent by the 1st", (2026, 12, 20), "2027-01-01"),    # rolls the year
+    ("dentist on 3rd", (2026, 7, 22), "2026-08-03"),          # day already gone
+    ("renew insurance on the 31st", (2026, 4, 2), "2026-05-31"),  # no 31 April
+    ("call the bank on the 22nd", (2026, 7, 22), None),       # today: not future
+])
+def test_b5_a_bare_day_of_month_licenses_its_next_occurrence(transcript,
+                                                             today, date):
+    """"on the 25th" names one day — the next 25th — as surely as "next
+    Friday" does; without a rule for it the model's correct date was thrown
+    away and the reminder never fired."""
+    want = date or "2026-08-22"
+    out = _b5(transcript, [{"text": "pay", "category": "evt", "is_loop": True,
+                            "event_date": want}], *today)
+    assert out[0].event_date == date
+
+
+def test_b5_a_bare_day_of_month_repairs_a_misread_month_and_needs_a_suffix():
+    """The next occurrence is computed here, so a model that put the 25th in
+    the wrong month is repaired onto it; a plain count ("3 more months",
+    "45000") is not a day and licenses nothing."""
+    out = _b5("pay the electricity bill on the 25th", [
+        {"text": "pay", "category": "evt", "is_loop": True,
+         "event_date": "2027-01-25"}], 2026, 12, 20)
+    assert out[0].event_date == "2026-12-25"
+    out = _b5("laptop EMI 45000, 3 more months left", [
+        {"text": "EMI", "category": "wrk", "event_date": "2027-01-03"}],
+        2026, 12, 20)
+    assert out[0].event_date is None
+
+
 def test_b5_a_month_word_licenses_only_its_own_month():
     """A month word is evidence for THAT month: "may" and "march" are verbs
     too, so they cannot wave an invented January date through — and naming
