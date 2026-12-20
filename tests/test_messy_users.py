@@ -4222,3 +4222,119 @@ def test_an_older_file_gains_er_outcomes_and_keeps_its_scoring_rows(tmp_path,
     assert {a[len(before[0]):] for a in after} == {(None, None, None)}
     assert _shape(con) == _shape(db.connect(":memory:"))
     assert list(con.execute("PRAGMA foreign_key_check")) == []
+
+
+# ============ the operator: pooled calibration, numbers only ===================
+# The person running a hosted deployment asks "can matching learn from what my
+# users answered?" — without any one user's names leaving their graph, without
+# a handful of users speaking for everyone, and without anything changing
+# until a human reviews it.
+
+def _labelled_deployment(n_tenants, rows_each, w=(1.6, 1.0, -0.4), seed=7,
+                         mention="Zxqv Secretname"):
+    """A deployment whose users answered `rows_each` questions each, the
+    answers drawn from a known P(same) = sigmoid(w·(bits, s_ctx, 1))."""
+    import math
+    import random
+    from relation_os import db
+    rng = random.Random(seed)
+    con = db.connect(":memory:")
+    for t in range(n_tenants):
+        tid = db.ensure_tenant(con, db.Identity("telegram", str(1000 + t)))
+        for _ in range(rows_each):
+            bits, ctx = rng.uniform(-4, 5), rng.uniform(0, 1)
+            p = 1 / (1 + math.exp(-(w[0] * bits + w[1] * ctx + w[2])))
+            con.execute(
+                "INSERT INTO er_log(tenant_id, mention, candidate_entity, p, "
+                "decision, bits, s_ctx, outcome, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,0)",
+                (tid, mention, 1, p, "confirm", bits, ctx,
+                 "same" if rng.random() < p else "different"))
+    con.commit()
+    return con
+
+
+def test_a_proposal_needs_twenty_users_and_says_why_not():
+    from relation_os import calibrate
+    con = _labelled_deployment(19, 80)
+    r = calibrate.propose_er_weights(con)
+    assert r["proposal"] is None and r["tenants"] == 19
+    assert "at least 20 users (have 19)" in calibrate.er_report(con)
+
+
+def test_pooled_answers_recover_the_weights_that_produced_them():
+    from relation_os import calibrate
+    con = _labelled_deployment(25, 80)
+    r = calibrate.propose_er_weights(con)
+    p = r["proposal"]
+    assert abs(p["W_BITS"] - 1.6) < 0.3 and abs(p["BIAS"] + 0.4) < 0.5
+    assert r["proposed"]["log_loss"] <= r["current"]["log_loss"]
+    text = calibrate.er_report(con)
+    assert "proposed W_BITS=" in text and "nothing was written" in text
+
+
+def test_one_heavy_user_cannot_outvote_everyone_and_no_name_is_read():
+    from relation_os import calibrate
+    con = _labelled_deployment(24, 40)
+    heavy = _labelled_deployment(1, 3000, w=(-2.0, 0.0, 0.0), seed=9)
+    tid = con.execute("INSERT INTO tenant(created_at) VALUES(0)").lastrowid
+    con.executemany(
+        "INSERT INTO er_log(tenant_id, mention, candidate_entity, p, decision, "
+        "bits, s_ctx, outcome, created_at) VALUES(?,?,?,?,?,?,?,?,0)",
+        [(tid, *r) for r in heavy.execute(
+            "SELECT mention, candidate_entity, p, decision, bits, s_ctx, outcome "
+            "FROM er_log")])
+    con.commit()
+    samples, tenants = calibrate.labelled_samples(con)
+    assert tenants == 25
+    assert len(samples) == 24 * 40 + calibrate.MAX_ROWS_PER_TENANT
+    read: list[str] = []
+    con.set_trace_callback(read.append)
+    before = con.total_changes
+    report = calibrate.er_report(con)
+    con.set_trace_callback(None)
+    assert con.total_changes == before                      # never writes
+    assert not any("mention" in sql for sql in read)        # never reads a name
+    assert "Zxqv" not in report and "Secretname" not in report
+    assert calibrate.propose_er_weights(con)["proposal"]["W_BITS"] > 0
+
+
+def test_answers_that_ignore_the_name_get_no_proposal():
+    from relation_os import calibrate
+    con = _labelled_deployment(25, 80, w=(-1.0, 0.5, 0.0))
+    r = calibrate.propose_er_weights(con)
+    assert r["proposal"] is None and "W_BITS" in r["reason"]
+
+
+def test_calibrate_reads_a_real_deployment_and_touches_nothing(tmp_path,
+                                                              capsys):
+    """Twenty users each answer one "which Arjun?" — the labels pool across
+    the deployment; the command opens the file read-only and leaves it
+    byte-identical, and a missing file is reported, never created."""
+    import hashlib
+    from relation_os import calibrate, db
+    from relation_os.extract import RuleExtractor
+    path = tmp_path / "graph.db"
+    con = db.connect(str(path))
+    for t in range(20):
+        e = Engine(con, RuleExtractor(),
+                   db.ensure_tenant(con, db.Identity("telegram", str(500 + t))))
+        _two_arjuns(e)
+        res = e.defer_or_ingest("person: Arjun; int: kites")
+        e.select_reference(res["pending_reference"].id,
+                           res["pending_reference"].candidate_ids[0])
+    con.commit()
+    samples, tenants = calibrate.labelled_samples(con)
+    assert tenants == 20 and {s[2] for s in samples} == {0, 1}
+    con.close()
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text(f"db:\n  path: {path}\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert calibrate.main(["--config", str(cfg)]) == 0
+    out = capsys.readouterr().out
+    assert "from 20 user(s)" in out
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    cfg.write_text(f"db:\n  path: {tmp_path / 'nope.db'}\n")
+    calibrate.main(["--config", str(cfg)])
+    assert "no database" in capsys.readouterr().out
+    assert not (tmp_path / "nope.db").exists()

@@ -894,7 +894,9 @@ def _is_file_db(path: str) -> bool:
     return bool(path) and path != ":memory:" and not path.startswith("file:")
 
 
-def _open_readonly(path: str) -> sqlite3.Connection:
+def open_readonly(path: str) -> sqlite3.Connection:
+    """A reader of an existing file at ANY version (inspect, backup,
+    calibrate): opening it creates, migrates and writes nothing."""
     con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     return con
@@ -904,7 +906,7 @@ def inspect(path: str) -> SchemaStatus:
     """Where a database file stands, read-only: nothing is created or changed."""
     if not _is_file_db(path) or not os.path.exists(path) or os.path.getsize(path) == 0:
         return SchemaStatus(path, False, 0, MIGRATIONS)
-    con = _open_readonly(path)
+    con = open_readonly(path)
     try:
         if _is_legacy_db(con):
             raise SchemaError(LEGACY_ERROR)
@@ -981,7 +983,7 @@ def backup(src_path: str, dest_path: str) -> Backup:
     partial = dest_path + ".partial"
     os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     try:
-        src = _open_readonly(src_path)
+        src = open_readonly(src_path)
         dst = sqlite3.connect(partial)
         try:
             src.backup(dst)                            # pages=-1: one step

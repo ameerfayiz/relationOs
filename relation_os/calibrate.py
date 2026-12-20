@@ -1,4 +1,5 @@
-"""Propose correction thresholds (T_RETRACT / T_ASK) for the ACTIVE embedder.
+"""Propose correction thresholds (T_RETRACT / T_ASK) for the ACTIVE embedder,
+and ER weights (W_BITS / W_CTX / BIAS) from what users answered.
 
 correct.py's 0.45/0.25 are calibrated to the lexical hashing embedder; CLAUDE.md
 requires re-tuning when embed.py becomes semantic. This replays a fixture of
@@ -10,9 +11,24 @@ separate the two clusters. It also summarizes er_log P values if present.
 
 Copy the proposed lines into config.yaml under `embed:` — nothing is written
 automatically (the human reviews the separation first).
+
+The ER section fits the probability ER's decisions read, P(same) =
+sigmoid(W_BITS·bits + W_CTX·s_ctx + BIAS), to the scoring passes users settled
+(er_log.outcome — a tapped "which Arjun?", a merge, a split). It pools every
+tenant of the deployment, as NUMBERS ONLY: the read selects bits, s_ctx and the
+label — never a mention, an entity, a note — and the report prints aggregates.
+A proposal needs answers from at least MIN_TENANTS users (a k-anonymity floor:
+fewer, and the "pooled" weights describe a handful of people) and caps each
+user's share (MAX_ROWS_PER_TENANT, newest first) so one heavy user cannot steer
+everyone's matching. The output is evidence for changing er.py's math
+constants (CLAUDE.md: with justification and tests) — never applied here.
+Labels come from where the system asked or was corrected, so they describe the
+gray zone, not the silent matches nobody questioned; the report says what the
+proposal would change there, and the human decides.
 """
 from __future__ import annotations
 
+import math
 import sys
 
 from . import config as cfg_mod
@@ -64,6 +80,136 @@ def propose_thresholds(embedder, pairs=CALIBRATION_PAIRS
     return round(t_retract, 2), round(t_ask, 2), stats
 
 
+MIN_TENANTS = 20             # k-anonymity floor for a pooled proposal
+MAX_ROWS_PER_TENANT = 500    # newest labelled rows one tenant contributes
+MIN_PER_CLASS = 20           # both answers must be seen to fit a boundary
+RIDGE = 1e-3                 # keeps a separable sample from diverging
+
+
+def labelled_samples(con, per_tenant: int = MAX_ROWS_PER_TENANT
+                     ) -> tuple[list[tuple[float, float, int]], int]:
+    """(bits, s_ctx, same) for every labelled scoring row, at most
+    `per_tenant` (newest) per tenant, and how many tenants answered. Numbers
+    only. A context-skipped candidate (s_ctx NULL) scored with 0, as `resolve`
+    did. An offline, operator-run read: it walks er_log once."""
+    rows = con.execute(
+        "SELECT tenant_id, bits, s_ctx, outcome FROM ("
+        " SELECT tenant_id, bits, s_ctx, outcome, ROW_NUMBER() OVER ("
+        "  PARTITION BY tenant_id ORDER BY id DESC) AS n FROM er_log"
+        " WHERE outcome IN ('same', 'different') AND bits IS NOT NULL)"
+        " WHERE n <= ?", (per_tenant,)).fetchall()
+    tenants = len({r[0] for r in rows})
+    return ([(float(r[1]), float(r[2] or 0.0), int(r[3] == "same"))
+             for r in rows], tenants)
+
+
+def _solve3(a: list[list[float]], b: list[float]) -> list[float]:
+    """Gaussian elimination with partial pivoting (3x3: no numpy, invariant 8)."""
+    m = [row[:] + [v] for row, v in zip(a, b)]
+    for c in range(3):
+        piv = max(range(c, 3), key=lambda r: abs(m[r][c]))
+        m[c], m[piv] = m[piv], m[c]
+        for r in range(3):
+            if r != c and m[c][c]:
+                f = m[r][c] / m[c][c]
+                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
+    return [m[i][3] / m[i][i] if m[i][i] else 0.0 for i in range(3)]
+
+
+def fit_er_weights(samples, iterations: int = 50) -> tuple[float, float, float]:
+    """(W_BITS, W_CTX, BIAS) maximizing the labels' likelihood — logistic
+    regression by Newton's method with a small ridge, from er.py's current
+    constants as the start."""
+    from . import er
+    w = [er.W_BITS, er.W_CTX, er.BIAS]
+    for _ in range(iterations):
+        grad = [-RIDGE * w[0], -RIDGE * w[1], 0.0]
+        hess = [[RIDGE, 0.0, 0.0], [0.0, RIDGE, 0.0], [0.0, 0.0, 1e-9]]
+        for bits, ctx, y in samples:
+            x = (bits, ctx, 1.0)
+            p = 1 / (1 + math.exp(-max(-30.0, min(30.0, sum(
+                wi * xi for wi, xi in zip(w, x))))))
+            for i in range(3):
+                grad[i] += (y - p) * x[i]
+                for j in range(3):
+                    hess[i][j] += p * (1 - p) * x[i] * x[j]
+        step = _solve3(hess, grad)
+        w = [wi + si for wi, si in zip(w, step)]
+        if max(abs(si) for si in step) < 1e-6:
+            break
+    return w[0], w[1], w[2]
+
+
+def _quality(samples, w_bits: float, w_ctx: float, bias: float) -> dict:
+    """What a weight set does to the labelled rows at the current thresholds
+    (P alone — the margin and clash rules on top are unchanged): the share of
+    `different` rows it would auto-merge (the silent-merge risk), the share of
+    `same` rows it would still ask about (the ask burden), and the log-loss."""
+    from . import er
+    diff = [s for s in samples if not s[2]]
+    same = [s for s in samples if s[2]]
+    loss = 0.0
+
+    def prob(s):
+        z = w_bits * s[0] + w_ctx * s[1] + bias
+        return 1 / (1 + math.exp(-max(-30.0, min(30.0, z))))
+    for s in samples:
+        p = min(1 - 1e-9, max(1e-9, prob(s)))
+        loss -= math.log(p if s[2] else 1 - p)
+    return {
+        "silent_merge": sum(prob(s) >= er.T_MATCH for s in diff) / max(1, len(diff)),
+        "asked_right": sum(er.T_CONFIRM <= prob(s) < er.T_MATCH for s in same)
+        / max(1, len(same)),
+        "log_loss": loss / max(1, len(samples))}
+
+
+def propose_er_weights(con, min_tenants: int = MIN_TENANTS,
+                       per_tenant: int = MAX_ROWS_PER_TENANT) -> dict:
+    """The pooled proposal, or the reason there is none. Never writes."""
+    from . import er
+    samples, tenants = labelled_samples(con, per_tenant)
+    out = {"tenants": tenants, "samples": len(samples), "proposal": None}
+    n_same = sum(s[2] for s in samples)
+    if tenants < min_tenants:
+        out["reason"] = (f"needs answers from at least {min_tenants} users "
+                         f"(have {tenants})")
+        return out
+    if min(n_same, len(samples) - n_same) < MIN_PER_CLASS:
+        out["reason"] = (f"needs at least {MIN_PER_CLASS} answers of each kind "
+                         f"(have {n_same} same, {len(samples) - n_same} different)")
+        return out
+    w_bits, w_ctx, bias = fit_er_weights(samples)
+    if w_bits <= 0:
+        out["reason"] = ("the answers do not support name evidence at all "
+                         f"(fitted W_BITS={w_bits:.2f}) — no proposal")
+        return out
+    out["proposal"] = {"W_BITS": round(w_bits, 2), "W_CTX": round(w_ctx, 2),
+                       "BIAS": round(bias, 2)}
+    out["current"] = _quality(samples, er.W_BITS, er.W_CTX, er.BIAS)
+    out["proposed"] = _quality(samples, w_bits, w_ctx, bias)
+    return out
+
+
+def er_report(con) -> str:
+    """The ER section of `relation-os calibrate`: aggregates only."""
+    r = propose_er_weights(con)
+    head = f"ER answers: {r['samples']} labelled passes from {r['tenants']} user(s)"
+    if r["proposal"] is None:
+        return f"{head}\nER weights: {r['reason']}"
+    from . import er
+    p, cur, new = r["proposal"], r["current"], r["proposed"]
+    return "\n".join((
+        head,
+        f"current  W_BITS={er.W_BITS} W_CTX={er.W_CTX} BIAS={er.BIAS}: "
+        f"silent merges {cur['silent_merge']:.1%}, right answers asked "
+        f"{cur['asked_right']:.1%}, log-loss {cur['log_loss']:.3f}",
+        f"proposed W_BITS={p['W_BITS']} W_CTX={p['W_CTX']} BIAS={p['BIAS']}: "
+        f"silent merges {new['silent_merge']:.1%}, right answers asked "
+        f"{new['asked_right']:.1%}, log-loss {new['log_loss']:.3f}",
+        "(er.py math constants: change them by hand, with the tests — "
+        "nothing was written)"))
+
+
 def _erlog_summary(con) -> str:
     rows = con.execute("SELECT p, decision FROM er_log").fetchall()
     if not rows:
@@ -90,8 +236,18 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  t_retract: {t_retract}")
     print(f"  t_ask: {t_ask}")
     try:
-        con = db.connect(cfg.db_path)
-        print(_erlog_summary(con))
+        status = db.inspect(cfg.db_path)
+        if not status.exists:
+            raise LookupError(f"no database at {cfg.db_path}")
+        if status.pending:
+            raise LookupError("the file predates ER outcomes — run "
+                              "`relation-os migrate` first")
+        con = db.open_readonly(cfg.db_path)     # a reader: creates nothing
+        try:
+            print(_erlog_summary(con))
+            print(er_report(con))
+        finally:
+            con.close()
     except Exception as exc:                                    # noqa: BLE001
         print(f"er_log: unavailable ({exc})")
     return 0
