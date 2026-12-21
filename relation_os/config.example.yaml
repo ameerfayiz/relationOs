@@ -72,3 +72,10 @@ chat:
   small_talk: true        # "hi"/"thanks" get a friendly reply that teaches one
                           # feature you haven't used yet (one LLM call each;
                           # without llm.provider, just the tip)
+
+auth:
+  # App sign-in (the phone app; the bot and the Mini App need none of this).
+  # provider -> the OAuth client ids your apps sign in with, e.g.
+  #   oidc_clients: {google: ["1234-abc.apps.googleusercontent.com"]}
+  # An ID token issued to any other app is refused. {} = app sign-in off.
+  oidc_clients: {}

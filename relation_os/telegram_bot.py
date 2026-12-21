@@ -76,6 +76,12 @@ CLEAR_CONFIRM = "delete everything"
 API_PREFIX = "/v1"
 # The identity namespace this client asserts users in (db.Identity.provider).
 IDENTITY_PROVIDER = "telegram"
+# An app links its account by opening t.me/<bot>?start=link_<code> (the code
+# from POST /v1/auth/link): Telegram delivers it as "/start link_<code>", which
+# is `/link <code>` — also typeable, for a phone without Telegram on it.
+LINK_START_PREFIX = "link_"
+# Sign-in providers as the user knows them (the server's provider names).
+PROVIDER_NAMES = {"google": "Google", "telegram": "Telegram"}
 # server.IDEMPOTENCY_HEADER, pinned equal by test. Every note-writing call
 # carries "<chat_id>:<message_id>": one Telegram message is one request, so a
 # retry of it can never save the note twice.
@@ -190,7 +196,10 @@ _HELP_TEXT = (
     "/import - how to import contacts, or restore a whole graph from /export\n"
     "/clear - erase everything I remember about you (asks first; no undo)\n"
     "/deleteaccount - delete your account and all your data (asks first; no undo)\n"
-    "/timezone <IANA> - set your timezone (e.g. Asia/Kolkata)"
+    "/timezone <IANA> - set your timezone (e.g. Asia/Kolkata)\n"
+    "/link <code> - open the same memories in the phone app (the app gives "
+    "you the code — or just tap its 'Link Telegram' button)\n"
+    "/devices - where you're signed in; sign a lost phone out"
 )
 
 # Every command's usage line IS its /help line: one source, so a command can
@@ -209,7 +218,10 @@ def _parse_command(text: str) -> tuple[str, str] | None:
         return None
     head, _, arg = text.strip().partition(" ")
     cmd = head.split("@", 1)[0].lower()
-    return _ALIASES.get(cmd, cmd), arg.strip()
+    arg = arg.strip()
+    if cmd == "/start" and arg.startswith(LINK_START_PREFIX):
+        return "/link", arg[len(LINK_START_PREFIX):]      # a deep link from the app
+    return _ALIASES.get(cmd, cmd), arg
 
 
 def _needs_arg(cmd: str) -> bool:
@@ -611,6 +623,7 @@ class Bot:
         # the decision. scope ("graph" | "account", the server's ClearIn.scope),
         # parked_at.
         self._pending_clear: dict[int, tuple[str, float]] = {}
+        self._pending_link: dict[int, tuple[str, float]] = {}   # uid -> (code, parked_at)
 
     def internal_headers(self) -> dict:
         """The bot's own credential: proof the caller is this bot."""
@@ -814,6 +827,64 @@ class Bot:
             "restore all of this later.",
             [[{"text": "🗑 Yes — delete everything", "callback_data": "ci"},
               {"text": "✋ Cancel", "callback_data": "cx"}]])
+
+    def _offer_link(self, user_id: int, code: str) -> str | Reply:
+        """/link (or the app's deep link) asks; the tap links. A link code is
+        a way into this user's memories, so the warning names the device and
+        the match number the app shows: a link someone else sent shows a
+        number their own phone does not. The server is only asked what WOULD
+        be linked here — nothing changes before the tap."""
+        r = _http("POST", f"{self.api}/auth/link/confirm",
+                  {"code": code, "confirm": False},
+                  headers=self.tenant_headers(user_id))
+        if r["linked"]:
+            return "🔗 that app already opens your memories — nothing to do."
+        self._pending_link[user_id] = (code, time.time())
+        device = f"“{r['device']}”" if r["device"] else "a phone"
+        via = PROVIDER_NAMES.get(r["provider"], r["provider"])
+        return Reply(
+            f"🔗 Link the app on {device} (signed in with {via})?\n\n"
+            f"Your app shows the number {r['match']}. Tap Link only if it shows "
+            "that number and it is YOUR phone: it will open everything I "
+            "remember about you, and what you tell either of us lands in one "
+            "place.\n\n"
+            "If you didn't just tap 'Link Telegram' in the app yourself, tap "
+            "Cancel — someone may be trying to get into your memories.",
+            [[{"text": f"🔗 Link — I see {r['match']}", "callback_data": "li"},
+              {"text": "✋ Cancel", "callback_data": "lx"}]])
+
+    def _run_link(self, user_id: int) -> str:
+        """Consumed on the first tap, like a restore or a clear: a chip left in
+        the scrollback must not link a code someone sent later."""
+        parked = self._pending_link.pop(user_id, None)
+        if parked is None or time.time() - parked[1] > self.RESTORE_TTL:
+            return "✋ that isn't open any more — tap 'Link Telegram' in the app again."
+        r = _http("POST", f"{self.api}/auth/link/confirm",
+                  {"code": parked[0], "confirm": True},
+                  headers=self.tenant_headers(user_id))
+        if r["kept"] == "other":
+            return ("🔗 linked — this chat now opens the memories you saved in "
+                    "the app (it had none here yet).")
+        return ("🔗 linked — the app now opens everything I remember about you. "
+                "/devices shows where you're signed in.")
+
+    def _devices(self, th: dict) -> str | Reply:
+        """Where this account is signed in, with a sign-out chip per device —
+        a lost phone is cut off from the chat it is not in."""
+        r = _http("GET", f"{self.api}/auth/sessions", headers=th)
+        via = ", ".join(PROVIDER_NAMES.get(p, p) for p in r["providers"])
+        if not r["sessions"]:
+            return (f"📱 no app is signed in — you reach your memories through "
+                    f"{via}.")
+        lines = [f"📱 signed in ({len(r['sessions'])}) — sign-ins: {via}"]
+        chips = []
+        for s in r["sessions"]:
+            name = s["device"] or "a phone"
+            lines.append(f"• {name} · {PROVIDER_NAMES.get(s['provider'], s['provider'])}"
+                         f" · active {s['active']}")
+            chips.append([{"text": f"📴 sign out {name}"[:60],
+                           "callback_data": f"dv:{s['id']}"}])
+        return Reply("\n".join(lines), chips)
 
     def _run_clear(self, user_id: int) -> str:
         """Consumed on the first tap, like a restore: a chip left in the scrollback
@@ -1288,19 +1359,20 @@ class Bot:
         return sent
 
     def push_roster(self) -> list[int]:
-        """Who proactive briefings go to: the allow-list when there is one,
-        otherwise every Telegram identity the server knows — a hosted bot with
-        open signups has no list in its config, but its identities are exactly
-        the people who have used it. Re-read every cycle so new users join. A
-        Telegram subject is a user id, which is the private chat's id; anything
-        else is not a chat this bot can push to."""
-        allowed = self.cfg.telegram.allowed_user_ids
-        if allowed:
-            return list(allowed)
+        """Who to claim pushes for THIS cycle: the Telegram identities whose
+        tenant the server says may have something due now (`due=true` — the
+        server keeps each tenant's next push moment, so a cycle costs the
+        users with something to push, not every user), narrowed to the
+        allow-list when there is one. Re-read every cycle so new users join.
+        A Telegram subject is a user id, which is the private chat's id;
+        anything else is not a chat this bot can push to."""
         r = _http("GET", f"{self.api}/tenants/push-roster?"
-                  + urllib.parse.urlencode({"provider": IDENTITY_PROVIDER}),
+                  + urllib.parse.urlencode({"provider": IDENTITY_PROVIDER,
+                                            "due": "true"}),
                   headers=self.internal_headers())
-        return [int(s) for s in r["subjects"] if s.isdigit()]
+        due = [int(s) for s in r["subjects"] if s.isdigit()]
+        allowed = set(self.cfg.telegram.allowed_user_ids)
+        return [uid for uid in due if uid in allowed] if allowed else due
 
     def push_all_due(self) -> int:
         """One push cycle over the roster. A failure for one user (blocked the
@@ -1508,6 +1580,10 @@ class Bot:
                         else "🕑 timezone cleared (server-local)")
             if text.startswith("/help"):
                 return _HELP_TEXT
+            if text.startswith("/link "):
+                return self._offer_link(user_id, text[6:].strip())
+            if text.startswith("/devices"):
+                return self._devices(th)
             if text.startswith("/photo "):
                 return self.photo_of(chat_id, text[7:], user_id)
             if command is not None:      # a listed command with no branch here
@@ -1641,6 +1717,15 @@ class Bot:
             if parts[0] == "cx":
                 self._pending_clear.pop(uid, None)
                 return "✋ cancelled — everything is still here."
+            if parts[0] == "li":                   # confirmed: link the app
+                return self._run_link(uid)
+            if parts[0] == "lx":
+                self._pending_link.pop(uid, None)
+                return "✋ not linked — nothing was changed."
+            if parts[0] == "dv":                   # sign one device out
+                _http("DELETE", f"{self.api}/auth/sessions/{int(parts[1])}",
+                      headers=th)
+                return "📴 signed out — that device can't open your memories now."
         except urllib.error.HTTPError as e:
             return _http_error_text(e)
         except Exception as e:                                    # noqa: BLE001

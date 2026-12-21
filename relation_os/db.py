@@ -770,6 +770,87 @@ def _v14_note_search(con: sqlite3.Connection) -> None:
     con.execute("INSERT INTO note_fts(note_fts) VALUES('rebuild')")
 
 
+def _v15_auth_sessions(con: sqlite3.Connection) -> None:
+    """App sign-in sessions (`sessions.SessionStore`). A row is one signed-in
+    device: the identity it signed in as (provider, subject — never a tenant
+    id, so linking that identity to another tenant carries its sessions with
+    it), SHA-256 hashes of its access and refresh tokens (a copy of the file
+    signs nobody in), their expiries, the refresh token it rotated away from
+    (`prev_refresh_hash`: presenting that one again means it was stolen, and
+    the session ends), and at most one pending account-link code. Account
+    data, not graph: not in `_WIPE_ORDER` (a /clear keeps you signed in), not
+    exported; `delete_tenant` and `unlink_identity` end an identity's
+    sessions with it."""
+    con.execute("""CREATE TABLE auth_session(
+      id INTEGER PRIMARY KEY,
+      provider TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      device TEXT NOT NULL DEFAULT '',
+      access_hash TEXT NOT NULL UNIQUE,
+      access_expires REAL NOT NULL,
+      refresh_hash TEXT NOT NULL UNIQUE,
+      prev_refresh_hash TEXT,
+      refresh_expires REAL NOT NULL,
+      link_hash TEXT UNIQUE,
+      link_expires REAL,
+      created_at REAL NOT NULL,
+      refreshed_at REAL NOT NULL,
+      FOREIGN KEY(provider, subject) REFERENCES tenant_identity(provider, subject)
+    )""")
+    con.execute("CREATE INDEX auth_session_identity "
+                "ON auth_session(provider, subject)")
+    con.execute("CREATE INDEX auth_session_prev ON auth_session(prev_refresh_hash) "
+                "WHERE prev_refresh_hash IS NOT NULL")
+
+
+# What a push is computed from: a write to any of these can make something
+# due sooner than the tenant's stored wake time (`tenant.push_at`), so it
+# resets it (0 = "ask again at the next cycle"). Columns, not whole rows: a
+# fact's vector or a rename changes no timing. Deletes are absent — a removed
+# row can only make a push due LATER, and an early wake finds nothing. Today
+# every update that could bring a push sooner also writes a new row (a snooze
+# or an edit copies the fact); `fact_push_au` keeps a future one (an undo that
+# revives a fact) from depending on that.
+_PUSH_TRIGGERS = (
+    ("fact_push_ai", "AFTER INSERT ON fact", "", "NEW.tenant_id"),
+    ("fact_push_au", "AFTER UPDATE OF status, entity_id, event_date, event_time, "
+     "recurrence, is_loop, interaction, category ON fact", "", "NEW.tenant_id"),
+    ("participant_push_ai", "AFTER INSERT ON fact_participant", "", "NEW.tenant_id"),
+    ("participant_push_au", "AFTER UPDATE OF entity_id ON fact_participant", "",
+     "NEW.tenant_id"),
+    ("entity_push_ai", "AFTER INSERT ON entity",
+     "WHEN NEW.touch_every_days IS NOT NULL", "NEW.tenant_id"),
+    ("entity_push_au", "AFTER UPDATE OF touch_every_days, touch_every_since, kind "
+     "ON entity", "", "NEW.tenant_id"),
+    ("edge_push_ai", "AFTER INSERT ON edge",
+     "WHEN NEW.relation='member_of'", "NEW.tenant_id"),
+    ("edge_push_au", "AFTER UPDATE OF status ON edge",
+     "WHEN NEW.relation='member_of'", "NEW.tenant_id"),
+    ("tenant_push_tz", "AFTER UPDATE OF tz ON tenant",
+     "WHEN NEW.tz IS NOT OLD.tz", "NEW.id"),
+)
+
+
+def _v16_push_schedule(con: sqlite3.Connection) -> None:
+    """When to look at a tenant's pushes again. `tenant.push_at` (UTC epoch
+    seconds) is the earliest moment anything could become pushable — the next
+    digest opening in the tenant's clock, the next timed reminder or
+    pre-meeting lead, a lease that lapses — computed by `Engine.claim_due`
+    after it claims; 0 = unknown, look now. The push roster reads only the
+    tenants whose moment has come (`tenant_push_at`, a range seek), so a push
+    cycle costs the users with something due, not every user. A write that can
+    move a push earlier resets it by trigger (`_PUSH_TRIGGERS`): no write path
+    — server, CLI or one added later — can forget to. `notification_pending`
+    serves the lease read: unacknowledged rows only, a handful per tenant."""
+    con.execute("ALTER TABLE tenant ADD COLUMN push_at REAL NOT NULL DEFAULT 0")
+    con.execute("CREATE INDEX tenant_push_at ON tenant(push_at)")
+    con.execute("CREATE INDEX notification_pending ON notification_log"
+                "(tenant_id, created_at) WHERE delivered_at IS NULL")
+    for name, event, when, tid in _PUSH_TRIGGERS:
+        con.execute(f"CREATE TRIGGER {name} {event} {when} BEGIN "
+                    f"UPDATE tenant SET push_at=0 WHERE id={tid} AND push_at<>0; END")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -792,6 +873,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(13, "ER outcomes: the user's answer on the pass it settles",
               _v13_er_outcomes),
     Migration(14, "full-text search over the notes", _v14_note_search),
+    Migration(15, "app sign-in sessions", _v15_auth_sessions),
+    Migration(16, "push schedule: each tenant's next wake", _v16_push_schedule),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -1126,19 +1209,84 @@ def delete_tenant(con: sqlite3.Connection, tenant_id: int) -> None:
     inverse. The caller owns the transaction and must already have wiped the
     tenant's graph (Engine.delete_account): with foreign keys checked at COMMIT,
     any row still pointing at this tenant fails the commit instead of being
-    orphaned."""
+    orphaned. The identities' sign-in sessions end with them."""
+    con.execute("DELETE FROM auth_session WHERE (provider, subject) IN "
+                "(SELECT provider, subject FROM tenant_identity WHERE tenant_id=?)",
+                (tenant_id,))
     con.execute("DELETE FROM tenant_identity WHERE tenant_id=?", (tenant_id,))
     con.execute("DELETE FROM tenant WHERE id=?", (tenant_id,))
 
 
-def push_roster(con: sqlite3.Connection, provider: str) -> list[str]:
+def tenant_identities(con: sqlite3.Connection, tenant_id: int) -> list[Identity]:
+    """Every identity that reaches one tenant (Telegram, an app sign-in…),
+    oldest first. One seek on tenant_identity_tenant."""
+    return [Identity(r[0], r[1]) for r in con.execute(
+        "SELECT provider, subject FROM tenant_identity WHERE tenant_id=? "
+        "ORDER BY created_at, provider", (tenant_id,))]
+
+
+def move_identities(con: sqlite3.Connection, from_tenant: int, to_tenant: int) -> None:
+    """Every identity of one tenant now reaches another — account linking's
+    one write (`Engine.join_account`). Sessions follow: they name the
+    identity, not the tenant. The caller owns the transaction."""
+    con.execute("UPDATE tenant_identity SET tenant_id=? WHERE tenant_id=?",
+                (to_tenant, from_tenant))
+
+
+def unlink_identity(con: sqlite3.Connection, tenant_id: int, identity: Identity) -> bool:
+    """Detach one identity from its tenant, ending its sessions; the next
+    request from it provisions a fresh, empty tenant. Refused (False) when it
+    is not this tenant's, or is the tenant's only way in — an account nobody
+    can reach is an account deleted without the confirmation erasure takes."""
+    ids = tenant_identities(con, tenant_id)
+    if identity not in ids or len(ids) < 2:
+        return False
+    con.execute("DELETE FROM auth_session WHERE provider=? AND subject=?",
+                (identity.provider, identity.subject))
+    con.execute("DELETE FROM tenant_identity WHERE provider=? AND subject=?",
+                (identity.provider, identity.subject))
+    con.commit()
+    return True
+
+
+def push_roster(con: sqlite3.Connection, provider: str,
+                due_by: float | None = None) -> list[str]:
     """Every subject one provider knows a tenant by — who a client serving
     everyone (the Telegram bot with open signups) pushes to. What a subject
-    means (a chat id) is the client's business, not the store's."""
+    means (a chat id) is the client's business, not the store's. `due_by`
+    keeps only the tenants whose next push moment (`tenant.push_at`) has
+    come by then — a range seek on `tenant_push_at`, then one identity seek
+    each — so a push cycle reads the users with something to claim, not all."""
     Identity(provider, "-")                           # validates the name
+    if due_by is None:
+        return [r["subject"] for r in con.execute(
+            "SELECT subject FROM tenant_identity WHERE provider=? ORDER BY tenant_id",
+            (provider,))]
+    # CROSS JOIN fixes the loop order: the provider's primary-key prefix
+    # would otherwise lead, and the planner walk every user of the provider.
     return [r["subject"] for r in con.execute(
-        "SELECT subject FROM tenant_identity WHERE provider=? ORDER BY tenant_id",
-        (provider,))]
+        "SELECT ti.subject FROM tenant t CROSS JOIN tenant_identity ti "
+        "ON ti.tenant_id=t.id WHERE t.push_at<=? AND ti.provider=? "
+        "ORDER BY t.push_at, t.id", (due_by, provider))]
+
+
+def reset_push_schedule(con: sqlite3.Connection, fingerprint: str) -> int:
+    """Every stored push moment was computed under some timing rules (the
+    push policy, the server's own clock zone, the release). When `fingerprint`
+    — those rules — differs from meta('push_schedule'), every tenant is due
+    for a fresh look; the embedder tag's reconcile, for the push schedule.
+    Returns the tenants reset (0 when the rules are unchanged)."""
+    if get_meta(con, "push_schedule") == fingerprint:
+        return 0
+    n = con.execute("UPDATE tenant SET push_at=0 WHERE push_at<>0").rowcount
+    set_meta(con, "push_schedule", fingerprint)
+    con.commit()
+    return n
+
+
+def set_push_at(con: sqlite3.Connection, tenant_id: int, at: float) -> None:
+    """The tenant's next push moment (UTC epoch seconds); the caller commits."""
+    con.execute("UPDATE tenant SET push_at=? WHERE id=?", (at, tenant_id))
 
 
 def tenant_generation(con: sqlite3.Connection, tenant_id: int) -> int | None:

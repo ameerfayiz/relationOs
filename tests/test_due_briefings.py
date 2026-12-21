@@ -158,20 +158,26 @@ def test_open_signup_bot_pushes_to_every_tenant(monkeypatch):
     assert tb.Bot(cfg).push_all_due() == 2
     assert sent == [111, 333]
     roster_call = calls[0]
-    assert roster_call[1].endswith("/v1/tenants/push-roster?provider=telegram")
+    assert roster_call[1].endswith("/v1/tenants/push-roster?provider=telegram&due=true")
     assert roster_call[2] == {"X-Internal-Token": "t" * 32}   # no tenant identity
 
 
-def test_allow_list_bot_never_asks_for_the_roster(monkeypatch):
+def test_allow_list_narrows_the_due_roster(monkeypatch):
+    """An allow-listed bot used to claim for every listed user every cycle,
+    due or not. It now asks the server who is due, like an open bot, and the
+    allow-list only narrows that: a listed user with nothing due costs no
+    claim, an unlisted one is never pushed to."""
     calls = []
 
     def fake_http(method, url, payload=None, headers=None):
         calls.append(url)
+        if "/tenants/push-roster" in url:
+            return {"provider": "telegram", "subjects": ["42", "77"]}
         return {"due": []}
 
     monkeypatch.setattr(tb, "_http", fake_http)
     cfg = Config()
-    cfg.telegram.allowed_user_ids = [42]
+    cfg.telegram.allowed_user_ids = [42, 43]
     tb.Bot(cfg).push_all_due()
-    assert not any(u.endswith("/tenants/push-roster") for u in calls)
-    assert len(calls) == 1
+    assert calls[0].endswith("/tenants/push-roster?provider=telegram&due=true")
+    assert calls[1:] == ["http://127.0.0.1:8321/v1/due-briefings/claim"]

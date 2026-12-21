@@ -22,14 +22,16 @@ Edits: /notes and /message take {"revises": "<key of the edited request>"};
 the note that request wrote is retired (facts and edges flip stale, an open
 question closes) and the new one records which note it revised.
 
-Multi-tenant: every request carries exactly ONE credential (`_caller`):
+Multi-tenant: every request carries exactly ONE credential (`_credentials`):
   the client's (the bot):
     X-Internal-Token: <server.internal_token>
     X-User-Id: <provider>:<subject>      e.g. telegram:12345, cli:local, web:<uuid>
   or a Telegram Mini App page's:
     Authorization: tma <initData>        (signed by Telegram with the bot token;
                                           names its own user: telegram:<id>)
-Mixing them is a 400; a page never reaches the bot-only push roster.
+  or an app's session (from POST /auth/sign-in):
+    Authorization: Bearer <access token> (names the identity it signed in as)
+Mixing them is a 400; neither a page nor an app reaches the bot-only push roster.
 The provider is the client's identity namespace; the server auto-provisions a
 tenant (+ SELF node) on an identity's first sight and scopes every Engine to
 it. The internal tenant id never crosses the API. Clients never share graphs.
@@ -75,6 +77,16 @@ Endpoints (all under /v1):
   POST /clear            {"confirm": "...", "scope": "graph"|"account"}
                                                 -> erase the graph, or the whole account
   GET  /tenants/push-roster?provider=telegram    -> every subject of one provider (client token only)
+  POST /auth/sign-in     {"provider": "google", "id_token": "...", "device"?: "Pixel 8"}
+                                                -> an app session: access + refresh token
+  POST /auth/refresh     {"refresh_token": "..."} -> a fresh pair (the old one is spent)
+  POST /auth/sign-out                            -> end this app session (Bearer only)
+  GET  /auth/sessions                            -> signed-in devices + linked sign-ins
+  DELETE /auth/sessions/{id}                     -> sign one device out
+  POST /auth/link                                -> a one-time code for the bot (Bearer only)
+  POST /auth/link/confirm {"code": "...", "confirm": bool}
+                                                -> from the other sign-in: preview, or link
+  POST /auth/unlink      {"provider": "telegram"} -> detach that sign-in
 
 The Mini App page itself is served at /app/ (unversioned, like /health).
 """
@@ -100,14 +112,17 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from . import auth
 from . import config as cfg_mod
 from . import db
 from . import importer
 from . import intent as intent_mod
 from . import miniapp
+from . import sessions as sessions_mod
+from .sessions import Session, SessionStore, clean_device
 from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
-from .engine import (AGENDA_MAX_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
+from .engine import (AGENDA_MAX_DAYS, AccountConflict, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key)
 from .extract import KINDS, ExtractionError, date_label, tag_transcript
 from .llm import ProviderError
@@ -214,6 +229,25 @@ class AliasIn(BaseModel):
     alias: str       # the new spelling to teach
 
 
+class SignInIn(BaseModel):
+    provider: str = Field(max_length=32)         # a configured OIDC provider
+    id_token: str = Field(max_length=auth.MAX_ID_TOKEN)
+    device: str | None = Field(None, max_length=256)   # "Pixel 8" — shown in /devices
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str = Field(max_length=256)
+
+
+class LinkConfirmIn(BaseModel):
+    code: str = Field(max_length=64)
+    confirm: bool = False            # False: what would be linked; True: link it
+
+
+class UnlinkIn(BaseModel):
+    provider: str = Field(max_length=32)
+
+
 class ClearIn(BaseModel):
     confirm: str
     # graph: forget everything, keep the account (identity, timezone).
@@ -286,6 +320,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     # a backup, before serving anything (db.upgrade_file).
     store = cfg_mod.open_store(cfg, check_same_thread=False, upgrade=True)
     con, embedder, n_reembedded = store.con, store.embedder, store.reembedded
+    # Stored push moments were computed under the timing rules in force then;
+    # new rules (policy, release, the server's zone) mean every tenant is
+    # looked at afresh on the next push cycle.
+    db.reset_push_schedule(con, policy.fingerprint(cfg.briefing.within_days))
     extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
@@ -299,6 +337,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     classifier = cfg_mod.build_intent_classifier(cfg)
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
+    sessions = SessionStore(con)     # app sign-in sessions (auth_session)
+    verifiers = cfg_mod.build_verifiers(cfg)   # app sign-in providers; {} = off
     app = FastAPI(title="relationOs", version=__version__)
     api = APIRouter(prefix=API_PREFIX)   # every route but the /health probe
 
@@ -386,32 +426,41 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 (x_internal_token or "").encode(), token.encode()):
             raise HTTPException(401, "invalid or missing internal token")
 
-    def _caller(
+    def _credentials(
             x_user_id: str | None = Header(None, alias=TENANT_HEADER),
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
             authorization: str | None = Header(None),
-    ) -> db.Identity:
-        """THE credential check of every tenant route: who is calling, verified.
+    ) -> tuple[db.Identity, Session | None]:
+        """THE credential check of every tenant route: who is calling,
+        verified — and, for an app, which signed-in session it is.
 
-        Exactly one of two credentials, never both, never mixed:
+        Exactly one of three credentials, never two, never mixed:
         - the client's (the bot): X-Internal-Token (constant time) + X-User-Id
           naming whose graph it acts for;
         - a Mini App page: `Authorization: tma <initData>`, signed by Telegram
-          with the bot token (`miniapp.verify_init_data`) — it names its own
-          user, so X-User-Id is refused beside it (a page cannot claim another
-          id), and so is the internal token (a page never holds it; bot-only
-          routes read that token alone, so a page can never reach them).
-        Pure CPU (an HMAC): runs before the lock and writes nothing; the
-        tenant is provisioned by `_require_tenant` under the lock."""
-        scheme, _, init_data = (authorization or "").partition(" ")
-        if scheme.lower() == miniapp.AUTH_SCHEME:
+          with the bot token (`miniapp.verify_init_data`);
+        - an app: `Authorization: Bearer <access token>` of a session it got
+          by signing in (`SessionStore.authenticate`: one index seek under the
+          lock — the only credential this server issued itself, so the only
+          one it must look up).
+        The last two name their own user, so X-User-Id is refused beside them
+        (a page or an app cannot claim another id), and so is the internal
+        token (neither ever holds it; bot-only routes read that token alone,
+        so neither can reach them). Writes nothing; the tenant is provisioned
+        by `_require_tenant` under the lock."""
+        scheme, _, credential = (authorization or "").partition(" ")
+        scheme = scheme.lower()
+        if scheme in (miniapp.AUTH_SCHEME, auth.BEARER):
             if x_internal_token is not None or x_user_id is not None:
                 raise HTTPException(
-                    400, f"Authorization: {miniapp.AUTH_SCHEME} carries its own "
-                    f"identity — send it without {TOKEN_HEADER}/{TENANT_HEADER}")
+                    400, f"Authorization: {scheme} carries its own identity — "
+                    f"send it without {TOKEN_HEADER}/{TENANT_HEADER}")
+            if scheme == auth.BEARER:
+                session = _bearer(credential.strip())
+                return session.identity, session
             try:
-                return miniapp.verify_init_data(init_data.strip(),
-                                                cfg.telegram.bot_token)
+                return miniapp.verify_init_data(credential.strip(),
+                                                cfg.telegram.bot_token), None
             except ValueError as exc:
                 raise HTTPException(401, str(exc)) from None
         if authorization is not None:
@@ -420,11 +469,34 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         if not x_user_id or not str(x_user_id).strip():
             raise HTTPException(401, f"missing {TENANT_HEADER} header")
         try:
-            return db.Identity.parse(x_user_id)
+            return db.Identity.parse(x_user_id), None
         except ValueError as exc:
             raise HTTPException(400, f"{TENANT_HEADER}: {exc}") from None
 
+    def _bearer(access_token: str) -> Session:
+        with lock:
+            session = sessions.authenticate(access_token)
+        if session is None:
+            raise HTTPException(
+                401, "session expired or signed out — refresh it, or sign in again",
+                headers={"WWW-Authenticate": "Bearer"})
+        return session
+
+    def _caller(creds=Depends(_credentials)) -> db.Identity:
+        return creds[0]
+
+    def _app_session(creds=Depends(_credentials)) -> Session:
+        """A route that only an app's signed-in session may call (it acts on
+        that session: start a link, sign out)."""
+        if creds[1] is None:
+            raise HTTPException(
+                401, "this needs an app session (Authorization: Bearer …)",
+                headers={"WWW-Authenticate": "Bearer"})
+        return creds[1]
+
     CALLER = Depends(_caller)
+    CREDENTIALS = Depends(_credentials)
+    APP_SESSION = Depends(_app_session)
 
     def _require_tenant(identity: db.Identity) -> Engine:
         """Resolve/auto-provision the caller's tenant and return a scoped Engine.
@@ -1598,18 +1670,27 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/tenants/push-roster")
     def push_roster(
             provider: str,
+            due: bool = False,
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
+            authorization: str | None = Header(None),
     ):
         """Internal: every subject one identity provider reaches a tenant by —
         who a client serving everyone pushes briefings to (the Telegram bot
         with an empty telegram.allowed_user_ids). The client's credential only:
         it carries no tenant and lists other users, so a tenant credential must
-        never reach it."""
+        never reach it — refused by its presence, not only by the token's
+        absence (a dev server with no token would otherwise list every user
+        to any signed-in page or app). `due=true` lists only the subjects whose
+        tenant may have something to push NOW (`tenant.push_at`, set by each
+        claim and reset by any write that could move a push earlier): a push
+        cycle then claims for the users with something due, not for all."""
+        if authorization is not None:
+            raise HTTPException(401, "this route takes the client credential only")
         _require_internal(x_internal_token)
         try:
             with lock:
-                return {"provider": provider,
-                        "subjects": db.push_roster(con, provider)}
+                return {"provider": provider, "subjects": db.push_roster(
+                    con, provider, time.time() if due else None)}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
@@ -1654,11 +1735,165 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 raise HTTPException(404, f"unknown fact: {fact_id}")
             return eng.resolve_loop(fact_id, series=bool(body and body.series))
 
+    # ---- app sign-in, sessions, account linking -------------------------------
+    @api.post("/auth/sign-in")
+    def sign_in(body: SignInIn):
+        """An app signs in with an identity provider's ID token (OIDC) and gets
+        a session of this server's: an access token for every request and a
+        refresh token to renew it (sessions.SessionStore). The token is
+        verified BEFORE the lock — fetching the provider's keys is network
+        (invariant 16). The identity reaches its tenant like any other
+        (`ensure_tenant`: first sight provisions one); `providers` = every
+        sign-in that opens the same account, so the app knows whether
+        Telegram is linked yet."""
+        verifier = verifiers.get(body.provider)
+        if verifier is None:
+            raise HTTPException(404, f"sign-in with {body.provider!r} is not "
+                                     f"enabled on this server")
+        try:
+            device = clean_device(body.device)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        try:
+            identity = verifier.verify(body.id_token)
+        except auth.AuthError as exc:
+            raise HTTPException(401, str(exc)) from None
+        except auth.KeysUnavailable:
+            raise HTTPException(503, "cannot check the sign-in right now — "
+                                     "try again in a minute",
+                                headers={"Retry-After": "30"}) from None
+        with lock:
+            tid = db.ensure_tenant(con, identity)
+            tokens = sessions.create(identity, device)
+            providers = [i.provider for i in db.tenant_identities(con, tid)]
+        return {**tokens.public(), "providers": providers}
+
+    @api.post("/auth/refresh")
+    def refresh(body: RefreshIn):
+        """Trade a refresh token for a fresh pair; the old one is spent. A
+        spent one presented again ends the session (it was copied) — the app
+        signs in again."""
+        with lock:
+            tokens = sessions.refresh(body.refresh_token.strip())
+        if tokens is None:
+            raise HTTPException(401, "sign in again",
+                                headers={"WWW-Authenticate": "Bearer"})
+        return tokens.public()
+
+    @api.post("/auth/sign-out")
+    def sign_out(session: Session = APP_SESSION):
+        """End the calling app session (its tokens stop working at once)."""
+        with lock:
+            sessions.end(session.id)
+        return {"signed_out": True}
+
+    @api.get("/auth/sessions")
+    def list_sessions(creds=CREDENTIALS):
+        """Every device signed in to the caller's account (any of its
+        identities), most recently active first, and the sign-ins that open
+        it. Reachable from the bot too (/devices): a lost phone is revoked
+        from wherever the user still is."""
+        identity, current = creds
+        with lock:
+            eng = _require_tenant(identity)
+            rows = sessions.of_tenant(eng.tenant_id)
+            providers = [i.provider for i in
+                         db.tenant_identities(con, eng.tenant_id)]
+        cid = current.id if current else None
+        # `active` precomputed ("2d ago"): a client computes no dates (inv. 11).
+        return {"sessions": [{**r.public(cid), "active": eng.age_phrase(
+                    r.refreshed_at)} for r in rows],
+                "providers": providers}
+
+    @api.delete("/auth/sessions/{session_id}")
+    def revoke_session(session_id: SqlInt, caller: db.Identity = CALLER):
+        """Sign one device out (a lost phone). Another account's id is 404."""
+        with lock:
+            tid = db.ensure_tenant(con, caller)
+            if not sessions.end_of_tenant(tid, session_id):
+                raise HTTPException(404, f"unknown session: {session_id}")
+        return {"revoked": session_id}
+
+    @api.post("/auth/link")
+    def start_link(session: Session = APP_SESSION):
+        """Start linking this app's account with a sign-in the user already
+        has elsewhere: a one-time code (sessions.LINK_TTL_S) the app opens the
+        bot with (`t.me/<bot>?start=link_<code>`), and the four-digit `match`
+        both screens show, so the user confirms the request their own phone
+        made. Only the code's hash is kept; a new code replaces the last."""
+        with lock:
+            code, match = sessions.start_link(session.id)
+        return {"code": code, "match": match,
+                "expires_in": sessions_mod.LINK_TTL_S}
+
+    @api.post("/auth/link/confirm")
+    def confirm_link(body: LinkConfirmIn, caller: db.Identity = CALLER):
+        """Answer a link code from the OTHER sign-in (the bot, which Telegram
+        vouches for). `confirm: false` = what would be linked (the device,
+        its provider, the match number) and writes nothing — the bot shows it
+        and asks; `confirm: true` links: the account holding no memories joins
+        the other and is erased (`Engine.link_account`), so the bot and the
+        app open one graph. Both holding memories is a 409 and nothing
+        changes — export or clear one first, never a silent merge. The code is
+        spent once the link stands."""
+        with lock:
+            session = sessions.link_session(body.code.strip())
+            if session is None:
+                raise HTTPException(404, "this link code is unknown or has "
+                                         "expired — make a new one in the app")
+            if session.identity == caller:
+                raise HTTPException(400, "confirm the link from your other "
+                                         "sign-in, not the one that made it")
+            here = _require_tenant(caller)
+            there = _require_tenant(session.identity)
+            linked = here.tenant_id == there.tenant_id
+            preview = {"device": session.device,
+                       "provider": session.identity.provider,
+                       "match": auth.match_number(body.code.strip()),
+                       "linked": linked}
+            if not body.confirm:
+                return preview
+            if linked:
+                sessions.end_link(session.id)
+                return {**preview, "kept": "both"}
+            try:
+                joined = here.link_account(there)
+            except AccountConflict:
+                raise HTTPException(
+                    409, "both accounts already hold memories — export and "
+                         "clear one of them first, then link again") from None
+            sessions.end_link(session.id)
+            tid = db.ensure_tenant(con, caller)
+            providers = [i.provider for i in db.tenant_identities(con, tid)]
+        # `kept` = whose graph both sign-ins now open.
+        return {**preview, "linked": True, "providers": providers,
+                "kept": "this" if joined == "other" else "other"}
+
+    @api.post("/auth/unlink")
+    def unlink(body: UnlinkIn, caller: db.Identity = CALLER):
+        """Detach every sign-in of one provider from the caller's account
+        (their sessions end; the next sign-in with it starts a fresh, empty
+        account). Never the caller's own provider, never the last way in."""
+        if body.provider == caller.provider:
+            raise HTTPException(400, "you are signed in with that — unlink it "
+                                     "from another sign-in")
+        with lock:
+            tid = db.ensure_tenant(con, caller)
+            gone = [i for i in db.tenant_identities(con, tid)
+                    if i.provider == body.provider]
+            if not gone:
+                raise HTTPException(404, f"no {body.provider} sign-in is linked")
+            for identity in gone:
+                db.unlink_identity(con, tid, identity)
+            providers = [i.provider for i in db.tenant_identities(con, tid)]
+        return {"unlinked": body.provider, "providers": providers}
+
     # Expose for tests that need to inject tenant without going through Depends.
     # test seam: an engine for an identity (`provider:subject` or Identity)
     app.state.make_engine = lambda ident: _require_tenant(  # type: ignore[attr-defined]
         ident if isinstance(ident, db.Identity) else db.Identity.parse(ident))
     app.state.lock = lock                    # type: ignore[attr-defined]
+    app.state.sessions = sessions            # test seam: its clock  # type: ignore[attr-defined]
     app.include_router(api)     # after every route is declared on it
     app.mount(PAGE_PATH, _PageFiles(directory=miniapp.STATIC_DIR, html=True),
               name="page")

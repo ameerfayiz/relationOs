@@ -177,6 +177,15 @@ class ChatConfig:
 
 
 @dataclass
+class AuthConfig:
+    """App sign-in (the phone app; the bot and the Mini App need none of it).
+    `oidc_clients` maps an identity provider in `auth.OIDC_PROVIDERS` to the
+    OAuth client ids this deployment's apps sign in with — an ID token issued
+    to any other app is refused. Empty = app sign-in off."""
+    oidc_clients: dict = field(default_factory=dict)
+
+
+@dataclass
 class Config:
     db_path: str = "relation_os.db"
     media_dir: str = "media"
@@ -188,6 +197,7 @@ class Config:
     briefing: BriefingConfig = field(default_factory=BriefingConfig)
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     chat: ChatConfig = field(default_factory=ChatConfig)
+    auth: AuthConfig = field(default_factory=AuthConfig)
 
 
 class ConfigError(ValueError):
@@ -198,7 +208,7 @@ class ConfigError(ValueError):
 _SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
              "server": ServerConfig, "telegram": TelegramConfig,
              "briefing": BriefingConfig, "profile": ProfileConfig,
-             "chat": ChatConfig}
+             "chat": ChatConfig, "auth": AuthConfig}
 _DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
 
 
@@ -350,6 +360,17 @@ def build_media_store(cfg: Config):
     may read back, and what a wipe deletes."""
     from .media import MediaStore
     return MediaStore(cfg.media_dir)
+
+
+def build_verifiers(cfg: Config) -> dict:
+    """App sign-in: provider name → `auth.OIDCVerifier` for every provider
+    `auth.oidc_clients` configures (empty = app sign-in off). A typo'd
+    provider or a malformed client-id list fails the start."""
+    from . import auth
+    try:
+        return auth.verifiers(cfg.auth.oidc_clients)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def build_transcriber(cfg: Config):

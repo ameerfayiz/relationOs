@@ -135,9 +135,10 @@ def test_v1_tenants_keep_their_ids_and_gain_the_identity_they_were_addressed_by(
     assert {u: _graph(con, t) for u, t in tids.items()} == before
     assert db.tenant_tz(con, tids["111"]) == "Asia/Kolkata"
     # The rebuilt tenant table is the fresh shape (no identity column — v4
-    # adds only the rewrite generation), and still a real parent.
+    # adds only the rewrite generation, v16 the next push moment), and still
+    # a real parent.
     assert [r["name"] for r in con.execute("PRAGMA table_info(tenant)")] == [
-        "id", "created_at", "tz", "generation"]
+        "id", "created_at", "tz", "generation", "push_at"]
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("INSERT INTO note(tenant_id, raw_transcript, created_at) "
@@ -268,7 +269,8 @@ def test_the_bot_asserts_telegram_identities_and_reads_only_its_roster(monkeypat
     cfg.server.internal_token = TOKEN
     bot = tb.Bot(cfg)
     assert bot.push_roster() == [111]               # a subject must be a chat id
-    assert calls[0][0] == "http://127.0.0.1:8321/v1/tenants/push-roster?provider=telegram"
+    assert calls[0][0] == ("http://127.0.0.1:8321/v1/tenants/push-roster"
+                           "?provider=telegram&due=true")
     assert bot.tenant_headers(7)["X-User-Id"] == "telegram:7"
     assert bot.api == "http://127.0.0.1:8321/v1"
 

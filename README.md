@@ -307,8 +307,37 @@ decision stay on this server; apps render its answers.
   a note taken offline to send (exactly once) when the network returns.
 - **Wear OS (Kotlin, Compose for Wear)** — capture and glance only; talks to
   the phone over the Wearable Data Layer, never to the server directly.
-- **Server work still to do** — app sign-in as a new identity provider, linking
-  it to an existing Telegram account, and push delivery to devices (FCM).
+- **Server work still to do** — push delivery to devices (FCM).
+
+### Signing in from an app
+
+Each client proves who its user is in its own way, and the server maps every
+sign-in to one account:
+
+| Client | Credential | Who vouches |
+|---|---|---|
+| Telegram bot | `X-Internal-Token` + `X-User-Id: telegram:<id>` | Telegram (the bot runs on your server) |
+| Mini App | `Authorization: tma <initData>` | Telegram's signature with the bot token |
+| Phone app | `Authorization: Bearer <access token>` | Google sign-in, then this server's session |
+| Watch | none — it relays through the phone | the phone |
+
+Turn on app sign-in by naming your apps' OAuth client ids:
+
+```yaml
+auth:
+  oidc_clients: {google: ["1234-abc.apps.googleusercontent.com"]}
+```
+
+The app signs in once (`POST /v1/auth/sign-in` with the Google ID token) and gets
+a 15-minute access token and a refresh token that rotates on every use; reusing a
+spent refresh token ends the session (it was copied). Only hashes are stored.
+
+To open the same memories in the app and the chat, the app calls
+`POST /v1/auth/link` and opens `t.me/<your bot>?start=link_<code>`. The bot shows
+the device and a four-digit number the app also shows; the user taps **Link**. The
+account with no memories joins the other; two full accounts are never merged
+(export or clear one first). `/devices` in the chat lists where you are signed in
+and signs a lost phone out.
 
 ## Non-obvious behaviors the tests pin down
 

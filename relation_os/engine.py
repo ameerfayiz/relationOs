@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from . import embed, er
 from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
-                 delete_tenant, now,
+                 delete_tenant, move_identities, now, set_push_at,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
@@ -73,6 +73,9 @@ DUE_SCAN_CAP = 200             # dated facts one look-ahead reads
 MAX_CADENCE_DAYS = 3650
 SNOOZES = ("1h", "tomorrow")
 MEETING_LEAD_S = 30 * 60       # a pre-meeting briefing this long before the event
+PUSH_STEP_S = 900              # every zone's local hours begin on a UTC quarter-hour
+PUSH_SEARCH_S = 3 * 86400      # how far ahead the next digest opening is looked for
+PUSH_IDLE_S = 86400            # with no digest ever open, look again after this
 # The calendar reads (Engine.agenda / Engine.routines): every occurrence of a
 # window, a daily routine once per day — so the window is bounded, and so is
 # what one answer holds.
@@ -331,6 +334,30 @@ class PushPolicy:
     def digest_open(self, local: _dt.datetime) -> bool:
         return local.hour >= self.hour and not self.quiet(local.hour)
 
+    def next_digest(self, now: float, tz) -> float | None:
+        """When a NEW digest may next go out, in `tz`'s clock: today's opening
+        when it has not come yet, else the next day's (a digest open now has
+        just been claimed — what it holds changes by the day, never within
+        it). Stepped over UTC quarter-hours, where every zone's local hours
+        begin (DST included); None when the hours never open."""
+        local = _dt.datetime.fromtimestamp(now, tz)
+        open_now = self.digest_open(local)
+        t = (now // PUSH_STEP_S + 1) * PUSH_STEP_S
+        while t <= now + PUSH_SEARCH_S:
+            at = _dt.datetime.fromtimestamp(t, tz)
+            if self.digest_open(at) and (not open_now or at.date() > local.date()):
+                return t
+            t += PUSH_STEP_S
+        return None
+
+    def fingerprint(self, within_days: int) -> str:
+        """The timing rules a stored push moment was computed under (with the
+        release and the server's own zone, for tenants with none): when they
+        change, every moment is recomputed (`db.reset_push_schedule`)."""
+        from . import __version__
+        return (f"{__version__}|{self.hour},{self.quiet_start},{self.quiet_end}|"
+                f"{within_days}|{time.tzname}|{time.timezone}")
+
 
 @dataclass
 class DueItem:
@@ -417,6 +444,12 @@ def check_client_key(key: str) -> str:
         raise ValueError(f"an idempotency key is 1-{MAX_CLIENT_KEY} printable "
                          f"characters without surrounding spaces")
     return key
+
+
+class AccountConflict(Exception):
+    """Two accounts asked to become one both hold memories. Merging two graphs
+    would duplicate every entity or silently reconcile them (invariant 3), so
+    a link joins an account only while one side is empty."""
 
 
 class IdempotencyConflict(Exception):
@@ -3226,6 +3259,7 @@ class Engine:
             ids = [i for i in ids if i is not None]
             if ids:
                 out.append({**item.as_dict(), "ledger_ids": ids})
+        set_push_at(self.con, self.tenant_id, self._next_push(policy, now))
         self.con.commit()
         return out
 
@@ -3529,6 +3563,35 @@ class Engine:
                 for f, at in timed
                 if (f["id"], at.date().isoformat()) not in settled]
 
+    def _meetings(self, lo: _dt.date, hi: _dt.date):
+        """Timed events about someone you meet (never SELF's own appointment,
+        never a thing's service slot): `_timed` for the pre-meeting push."""
+        return self._timed(
+            lo, hi, False,
+            "AND p.kind NOT IN (%s)" % ",".join("?" * len(UNTOUCHABLE_KINDS)),
+            UNTOUCHABLE_KINDS)
+
+    def _next_push(self, policy: "PushPolicy", now: float) -> float:
+        """The earliest moment after `now` anything could become pushable
+        WITHOUT a write (a write resets the moment by trigger — db migration
+        16): the next digest opening, the next timed reminder's minute, the
+        next pre-meeting lead, an unacknowledged lease that lapses. Timed
+        reads stop at the digest horizon, where the next claim looks again."""
+        horizon = policy.next_digest(now, self._tzinfo()) or now + PUSH_IDLE_S
+        moments = [horizon]
+        lo, hi = self.today_date(now), self.today_date(horizon + MEETING_LEAD_S)
+        moments += [at.timestamp() for _, at in self._timed(lo, hi, True)
+                    if at.timestamp() > now][:1]
+        moments += [at.timestamp() - MEETING_LEAD_S for _, at in self._meetings(lo, hi)
+                    if at.timestamp() - MEETING_LEAD_S > now][:1]
+        lease = self.con.execute(
+            "SELECT min(created_at) FROM notification_log WHERE tenant_id=? "
+            "AND delivered_at IS NULL AND created_at>?",
+            (self.tenant_id, now - LEASE_S)).fetchone()[0]
+        if lease is not None:
+            moments.append(lease + LEASE_S)
+        return min(moments)
+
     def _due_meetings(self, now: float) -> list["DueItem"]:
         """A pre-meeting briefing MEETING_LEAD_S before a timed event (a
         calendar meeting, "dinner with Arjun at 8"): the event, who else is
@@ -3537,10 +3600,8 @@ class Engine:
         once per event. Not a loop (that is a reminder) and never SELF's own
         appointment; once it has started it is no longer ahead of you."""
         out = []
-        for f, moment in self._timed(
-                self.today_date(now), self.today_date(now + MEETING_LEAD_S), False,
-                "AND p.kind NOT IN (%s)" % ",".join("?" * len(UNTOUCHABLE_KINDS)),
-                UNTOUCHABLE_KINDS):
+        for f, moment in self._meetings(self.today_date(now),
+                                        self.today_date(now + MEETING_LEAD_S)):
             at = moment.timestamp()
             if not at - MEETING_LEAD_S <= now < at:
                 continue
@@ -4299,6 +4360,48 @@ class Engine:
             lambda: delete_tenant(self.con, self.tenant_id))
         self.self_id = None
         return {"removed": removed}
+
+    def holds_memories(self) -> bool:
+        """Has this account been told or given anything — a note, or an
+        entity other than SELF (an import writes entities)? Two seeks."""
+        con, tid = self.con, self.tenant_id
+        return bool(
+            con.execute("SELECT 1 FROM note WHERE tenant_id=? LIMIT 1",
+                        (tid,)).fetchone()
+            or con.execute("SELECT 1 FROM entity WHERE tenant_id=? "
+                           "AND kind!='self' LIMIT 1", (tid,)).fetchone())
+
+    def link_account(self, other: "Engine") -> str:
+        """Account linking: make this account and `other` one, so every
+        identity that reached either reaches the same graph. The EMPTY side
+        joins the other (`other` when both are: the account a link is
+        confirmed from is the one already in use) and is erased; when both
+        hold memories nothing changes (AccountConflict) — the user exports or
+        clears one first, never a silent merge. Returns which side joined
+        ("other"|"self"); either engine for the joined side is stale after."""
+        if other.tenant_id == self.tenant_id:
+            raise ValueError("these sign-ins already open one account")
+        if not other.holds_memories():
+            other._join(self)
+            return "other"
+        if not self.holds_memories():
+            self._join(other)
+            return "self"
+        raise AccountConflict("both accounts hold memories")
+
+    def _join(self, holder: "Engine") -> None:
+        """Hand every identity of this (empty) tenant to `holder` and erase
+        this one — `delete_account` with the identities kept, through the one
+        wholesale-rewrite path. A timezone the holder never set is carried."""
+        con, tid = self.con, self.tenant_id
+
+        def then():
+            con.execute("UPDATE tenant SET tz=coalesce(tz, (SELECT tz FROM "
+                        "tenant WHERE id=?)) WHERE id=?", (tid, holder.tenant_id))
+            move_identities(con, tid, holder.tenant_id)
+            delete_tenant(con, tid)
+        self._rewrite_tenant(then)
+        self.self_id = None
 
     def _rewrite_tenant(self, then):
         """THE wholesale-rewrite path (clear, restore, account deletion): wipe
