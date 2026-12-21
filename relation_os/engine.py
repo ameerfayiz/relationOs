@@ -74,6 +74,8 @@ CALENDAR_AHEAD_DAYS = 90
 ENTITY_VIEWS = ("name", "recent", "overdue")
 LIST_TOP_K = 20        # rows a list question's listing block shows (the total is counted)
 RECENT_DAYS = 365
+LOOP_OFFER_CAP = 3     # open loops a save receipt offers to tick off (invariant 4's glance)
+LOOP_SCAN = 200        # candidate loops read per offer: the newest held by its people
 OPEN_QUESTIONS_CAP = 50   # parked references a Review screen lists at once
 # The note-taker's own profile (Engine.profile): what they said about
 # themselves, their relationships, and how they keep in touch lately.
@@ -913,6 +915,7 @@ class Engine:
                bindings: dict[str, int] | None = None,
                prepared: PreparedNote | None = None,
                applied_aliases: list[tuple[int, str]] | None = None,
+               completions: list[int] | None = None,
                ) -> list[PendingConfirm]:
         """Store note, extract, resolve people, persist facts/edges.
 
@@ -928,6 +931,9 @@ class Engine:
         newly records. Aliases are the one write with no source_note_id
         (invariant 2 predates the table), so they cannot be re-read by note like
         facts/gifts/edges/contacts — the writer reports them, nobody guesses.
+        `completions` likewise collects the ids of facts the extraction marked
+        `done` (B17): a render-time signal, never stored, that the receipt
+        turns into "tick off this open loop?" (`loops_done_by`).
         """
         if prepared is not None:
             ts, ext = prepared.ts, prepared.extraction
@@ -1037,6 +1043,8 @@ class Engine:
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = "yearly" if (f.recurrence == "yearly" and date) else None
             fid = self._insert_fact(pid, f, date, time_, recur, note_id, ts)
+            if f.done and completions is not None:
+                completions.append(fid)
             vec = (fact_vecs[fi] if fact_vecs is not None
                    else embed.to_blob(self.embedder.embed(f.text)))
             self.con.execute(
@@ -1907,12 +1915,14 @@ class Engine:
         # outright — so ingest attaches to Abdul rather than creating a literal
         # "Disha's father", and never re-scores a name analysis already settled.
         applied_aliases: list[tuple[int, str]] = []
+        completions: list[int] = []
         pending = self.ingest(transcript, auto_confirm=False, note_id=note_id,
                               prepared=prepared, bindings=a.bindings,
-                              applied_aliases=applied_aliases)
+                              applied_aliases=applied_aliases,
+                              completions=completions)
         return {"note_id": note_id, "pending_confirms": pending,
                 "pending_reference": None, "applied_aliases": applied_aliases,
-                "revises_note_id": revised_id}
+                "completions": completions, "revises_note_id": revised_id}
 
     def parked_note(self, reference_id: int) -> ParkedNote:
         """Validate a still-pending reference and return what its answer is
@@ -1994,17 +2004,20 @@ class Engine:
                     "pending_reference": self._park(row["note_id"], a, now()),
                     "applied_aliases": []}
         applied_aliases: list[tuple[int, str]] = []
+        completions: list[int] = []
         pending = self.ingest(prepared.transcript, auto_confirm=False,
                               note_id=row["note_id"], extraction=a.ext,
                               prepared=prepared, bindings=a.bindings,
-                              applied_aliases=applied_aliases)
+                              applied_aliases=applied_aliases,
+                              completions=completions)
         self.con.execute(
             "UPDATE pending_reference SET status='completed' "
             "WHERE note_id=? AND tenant_id=?",
             (row["note_id"], self.tenant_id))
         self.con.commit()
         return {"note_id": row["note_id"], "pending_confirms": pending,
-                "pending_reference": None, "applied_aliases": applied_aliases}
+                "pending_reference": None, "applied_aliases": applied_aliases,
+                "completions": completions}
 
     def note_writeset(self, note_id: int,
                       applied_aliases: list[tuple[int, str]] = ()) -> dict:
@@ -2052,6 +2065,77 @@ class Engine:
                                 "canonical_name": row["canonical_name"]})
         return {"facts": facts, "gifts": gifts, "edges": edges,
                 "contacts": contacts, "aliases": aliases}
+
+    def loops_done_by(self, fact_ids, min_score: float) -> list[dict]:
+        """Open loops the completion facts `fact_ids` may have finished — the
+        save receipt's "tick this off?" offer. Never resolves anything: the
+        user taps (`resolve_loop`), because closing the wrong to-do silently
+        hides it, the loop twin of "never silently retract".
+
+        A completion closes a loop of someone its note is about — any subject
+        or participant of the note's facts (a model may file "gave Deep Work
+        back to Rahul" under the user with Rahul elsewhere in the note) — or
+        one of the note-taker's own (a to-do is SELF's even when it names the
+        person: "get tripod back from Arun"). Per completion,
+        the one candidate nearest in meaning, and only when that is at least
+        `min_score` (the embedder space's ask threshold — the caller's config)
+        close: topical closeness alone cannot tell "Arun returned the tripod"
+        from "Arun is a photographer", which is why only a `done` fact (B17)
+        asks at all. Loops the same note wrote are never offered (a note does
+        not finish what it just set). At most `LOOP_OFFER_CAP`, best first.
+        Index reads only: the completions by id, the note's people by
+        `fact_source_note`, the candidates by `facts_held` (two seeks per
+        person), `LOOP_SCAN` newest of them."""
+        ids = list(dict.fromkeys(int(i) for i in fact_ids))
+        if not ids:
+            return []
+        tid, ph = self.tenant_id, ",".join("?" * len(ids))
+        done = self.con.execute(
+            "SELECT f.id, f.entity_id, f.source_note_id, v.embedding FROM fact f "
+            "JOIN fact_vec v ON v.fact_id=f.id WHERE f.tenant_id=? "
+            f"AND f.id IN ({ph}) AND f.status='active' AND f.is_loop=0",
+            (tid, *ids)).fetchall()
+        if not done:
+            return []
+        notes = sorted({r["source_note_id"] for r in done})
+        nph = ",".join("?" * len(notes))
+        people = {self.self_id}
+        # Both arms read the note's facts by rowid off `fact_source_note`:
+        # written as a bare `source_note_id IN`, the UNION's dedupe steered the
+        # subject arm onto fact_tenant_entity — every fact of the tenant.
+        of_notes = (f"(SELECT id FROM fact WHERE tenant_id=? "
+                    f"AND source_note_id IN ({nph}))")
+        people.update(r[0] for r in self.con.execute(
+            f"SELECT entity_id FROM fact WHERE id IN {of_notes} UNION "
+            f"SELECT entity_id FROM fact_participant WHERE fact_id IN {of_notes}",
+            (tid, *notes, tid, *notes)))
+        held, args = self.facts_held(sorted(people))
+        loops = self.con.execute(
+            "SELECT f.id, f.text, f.event_date, f.event_time, f.recurrence, "
+            "p.canonical_name, v.embedding FROM fact f "
+            "JOIN entity p ON p.id=f.entity_id JOIN fact_vec v ON v.fact_id=f.id "
+            "WHERE f.tenant_id=? AND +f.is_loop=1 AND f.status='active' "
+            f"AND +f.source_note_id NOT IN ({nph}) "
+            f"AND {held} ORDER BY f.id DESC LIMIT ?",
+            (tid, *notes, *args, LOOP_SCAN)).fetchall()
+        if not loops:
+            return []
+        vecs = [embed.from_blob(r["embedding"]) for r in loops]
+        best: dict[int, float] = {}
+        for d in done:
+            dv = embed.from_blob(d["embedding"])
+            score, i = max((embed.cosine(dv, v), i) for i, v in enumerate(vecs))
+            if score >= min_score:
+                lid = loops[i]["id"]
+                best[lid] = max(score, best.get(lid, score))
+        by_id = {r["id"]: r for r in loops}
+        return [{"fact_id": lid, "text": by_id[lid]["text"],
+                 "canonical_name": by_id[lid]["canonical_name"],
+                 "event_date": by_id[lid]["event_date"],
+                 "event_time": by_id[lid]["event_time"],
+                 "recurrence": by_id[lid]["recurrence"]}
+                for lid in sorted(best, key=lambda k: (-best[k], -k))
+                [:LOOP_OFFER_CAP]]
 
     # ---------------- correction (§ supersession) ----------------
     def supersede_fact(self, old_fact_id: int, new_fact_id: int | None = None) -> None:
@@ -2674,9 +2758,12 @@ class Engine:
             (self.tenant_id, pid)).fetchall()
 
     def resolve_loop(self, fact_id: int) -> None:
+        """Tick off a loop. Only an ACTIVE fact flips: a tap on an offer can
+        land after an edit or correction retired the loop, and a stale fact
+        stays stale — history says it was withdrawn, not done."""
         self.con.execute(
-            "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=?",
-            (fact_id, self.tenant_id))
+            "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=? "
+            "AND status='active'", (fact_id, self.tenant_id))
         self.con.commit()
 
     # ---------------- retrieval (§6) ----------------

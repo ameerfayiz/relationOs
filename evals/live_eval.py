@@ -1089,6 +1089,61 @@ def week_planner(u: User):
     u.ask("when is the dentist?", all_of=[("tuesday", "9:30")])
 
 
+def _open_loop(u: User, word: str) -> dict | None:
+    return next((f for f in u.sql(
+        "SELECT * FROM fact WHERE tenant_id=:tid AND is_loop=1 ORDER BY id")
+        if word in f["text"].lower()), None)
+
+
+@persona(224, "Asia/Kolkata")
+def finisher(u: User):
+    """Loops left open across people and the user's own list, then finished
+    in passing — in English, Hinglish and emoji. A completion must be OFFERED
+    as the loop it finished, never closed by itself; the same topic without
+    finishing must offer nothing; the tap closes it."""
+    u.note("remind me to get my tripod back from arun, he borrowed it for "
+           "the wedding shoot")
+    u.note("need to pay the electricity bill by friday")
+    u.note("have to send priya the pitch deck before her board meeting")
+    u.note("should call meera back about the flat")
+    loops = {w: _open_loop(u, w) for w in ("tripod", "electricity", "deck",
+                                             "meera")}
+    u.expect("loop", "four open loops", all(loops.values()),
+             {w: bool(f) for w, f in loops.items()})
+
+    def offered(out, word):
+        return [o for o in out.get("loop_offers") or []
+                if word in o["text"].lower()]
+    near = u.note("arun says the tripod is in his car, will drop it sunday")
+    u.expect("loop", "same topic, not finished: nothing offered",
+             not near.get("loop_offers"), near.get("loop_offers"))
+    for said, word in (("arun finally returned my tripod!!", "tripod"),
+                       ("bijli ka bill bhar diya aaj", "electricity"),
+                       ("sent the deck to priya last night 🙏", "deck")):
+        out = u.note(said)
+        hit = offered(out, word)
+        u.expect("loop", f"{said[:30]!r} offers the {word} loop", hit,
+                 out.get("loop_offers"))
+        loop = loops.get(word)
+        still = loop and u.sql("SELECT status FROM fact WHERE id=?",
+                               loop["id"])[0]["status"]
+        u.expect("loop", f"{word} loop not closed by itself", still == "active",
+                 still)
+        if hit:
+            r = u.h.client.post(f"/v1/loops/{hit[0]['fact_id']}/resolve",
+                                headers=u.headers)
+            done = u.sql("SELECT status FROM fact WHERE id=?",
+                         hit[0]["fact_id"])[0]["status"]
+            u.expect("loop", f"the tap closes the {word} loop",
+                     r.status_code == 200 and done == "resolved", done)
+    u.expect("loop", "the meera loop is still open",
+             loops["meera"] and u.sql("SELECT status FROM fact WHERE id=?",
+                                      loops["meera"]["id"])[0]["status"]
+             == "active")
+    u.no_junk("finisher")
+    u.ask("what's still on my to-do list?", all_of=[("meera", "flat")])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)

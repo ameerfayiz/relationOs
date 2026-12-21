@@ -972,6 +972,18 @@ class Bot:
         lines += [f"✎ “{a['alias']}” also means {a['canonical_name']}"
                   for a in aliases]
         buttons = []
+        offers = r.get("loop_offers", [])
+        if offers:
+            # A completion may have finished an open loop — offered, never
+            # closed for the user: the chip is the existing reminder "done"
+            # ('d:<fact_id>'), so one tap path resolves every loop.
+            lines.append("\n🔁 does that finish "
+                         + ("this?" if len(offers) == 1 else "any of these?"))
+            lines += [f"• [{o['canonical_name']}] {o['text']}{event_suffix(o)}"
+                      for o in offers]
+            buttons += [[{"text": f"✅ done: {o['text']}"[:64],
+                          "callback_data": f"d:{o['fact_id']}"}]
+                        for o in offers]
         for p in r.get("pending_confirms", []):
             target, dup = p.get("target", {}), p.get("dup", {})
             lines.append(f"\n⚠️ Is '{p['mention']}' the same as "

@@ -4778,3 +4778,379 @@ def test_unusable_output_still_falls_back(tmp_path, monkeypatch):
     r = c.post("/v1/message", json={"text": "person: priya; wrk: works at infosys"},
                headers=_H7)
     assert r.status_code == 200 and r.json()["intent"] == "note"   # rule grammar
+
+
+# ============ the finisher: "done" said in passing ticks off a to-do ==========
+# Every kind of user leaves loops open and later just SAYS it is done — in
+# their own mess. The model marks the fact `done`; the receipt offers the loop
+# it most likely finished; only the user's tap closes it. Each user type runs
+# under several seeds: which side the model filed the loop and the completion
+# on (the person, or "user" with the person as participant or named elsewhere
+# in the note), other people's and the user's own unrelated loops as noise,
+# the order they were said, and how sloppily the completion is typed.
+import random  # noqa: E402
+
+from relation_os import db  # noqa: E402
+from relation_os.llm_extract import LLMExtractor  # noqa: E402
+from tests.conftest import tenant_headers  # noqa: E402
+
+# user type -> (person, kind, the loop to finish, a distractor loop of the same
+# person, the completion as typed, the model's fact text for it, a near-miss:
+# the same topic, not finished)
+_FINISHERS = {
+    "networker": ("Vikram", "person", "send Vikram the pricing deck",
+                  "ask Vikram about the Q3 budget",
+                  "Sent Vikram the pricing deck!! finally 🙌",
+                  "sent the pricing deck to Vikram",
+                  "Vikram says the pricing deck is due Friday"),
+    "busy_parent": ("Riya", "person", "pay Riya's school fees",
+                    "buy Riya new football shoes",
+                    "paid riyas school fees today phew",
+                    "paid Riya's school fees",
+                    "Riya's school fees went up this term"),
+    "founder": ("Lisa", "person", "reply to Lisa about the term sheet",
+                "intro Lisa to Kenji",
+                "replied to Lisa re: term sheet. fingers crossed",
+                "replied to Lisa about the term sheet",
+                "Lisa wants a call about the term sheet"),
+    "caregiver": ("Mom", "person", "refill Mom's BP meds",
+                  "book Mom's eye checkup",
+                  "Picked up moms BP meds refill from apollo",
+                  "picked up Mom's BP meds refill",
+                  "Mom's BP was 150/95 this morning"),
+    "code_switcher": ("Rohan", "person", "return 2000 rupees to Rohan",
+                      "ask Rohan for the wedding card",
+                      "rohan ko 2000 wapas de diye finally",
+                      "paid Rohan back the 2000 rupees",
+                      "Rohan needs 2000 rupees for the trip"),
+    "student": ("Prof Rao", "person", "submit the chem lab report",
+                "email Prof Rao about the midterm",
+                "SUBMITTED THE CHEM LAB REPORT 😭😭",
+                "submitted the chem lab report",
+                "chem lab report is 10 pages"),
+    "household": ("Rahul", "person", "get the drill back from Rahul",
+                  "ask Rahul about the society meeting",
+                  "rahul dropped the drill back, ty rahul",
+                  "Rahul returned the drill",
+                  "Rahul is fixing his shelf with the drill"),
+    "traveler": ("passport", "thing", "renew passport",
+                 "scan passport for the visa form",
+                 "passport renewed!!! 10 more years baby",
+                 "passport renewed",
+                 "passport expires in March"),
+    "health_tracker": ("Dr Shah", "person", "book the dentist follow-up",
+                       "ask Dr Shah about the x-ray",
+                       "booked the dentist followup for the 14th",
+                       "booked the dentist follow-up",
+                       "Dr Shah says the follow-up is optional"),
+    "scatterbrain": ("Arun", "person", "give Arun his charger back",
+                     "ask Arun about the gig",
+                     "finaly gave arun his chargr back lol",
+                     "gave Arun his charger back",
+                     "Arun's charger is the fast one"),
+    "keeper": ("Deep Work", "thing", "return Deep Work to Rahul",
+               "lend Deep Work to Sana next",
+               "gave deep work back to rahul",
+               "gave Deep Work back to Rahul",
+               "Rahul loved Deep Work"),
+    "week_planner": ("plumber", "person", "call the plumber about the kitchen leak",
+                     "ask the plumber for the invoice",
+                     "called the plumber, kitchen leak fixed 👍",
+                     "called the plumber, kitchen leak fixed",
+                     "the kitchen leak is getting worse"),
+}
+# Other people's and the user's own loops — what a real list holds besides.
+_NOISE_LOOPS = [("Meera", "call Meera back about the flat"),
+                ("user", "renew car insurance"),
+                ("user", "buy milk"),
+                ("Sana", "send Sana the photos"),
+                ("user", "book flights to Goa"),
+                ("Kenji", "ask Kenji about the Osaka trip")]
+
+
+class _Model:
+    """The LLM extractor with its network call replaced by what the model
+    answered for each message: the real JSON parse and the real boundary run."""
+
+    def __init__(self):
+        self.ex = LLMExtractor(provider="groq", api_key="x")
+        self.answers: dict[str, dict] = {}
+        self.ex._call = self._call
+
+    def _call(self, prompt):
+        note = prompt.split('Note: "', 1)[1].split('"\n', 1)[0]
+        return json.dumps(self.answers[note.strip()])
+
+    def says(self, e, text, answer):
+        self.answers[text.strip()] = answer
+        return e.defer_or_ingest(text)
+
+
+def _ents(*names):
+    return [{"mention": n, "kind": k} for n, k in names]
+
+
+def _messy(rng, text):
+    return rng.choice([text, text.lower(), text + " lol", text + "...",
+                       text.replace("'", ""), "  " + text + "  "])
+
+
+def _finisher(kind, seed):
+    """The user's history under one seed; returns (engine, model, the loop's
+    id, the user type's row, rng)."""
+    rng = random.Random(f"{kind}:{seed}")
+    name, nkind, loop, other, said, done, near = _FINISHERS[kind]
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    holder = rng.choice([name, "user"])
+    mine = [(holder, loop), (name, other)]
+    noise = rng.sample(_NOISE_LOOPS, rng.randint(1, 4))
+    said_loops = mine + noise
+    rng.shuffle(said_loops)
+    for i, (who, text) in enumerate(said_loops):
+        k = nkind if who == name else "person"
+        entities = [] if who == "user" else [{"mention": who, "kind": k}]
+        part = ([{"person": name}] if who == "user" and text == loop
+                and nkind == "person" else [])
+        if who == "user" and nkind == "thing" and text == loop:
+            entities = [{"mention": name, "kind": "thing"}]
+        m.says(e, _messy(rng, f"remind me: {text} #{i}"), {
+            "entities": entities, "facts": [],
+            "open_loops": [{"person": who, "text": text,
+                            "participants": part}]})
+    loop_id = e.con.execute(
+        "SELECT id FROM fact WHERE text=? AND is_loop=1", (loop,)).fetchone()[0]
+    return e, m, loop_id, (name, nkind, said, done, near), rng
+
+
+def _completion(name, nkind, done, rng, flag=True):
+    """The model's answer for a completion, filed as a model might: on the
+    person, or on the user with the person as participant, or on the user with
+    the person carried by another fact of the same note."""
+    filing = rng.choice(["subject", "participant", "elsewhere"])
+    ents = [{"mention": name, "kind": nkind}]
+    if filing == "subject":
+        facts = [{"person": name, "text": done, "category": "evt", "done": flag}]
+    elif filing == "participant":
+        facts = [{"person": "user", "text": done, "category": "evt",
+                  "done": flag, "participants": [{"person": name}]}]
+    else:
+        facts = [{"person": "user", "text": done, "category": "evt", "done": flag},
+                 {"person": name, "text": "came up today", "category": "evt"}]
+    return {"entities": ents, "facts": facts}
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("kind", sorted(_FINISHERS))
+def test_every_kind_of_user_is_offered_the_loop_they_just_finished(kind, seed):
+    from relation_os.config import _EMBED_THRESHOLDS
+    e, m, loop_id, (name, nkind, said, done, _), rng = _finisher(kind, seed)
+    r = m.says(e, _messy(rng, said), _completion(name, nkind, done, rng))
+    assert r["pending_reference"] is None
+    offers = e.loops_done_by(r["completions"], _EMBED_THRESHOLDS["hash"][1])
+    assert [o["fact_id"] for o in offers] == [loop_id], (kind, seed, offers)
+    # offered, never closed: the loop is open until the user taps
+    assert e.con.execute("SELECT status FROM fact WHERE id=?",
+                         (loop_id,)).fetchone()[0] == "active"
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("kind", sorted(_FINISHERS))
+def test_the_same_topic_without_finishing_offers_nothing(kind, seed):
+    """"Vikram says the deck is due Friday" is as close in meaning to "send
+    Vikram the deck" as "sent Vikram the deck" is — only the model's `done`
+    separates them, so a fact without it never asks."""
+    from relation_os.config import _EMBED_THRESHOLDS
+    e, m, _, (name, nkind, _, _, near), rng = _finisher(kind, seed)
+    r = m.says(e, _messy(rng, near), _completion(name, nkind, near, rng, False))
+    assert r["completions"] == []
+    assert e.loops_done_by(r["completions"], _EMBED_THRESHOLDS["hash"][1]) == []
+
+
+def test_the_boundary_keeps_done_only_where_it_can_mean_finished():
+    ext = Extraction(facts=[
+        FactOut("Arun", "returned the tripod", "evt", done=True),
+        FactOut("Arun", "get tripod back", "evt", is_loop=True, done=True),
+        FactOut("Arun", "maybe", "evt", done="yes"),        # sloppy model
+        FactOut("user", "booked the dentist", "hea", event_date="2099-01-14",
+                done=True)])                                 # booked now, for later
+    normalize_extraction(ext, "booked the dentist for 2099-01-14",
+                         dt.datetime(2026, 1, 1).timestamp(), dates_licensed=True)
+    assert [f.done for f in ext.facts] == [True, False, False, True]
+
+
+def test_the_prompt_asks_for_done_only_on_finished_things():
+    from relation_os.llm_extract import PROMPT
+    assert '"done":false' in PROMPT
+    assert "something pending is now finished" in PROMPT
+    assert "Never an open loop" in PROMPT
+
+
+def test_the_grammar_says_done_too():
+    e = make_engine()
+    e.ingest("person: Arun; loop: get tripod back")
+    r = e.defer_or_ingest("person: Arun; done: returned my tripod")
+    assert [o["text"] for o in e.loops_done_by(r["completions"], 0.25)] == [
+        "get tripod back"]
+
+
+def test_a_note_never_offers_the_loop_it_just_set():
+    e = make_engine()
+    r = e.defer_or_ingest("person: Arun; done: returned my tripod; "
+                          "loop: get tripod back next time too")
+    assert e.loops_done_by(r["completions"], 0.0) == []
+
+
+def test_closed_withdrawn_and_foreign_loops_are_never_offered():
+    con = db.connect(":memory:")
+    e = make_engine("alice", con=con)
+    bob = make_engine("bob", con=con)
+    bob.ingest("person: Arun; loop: get tripod back from Arun")   # bob's, not hers
+    e.ingest("person: Arun; loop: get tripod back")
+    e.ingest("person: Arun; loop: get the tripod bag back")
+    done_one, gone = [r[0] for r in e.con.execute(
+        "SELECT id FROM fact WHERE tenant_id=? AND is_loop=1 ORDER BY id",
+        (e.tenant_id,))]
+    e.resolve_loop(done_one)                                    # ticked off already
+    e.supersede_fact(gone)                                      # withdrawn
+    e.resolve_loop(gone)                                        # a late tap
+    assert e.con.execute("SELECT status FROM fact WHERE id=?",
+                         (gone,)).fetchone()[0] == "stale", \
+        "a withdrawn loop stays withdrawn — a tap cannot make it 'done'"
+    r = e.defer_or_ingest("person: Arun; done: returned my tripod")
+    assert e.loops_done_by(r["completions"], 0.0) == []
+
+
+def test_offers_are_capped_and_best_first():
+    e = make_engine()
+    for t in ("pay the rent", "pay the electricity bill", "pay the water bill",
+              "pay the gas bill", "pay the phone bill"):
+        e.ingest(f"person: me; loop: {t}")
+    r = e.defer_or_ingest("person: me; done: paid the electricity bill; "
+                          "done: paid the water bill; done: paid the gas bill; "
+                          "done: paid the phone bill")
+    offers = e.loops_done_by(r["completions"], 0.25)
+    assert len(offers) == 3                                     # LOOP_OFFER_CAP
+    assert "pay the rent" not in [o["text"] for o in offers]
+
+
+def test_the_offer_reads_by_index(monkeypatch):
+    """No read of the offer walks the tenant: completions by id, the note's
+    people by source note, candidate loops by the people's indexes."""
+    e = make_engine()
+    for i in range(20):
+        e.ingest(f"person: P{i}; int: likes {i}; loop: call P{i} back")
+    r = e.defer_or_ingest("person: P3; done: called P3 back")
+    plans = []
+    real = e.con
+
+    class Spy:
+        def __getattr__(self, a):
+            return getattr(real, a)
+
+        def execute(self, sql, args=()):
+            plans.extend(row[3] for row in real.execute(
+                "EXPLAIN QUERY PLAN " + sql, args))
+            return real.execute(sql, args)
+    e.con = Spy()
+    assert [o["text"] for o in e.loops_done_by(r["completions"], 0.25)] == [
+        "call P3 back"]
+    walks = [p for p in plans if p.startswith("SCAN")
+             or p.endswith("(tenant_id=?)") or "fact_tenant (tenant_id=? AND status=?)" in p]
+    assert walks == [], plans
+
+
+def _done_server(tmp_path, monkeypatch, answers):
+    import relation_os.config as cfg_mod
+    m = _Model()
+    m.answers.update({k.strip(): v for k, v in answers.items()})
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: m.ex)
+    return _client(tmp_path)
+
+
+_LOOP_SAID = "remind me to get my tripod back from arun"
+_DONE_SAID = "arun finally returned my tripod!!"
+_LOOP_ANSWER = {"entities": _ents(("Arun", "person")), "facts": [],
+                "open_loops": [{"person": "Arun", "text": "get tripod back from Arun"}]}
+_DONE_ANSWER = {"entities": _ents(("Arun", "person")), "facts": [
+    {"person": "Arun", "text": "returned my tripod", "category": "evt",
+     "done": True}]}
+
+
+def test_the_receipt_offers_and_the_tap_closes(tmp_path, monkeypatch):
+    c = _done_server(tmp_path, monkeypatch, {_LOOP_SAID: _LOOP_ANSWER,
+                                             _DONE_SAID: _DONE_ANSWER})
+    h = tenant_headers(7)
+    c.post("/v1/notes", json={"text": _LOOP_SAID}, headers=h)
+    key = {**h, "Idempotency-Key": "chat:1"}
+    r = c.post("/v1/notes", json={"text": _DONE_SAID}, headers=key).json()
+    (offer,) = r["loop_offers"]
+    assert offer["text"] == "get tripod back from Arun"
+    assert offer["canonical_name"] == "Arun"
+    # the retry of the same message writes nothing and offers nothing anew
+    again = c.post("/v1/notes", json={"text": _DONE_SAID}, headers=key).json()
+    assert again["replayed"] and again["loop_offers"] == []
+    assert c.post(f"/v1/loops/{offer['fact_id']}/resolve",
+                  headers=h).status_code == 200
+    eng = c.app.state.make_engine("telegram:7")
+    assert eng.con.execute("SELECT status FROM fact WHERE id=?",
+                           (offer["fact_id"],)).fetchone()[0] == "resolved"
+    # resolved: never offered again, gone from the open list
+    r = c.post("/v1/notes", json={"text": _DONE_SAID}, headers=h).json()
+    assert r["loop_offers"] == []
+
+
+def test_an_answered_namesake_question_offers_the_right_loop(tmp_path, monkeypatch):
+    """The completion named an Arjun the user then picks: the offer is for the
+    loop of the Arjun they picked, never the other's."""
+    c = _done_server(tmp_path, monkeypatch, {
+        "loop a": {"entities": [{"mention": "Arjun", "kind": "person"}], "facts": [
+            {"person": "Arjun", "text": "photographer", "category": "wrk"}],
+            "open_loops": [{"person": "Arjun", "text": "get tripod back from Arjun"}]},
+        "loop b": {"entities": [{"mention": "Arjun", "kind": "person", "new": True}],
+                   "facts": [{"person": "Arjun", "text": "plumber", "category": "wrk"}],
+                   "open_loops": [{"person": "Arjun", "text": "get ladder back from Arjun"}]},
+        "done": {"entities": _ents(("Arjun", "person")), "facts": [
+            {"person": "Arjun", "text": "returned the ladder", "category": "evt",
+             "done": True}]}})
+    h = tenant_headers(7)
+    c.post("/v1/notes", json={"text": "loop a"}, headers=h)
+    r = c.post("/v1/notes", json={"text": "loop b"}, headers=h).json()
+    ref = r["pending_references"][0]
+    c.post(f"/v1/references/{ref['id']}/select", json={"candidate_id": None},
+           headers=h)
+    r = c.post("/v1/notes", json={"text": "done"}, headers=h).json()
+    ref = r["pending_references"][0]
+    # the hint is each Arjun's most telling fact — here, what is open with him
+    plumber = [x["id"] for x in ref["candidates"] if "ladder" in x["hint"]][0]
+    r = c.post(f"/v1/references/{ref['id']}/select",
+               json={"candidate_id": plumber}, headers=h).json()
+    assert [o["text"] for o in r["loop_offers"]] == ["get ladder back from Arjun"]
+
+
+def test_the_bot_offers_a_done_chip_and_the_tap_ticks_it_off(tmp_path, monkeypatch):
+    c = _done_server(tmp_path, monkeypatch, {_LOOP_SAID: _LOOP_ANSWER,
+                                             _DONE_SAID: _DONE_ANSWER})
+    from relation_os import telegram_bot as tb
+    bot = _bot_on(c, monkeypatch)
+    msg = {"from": {"id": 7}, "chat": {"id": 7}, "message_id": 1}
+    bot.route(7, {**msg, "text": _LOOP_SAID})
+    reply = tb.Bot.route(bot, 7, {**msg, "message_id": 2, "text": _DONE_SAID})
+    assert "does that finish this?" in reply.text
+    assert "[Arun] get tripod back from Arun" in reply.text
+    (chip,) = [b for row in reply.buttons for b in row
+               if b["callback_data"].startswith("d:")]
+    assert chip["text"].startswith("✅ done:")
+    out = bot.handle_callback({"id": "q", "from": {"id": 7},
+                               "data": chip["callback_data"]})
+    assert out == "✅ done"
+    eng = c.app.state.make_engine("telegram:7")
+    assert eng.con.execute("SELECT status FROM fact WHERE id=?", (
+        int(chip["callback_data"][2:]),)).fetchone()[0] == "resolved"
+
+
+def test_the_page_offers_the_same_tap():
+    from relation_os import miniapp
+    js = (miniapp.STATIC_DIR / "app.js").read_text()
+    assert "r.loop_offers" in js
+    assert "`/loops/${o.fact_id}/resolve`" in js

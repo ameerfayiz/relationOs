@@ -362,8 +362,17 @@ function result(r) {
   if (r.intent === "note") {
     const lines = [...(r.facts || []).map((f) => "• " + f.text),
                    ...(r.edges || []).map((e) => `↔ ${e.a_name} ${e.relation} ${e.b_name}`)];
-    return [h("div", { class: "card" }, lines.length ? lines.map((l) => h("div", null, l))
+    const out = [h("div", { class: "card" }, lines.length ? lines.map((l) => h("div", null, l))
       : "nothing worth saving from that")];
+    // A completion may have finished an open loop: offered, closed only by the tap.
+    for (const o of r.loop_offers || [])
+      out.push(h("div", { class: "card" },
+        h("div", null, `🔁 [${o.canonical_name}] ${o.text}`),
+        h("button", { class: "primary", onclick: guard(async (ev) => {
+          await api("POST", `/loops/${o.fact_id}/resolve`);
+          ev.target.closest(".card").remove(); toast("✅ done");
+        }) }, "✅ done")));
+    return out;
   }
   if (r.intent === "correction") return [h("p", null, "✓ corrected")];
   if (r.intent === "photo") return [h("p", null, "Send photos in the chat.")];
