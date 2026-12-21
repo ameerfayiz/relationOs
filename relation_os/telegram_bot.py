@@ -876,6 +876,12 @@ class Bot:
             return text
         if r.get("profile") is not None:         # "/facts me": your own card
             return _render_profile(r)
+        # The card's own details: how to reach them, what went between you.
+        details = ([f"📇 {c['channel']}: {c['value']}" for c in r.get("contacts", [])]
+                   + [f"🎁 {self._gift_line({**g, 'canonical_name': r['name']})}"
+                      for g in r.get("gifts", [])])
+        if details:
+            text = "\n".join([text, *details])
         if r.get("touchable") is False:          # a thing: its facts, no chips
             return text
         # One person's listing is their card: when you last talked, and the

@@ -6108,3 +6108,501 @@ def test_the_page_reads_the_week_and_the_routines():
     assert "/loops/${factId}/resolve" in js and "o.date === r.start" in js
     assert 'go("week")' in js and 'go("routines")' in js   # reached from Today
     assert ".strip" in (miniapp.STATIC_DIR / "app.css").read_text()
+
+
+# ============ the Telegram users: whole conversations, chip taps and all =====
+# Each persona is a person typing into the real bot (`Bot.route`, real Telegram
+# updates with message ids and edits) against the real server; the model is
+# scripted — `_Model` answers each message with the JSON a correct model
+# returns, so the real parse, boundary, resolver and writers all run. What is
+# checked is what the user sees (replies, buttons) and what the graph holds.
+# These are the manual Telegram walkthrough, run on every commit.
+
+class _Chat:
+    """One Telegram chat with the bot. `say` sends a message (registering the
+    model's answer for it), `tap` presses a button of the last reply, `edit`
+    edits an earlier message."""
+
+    def __init__(self, tmp_path, monkeypatch, uid=7, chat=None, c=None, m=None):
+        import relation_os.config as cfg_mod
+        from relation_os import telegram_bot as tb
+        self.m = m or _Model()
+        if c is None:
+            monkeypatch.setattr(cfg_mod, "build_extractor", lambda cfg: self.m.ex)
+            c = _client(tmp_path)
+        self.c, self.uid, self.chat = c, uid, chat or uid
+        self.bot = _bot_on(c, monkeypatch)
+        self.route = lambda chat_id, msg: tb.Bot.route(self.bot, chat_id, msg)
+        self.mid, self.last, self.sent = 0, None, {}
+
+    def say(self, text, answer=None):
+        if answer is not None:
+            self.m.answers[text.strip()] = answer
+        self.mid += 1
+        self.sent[self.mid] = text
+        self.last = self.route(self.chat, _msg(self.mid, text, uid=self.uid))
+        return _text(self.last)
+
+    def edit(self, mid, text, answer=None, when=2000):
+        if answer is not None:
+            self.m.answers[text.strip()] = answer
+        self.last = self.route(self.chat, _msg(mid, text, edit_date=when + mid,
+                                               uid=self.uid))
+        return _text(self.last)
+
+    def buttons(self):
+        return [b for row in (getattr(self.last, "buttons", None) or [])
+                for b in row]
+
+    def tap(self, label):
+        """Press the button whose label contains `label` (exactly one)."""
+        [b] = [b for b in self.buttons() if label in b["text"]]
+        self.last = self.bot.handle_callback(
+            {"id": "cb", "from": {"id": self.uid}, "data": b["callback_data"],
+             "message": {"message_id": self.mid, "chat": {"id": self.chat}}})
+        return _text(self.last)
+
+    def graph(self):
+        """(name, kind) of every entity, and (a, relation, b) of active edges."""
+        dump = self.c.get("/v1/export", headers={"X-User-Id": f"telegram:{self.uid}"}).json()
+        names = {e["id"]: e["canonical_name"] for e in dump["entities"]}
+        return ([(e["canonical_name"], e["kind"]) for e in dump["entities"]
+                 if e["kind"] != "self"],
+                {(names[x["entity_a"]], x["relation"], names[x["entity_b"]])
+                 for x in dump["edges"] if x["status"] == "active"})
+
+    def facts(self):
+        dump = self.c.get("/v1/export", headers={"X-User-Id": f"telegram:{self.uid}"}).json()
+        return [f for f in dump["facts"] if f["status"] == "active"]
+
+
+_TG_TZ = "Asia/Kolkata"          # every Telegram persona sets this zone first
+
+
+def _today():
+    return dt.datetime.now(zoneinfo.ZoneInfo(_TG_TZ)).date()
+
+
+def _day(n=0):
+    return (_today() + dt.timedelta(days=n)).isoformat()
+
+
+def test_ravi_dumps_his_life_into_the_chat(tmp_path, monkeypatch):
+    """The manual walkthrough, message for message: messy notes, a namesake,
+    a pronoun, the Voicestack spelling trap, a correction, an edit, routines,
+    the week, a finish in passing and the commands a user fumbles."""
+    u = _Chat(tmp_path, monkeypatch)
+    assert "timezone" in u.say("/timezone Asia/Kolkata")
+    r = u.say("met arjun at the zoho meetup, his daughter got into med school!!", {
+        "entities": _ents(("Arjun", "person"), ("Zoho", "org")),
+        "facts": [{"person": "Arjun", "text": "daughter got into med school",
+                   "category": "fam"},
+                  {"person": "Arjun", "text": "met at the Zoho meetup",
+                   "category": "evt", "interaction": "met"}],
+        "edges": [{"a": "Arjun", "relation": "works_at", "b": "Zoho"}]})
+    assert "med school" in r
+    r = u.say("working currently at voicestack. Voicestack is situated in "
+              "technopark phase 3 (trivandrum)", {
+        "entities": _ents(("Voicestack", "org"), ("Technopark Phase 3", "place"),
+                          ("Trivandrum", "place")),
+        "edges": [{"a": "user", "relation": "works_at", "b": "voicestack"},
+                  {"a": "Voicestack", "relation": "located_in",
+                   "b": "Technopark Phase 3"},
+                  {"a": "Technopark Phase 3", "relation": "located_in",
+                   "b": "Trivandrum"}]})
+    names, edges = u.graph()
+    assert sorted(n for n, _ in names if n.lower() == "voicestack") == ["Voicestack"]
+    assert ("Voicestack", "org") in names and ("Trivandrum", "place") in names
+    assert ("me", "works_at", "Voicestack") in edges
+
+    # a second Arjun: asked, never guessed — "someone else" creates him
+    r = u.say("met another Arjun today, he's a photographer", {
+        "entities": [{"mention": "Arjun", "kind": "person", "new": True}],
+        "facts": [{"person": "Arjun", "text": "is a photographer",
+                   "category": "wrk"}]})
+    assert "Arjun" in r and u.buttons()
+    u.tap("someone else")
+    assert [n for n, _ in u.graph()[0]].count("Arjun") == 2
+    # a bare "arjun" now asks which one — on a note and on a read alike
+    r = u.say("arjun's knee surgery is on the 3rd", {
+        "entities": _ents(("Arjun", "person")),
+        "facts": [{"person": "Arjun", "text": "knee surgery", "category": "hea",
+                   "event_date": _next_3rd()}]})
+    assert "Which Arjun" in r
+    u.tap("Zoho")
+    surgery = [f for f in u.facts() if f["text"] == "knee surgery"]
+    assert surgery and surgery[0]["event_date"] == _next_3rd()
+    assert "which arjun" in u.say("/facts arjun").lower()
+
+    # a pronoun lands on whoever was just named, never on a node called "she"
+    u.say("Priya is my cousin", {
+        "entities": _ents(("Priya", "person")),
+        "edges": [{"a": "Priya", "relation": "cousin", "b": "user"}]})
+    u.say("she just started a bakery", {
+        "entities": _ents(("she", "person")),
+        "facts": [{"person": "she", "text": "started a bakery", "category": "wrk"}]})
+    assert not [n for n, _ in u.graph()[0] if n.lower() == "she"]
+    assert any(f["text"] == "started a bakery" for f in u.facts())
+
+    # a typo edited away: the edit replaces what the original saved
+    u.say("Meera likes chss", {"entities": _ents(("Meera", "person")),
+                               "facts": [{"person": "Meera", "text": "likes chss",
+                                          "category": "int"}]})
+    typo = u.mid
+    r = u.edit(typo, "Meera likes chess", {
+        "entities": _ents(("Meera", "person")),
+        "facts": [{"person": "Meera", "text": "likes chess", "category": "int"}]})
+    assert "updated" in r
+    texts = [f["text"] for f in u.facts()]
+    assert "likes chess" in texts and "likes chss" not in texts
+
+    # routines and the calendar
+    u.say("take my vitamins every day at 9am", {
+        "entities": [], "open_loops": [{"person": "user", "text": "take vitamins",
+                                        "event_time": "09:00",
+                                        "recurrence": "daily"}]})
+    u.say("remind me to buy a gift for Priya on the 3rd", {
+        "entities": _ents(("Priya", "person")),
+        "open_loops": [{"person": "user", "text": "buy a gift for Priya",
+                        "event_date": _next_3rd()}]})
+    u.say("water the plants every day", {
+        "entities": [], "open_loops": [{"person": "user", "text": "water the plants",
+                                        "recurrence": "daily"}]})
+    week = u.say("/week")
+    # a routine told after its minute starts tomorrow; an untimed one today
+    late = dt.datetime.now(zoneinfo.ZoneInfo(_TG_TZ)).strftime("%H:%M") >= "09:00"
+    assert week.count("take vitamins") == (6 if late else 7)
+    assert week.count("water the plants") == 7
+    assert ("buy a gift for Priya" in week) == (_next_3rd() <= _day(6))
+    assert [b["text"] for b in u.buttons() if "plants" in b["text"]] == [
+        "✅ water the plants"]                           # today's only
+    assert u.tap("plants").startswith("✅ done — next")
+    routines = u.say("/routines")
+    assert "done 1 of 1" in routines and not u.buttons()
+
+    # finishing the gift in passing: offered, closed only by the tap
+    r = u.say("bought Priya's gift finally", {
+        "entities": _ents(("Priya", "person")),
+        "facts": [{"person": "Priya", "text": "bought her gift", "category": "evt",
+                   "done": True}]})
+    assert "does that finish" in r
+    assert any(f["text"] == "buy a gift for Priya" for f in u.facts())
+    u.tap("gift")
+    assert not any(f["text"] == "buy a gift for Priya" for f in u.facts())
+
+    # the commands a user fumbles
+    assert u.say("/brief").startswith("ℹ️ usage: /brief")
+    assert u.say("/merge 3").startswith("ℹ️ usage")
+    assert "I don't know /foo" in u.say("/foo")
+    assert u.say("/week@relationos_bot").count("📅") == 7
+    assert "graph is empty" not in u.say("/entities")
+
+
+def _next_3rd():
+    """The next 3rd of a month after today — "on the 3rd"."""
+    d = _today() + dt.timedelta(days=1)
+    while d.day != 3:
+        d += dt.timedelta(days=1)
+    return d.isoformat()
+
+
+def test_aisha_the_student_types_hinglish(tmp_path, monkeypatch):
+    """Code-switched days and clocks: the model reads "kal"/"parso"/"5 baje"
+    onto the listed dates — the boundary must keep what it read (it used to
+    license English phrases only, so every one of these lost its date)."""
+    u = _Chat(tmp_path, monkeypatch)
+    u.say(f"/timezone {_TG_TZ}")
+    u.say("kal maths ka exam hai 10 baje, padhai karni hai", {
+        "entities": [], "facts": [{"person": "user", "text": "maths exam",
+                                   "category": "evt", "event_date": _day(1),
+                                   "event_time": "10:00"}],
+        "open_loops": [{"person": "user", "text": "study for maths exam"}]})
+    u.say("parso Riya ka birthday hai yaar, gift lena hai", {
+        "entities": _ents(("Riya", "person")),
+        "facts": [{"person": "Riya", "text": "birthday", "category": "evt",
+                   "event_date": _day(2), "recurrence": "yearly"}],
+        "open_loops": [{"person": "user", "text": "buy a gift for Riya",
+                        "event_date": _day(2)}]})
+    monday = _today() + dt.timedelta(days=(7 - _today().weekday()) % 7)
+    u.say("har monday physics tuition hai 5 baje", {
+        "entities": [], "facts": [{"person": "user", "text": "physics tuition",
+                                   "category": "evt", "event_date": monday.isoformat(),
+                                   "event_time": "17:00", "recurrence": "weekly"}]})
+    by = {f["text"]: f for f in u.facts()}
+    assert (by["maths exam"]["event_date"], by["maths exam"]["event_time"]) == (
+        _day(1), "10:00")
+    assert (by["birthday"]["event_date"], by["birthday"]["recurrence"]) == (
+        _day(2), "yearly")
+    assert (by["physics tuition"]["event_time"], by["physics tuition"]["recurrence"]) == (
+        "17:00", "weekly")
+    week = u.say("/week")
+    assert "10:00 [me] maths exam" in week and "[Riya] birthday" in week
+    assert week.count("physics tuition") == 1 and "17:00" in week
+    # a dated to-do is tappable; the exam and tuition (no to-dos) are not, and
+    # an undated to-do has no day on a calendar at all
+    assert {b["text"] for b in u.buttons()} == {"✅ buy a gift for Riya"}
+    assert "study for maths exam" not in week
+    two = u.say("/week 14")
+    assert two.count("physics tuition") == 2
+    # an invented date is still refused: nothing in this note names a day
+    u.say("Riya loves sketching", {
+        "entities": _ents(("Riya", "person")),
+        "facts": [{"person": "Riya", "text": "loves sketching", "category": "int",
+                   "event_date": _day(5)}]})
+    assert {f["text"]: f for f in u.facts()}["loves sketching"]["event_date"] is None
+
+
+def test_lakshmi_cares_for_her_parents_in_manglish(tmp_path, monkeypatch):
+    """A caregiver: Amma and Achan are HER parents (linked to her, never
+    loose people), their routines and appointments, a doctor's number, and
+    the day's ticks."""
+    u = _Chat(tmp_path, monkeypatch)
+    u.say(f"/timezone {_TG_TZ}")
+    u.say("Achan has a cardiology checkup naale 10 manikku with Dr. Menon", {
+        "entities": _ents(("Achan", "person"), ("Dr. Menon", "person")),
+        "facts": [{"person": "Achan", "text": "cardiology checkup with Dr. Menon",
+                   "category": "hea", "event_date": _day(1), "event_time": "10:00",
+                   "participants": ["Dr. Menon"]}]})
+    u.say("Dr. Menon's number is 98470 12345", {
+        "entities": _ents(("Dr. Menon", "person")),
+        "contacts": [{"person": "Dr. Menon", "channel": "phone",
+                      "value": "98470 12345"}]})
+    u.say("check Amma's sugar every day", {
+        "entities": _ents(("Amma", "person")),
+        "open_loops": [{"person": "Amma", "text": "check Amma's sugar",
+                        "recurrence": "daily"}]})
+    u.say("refill Amma's BP tablets", {
+        "entities": _ents(("Amma", "person")),
+        "open_loops": [{"person": "Amma", "text": "refill Amma's BP tablets"}]})
+    names, edges = u.graph()
+    assert {("Achan", "parent", "me"), ("Amma", "parent", "me")} <= edges
+    assert sorted(n for n, _ in names) == ["Achan", "Amma", "Dr. Menon"]
+    checkup = {f["text"]: f for f in u.facts()}["cardiology checkup with Dr. Menon"]
+    assert (checkup["event_date"], checkup["event_time"]) == (_day(1), "10:00")
+    card = u.say("/facts dr menon")
+    assert "98470 12345" in card
+    week = u.say("/week 2")
+    assert "10:00 [Achan] cardiology checkup" in week
+    u.tap("sugar")
+    u.say("/week 2")
+    # an undated to-do is no calendar entry: /facts lists it, /done closes it
+    assert "refill" not in u.say("/week 2")
+    [refill] = [f for f in u.facts() if f["text"] == "refill Amma's BP tablets"]
+    assert f"#{refill['id']}" in u.say("/facts amma")
+    u.say(f"/done {refill['id']}")
+    assert "refill" not in u.say("/facts amma")
+    r = u.say("/routines")
+    assert "check Amma's sugar" in r and "done 1 of 1" in r
+    # tomorrow's sugar check has no chip — a tap would settle today's again
+    assert [b["text"] for b in (u.say("/week 2") and u.buttons())] == []
+
+
+def test_vikram_the_networker_keeps_in_touch(tmp_path, monkeypatch):
+    """Meetings in passing, a rhythm by command, a circle, the overdue nudge
+    with its one-tap call, and a card that says when you last spoke."""
+    u = _Chat(tmp_path, monkeypatch)
+    u.say(f"/timezone {_TG_TZ}")
+    u.say("had coffee with Neha from Freshworks yesterday, she's hiring PMs", {
+        "entities": _ents(("Neha", "person"), ("Freshworks", "org")),
+        "facts": [{"person": "Neha", "text": "had coffee", "category": "evt",
+                   "event_date": _day(-1), "interaction": "met"},
+                  {"person": "Neha", "text": "hiring PMs", "category": "wrk"}],
+        "edges": [{"a": "Neha", "relation": "works_at", "b": "Freshworks"}]})
+    u.say("called Rahul last week about the Series A", {
+        "entities": _ents(("Rahul", "person")),
+        "facts": [{"person": "Rahul", "text": "called about the Series A",
+                   "category": "wrk", "event_date": _day(-7), "interaction": "call"}]})
+    card = u.say("/facts neha")
+    assert "last touch: met yesterday" in card
+    assert "longer than 5 days" in u.say("/every rahul 5d")
+    due = u.say("/briefings")
+    assert "Rahul" in due and "Neha" not in due        # 7 days > his 5
+    assert any(b["callback_data"].startswith("t:") for b in u.buttons())
+    u.tap("📞")                                      # called him just now
+    assert "Rahul" not in u.say("/briefings")
+    r = u.say("/tag Neha, Rahul = clients")
+    assert "clients" in r
+    names, edges = u.graph()
+    assert {("Neha", "member_of", "clients"), ("Rahul", "member_of", "clients")} <= edges
+    assert "longer than 2 months" in u.say("/every clients 2m")
+    # the same person typed twice in one breath is one person
+    u.say("met neha again, she said the PM role is filled", {
+        "entities": _ents(("neha", "person")),
+        "facts": [{"person": "neha", "text": "PM role is filled", "category": "wrk",
+                   "interaction": "met"}]})
+    assert [n for n, _ in u.graph()[0]].count("Neha") == 1
+
+
+def test_maya_runs_the_house(tmp_path, monkeypatch):
+    """Bills and help on a schedule: monthly rent on the 1st, a bill on a
+    named day, help that comes every weekday — the week and the routines
+    count them right whatever day this runs."""
+    u = _Chat(tmp_path, monkeypatch)
+    u.say(f"/timezone {_TG_TZ}")
+    first = _today().replace(day=1)
+    first = (first + dt.timedelta(days=32)).replace(day=1)
+    u.say("pay rent on the 1st of every month", {
+        "entities": [], "open_loops": [{"person": "user", "text": "pay rent",
+                                        "event_date": first.isoformat(),
+                                        "recurrence": "monthly"}]})
+    soon = _today() + dt.timedelta(days=3)
+    nth = {1: "st", 2: "nd", 3: "rd"}.get(soon.day % 10 if soon.day not in (11, 12, 13) else 0, "th")
+    u.say(f"electricity bill due on the {soon.day}{nth}", {
+        "entities": [], "open_loops": [{"person": "user", "text": "pay electricity bill",
+                                        "event_date": soon.isoformat()}]})
+    u.say("Sunita comes to clean every weekday", {
+        "entities": _ents(("Sunita", "person")),
+        "facts": [{"person": "Sunita", "text": "comes to clean", "category": "evt",
+                   "recurrence": "weekdays"}]})
+    by = {f["text"]: f for f in u.facts()}
+    assert by["pay rent"]["recurrence"] == "monthly"
+    assert by["pay rent"]["event_date"][8:] == "01"
+    assert by["pay electricity bill"]["event_date"] == soon.isoformat()
+    week = u.say("/week")
+    assert week.count("comes to clean") == 5          # any 7 days hold 5 weekdays
+    assert "pay electricity bill" in week
+    assert ("pay rent" in week) == (first <= _today() + dt.timedelta(days=6))
+    r = u.say("/routines")
+    assert "pay rent" in r and "monthly on the 1st" in r
+    assert "comes to clean" not in r                  # help coming is no to-do
+
+
+def test_a_family_shares_one_group_chat(tmp_path, monkeypatch):
+    """Two people in one group: each has a graph of their own, a command
+    tapped with @botname works, a redelivered update saves once, and an
+    edited command is not re-run."""
+    mom = _Chat(tmp_path, monkeypatch, uid=7, chat=-100)
+    son = _Chat(tmp_path, monkeypatch, uid=8, chat=-100, c=mom.c, m=mom.m)
+    for u in (mom, son):
+        u.say(f"/timezone {_TG_TZ}")
+    mom.say("Grandma's birthday is on the 3rd", {
+        "entities": _ents(("Grandma", "person")),
+        "facts": [{"person": "Grandma", "text": "birthday", "category": "evt",
+                   "event_date": _next_3rd(), "recurrence": "yearly"}]})
+    son.mid = 50
+    son.say("water the plants every day", {
+        "entities": [], "open_loops": [{"person": "user", "text": "water the plants",
+                                        "recurrence": "daily"}]})
+    assert "water the plants" not in mom.say("/week@relationos_bot 31")
+    assert "Grandma" not in son.say("/week 31")
+    assert "Grandma" in mom.say("/week 31")
+    # Telegram redelivers the same update after a timeout: saved once
+    again = son.route(-100, _msg(51, "water the plants every day", uid=8))
+    assert "water the plants" in _text(again)
+    assert [f["text"] for f in son.facts()].count("water the plants") == 1
+    # an edited command is not re-run
+    son.say("/timezone Europe/London")
+    tz_mid = son.mid
+    r = son.edit(tz_mid, "/timezone Asia/Dubai")
+    assert "send it again" in r.lower() or "again" in r.lower()
+
+
+@pytest.mark.parametrize("said, days, time_", [
+    ("kal Disha ka birthday hai", 1, None),            # Hindi, tomorrow
+    ("kal shaam ko milna hai Disha se", 1, "18:00"),   # + a part of the day
+    ("parso exam hai", 2, None),
+    ("naale Disha de kalyanam 10 manikku", 1, "10:00"),  # Malayalam
+    ("Disha വരും നാളെ", 1, None),                       # in its own script
+    ("Disha kal आएगी 5 बजे", 1, "17:00"),
+    ("naalai Disha meeting", 1, None),                 # Tamil
+])
+def test_a_code_switched_day_word_licenses_the_day_the_model_read(said, days, time_):
+    """The prompt maps kal/parso/naale onto the listed dates; the boundary must
+    keep that date — it used to license English phrases only."""
+    import time as _t
+    from relation_os.extract import (EntityOut, Extraction, FactOut,
+                                     normalize_extraction)
+    now = _t.time()
+    day = (dt.datetime.fromtimestamp(now).date() + dt.timedelta(days=days)).isoformat()
+    ext = Extraction(entities=[EntityOut("Disha", "person")], facts=[
+        FactOut("Disha", said, "evt", event_date=day, event_time=time_)])
+    f = normalize_extraction(ext, said, now, None).facts[0]
+    assert (f.event_date, f.event_time) == (day, time_)
+
+
+def test_a_day_word_licenses_only_the_days_it_names():
+    """"kal" is yesterday or tomorrow — never next week; and a note naming no
+    day keeps refusing an invented one."""
+    import time as _t
+    from relation_os.extract import (EntityOut, Extraction, FactOut,
+                                     normalize_extraction)
+    now = _t.time()
+    today = dt.datetime.fromtimestamp(now).date()
+    for said, n in (("Disha is lovely", 1), ("Mani said hi", 1),
+                    ("raat ko Disha aayi thi", 3)):
+        day = (today + dt.timedelta(days=n)).isoformat()
+        ext = Extraction(entities=[EntityOut("Disha", "person")], facts=[
+            FactOut("Disha", said, "evt", event_date=day, event_time="17:00")])
+        f = normalize_extraction(ext, said, now, None).facts[0]
+        assert f.event_date is None, said
+    # a wrong day beside the one day word the user said is put back on it
+    # (B5's repair, now reached by "kal"), its unlicensed time dropped
+    ext = Extraction(entities=[EntityOut("Disha", "person")], facts=[
+        FactOut("Disha", "kal milte hain", "evt",
+                event_date=(today + dt.timedelta(days=5)).isoformat(),
+                event_time="17:00")])
+    f = normalize_extraction(ext, "kal milte hain", now, None).facts[0]
+    assert (f.event_date, f.event_time) == (
+        (today + dt.timedelta(days=1)).isoformat(), None)
+
+
+def test_the_bot_card_shows_how_to_reach_them_and_what_went_between(
+        tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.handle(7, "person: Menon; contact: phone 98470 12345; gift: a shawl", 7)
+    card = _text(bot.handle(7, "/facts menon", 7))
+    assert "📇 phone: 98470 12345" in card and "🎁 gave Menon a shawl" in card
+
+
+def test_a_month_with_no_day_is_its_15th_whatever_shape_the_model_used():
+    """Live: Gemini answered "shaadi March mein hai" with "2027-03" — the
+    month-only shape — and the boundary lost the date the prompt's own rule
+    ("a month with no day: day 15") would have kept."""
+    import time as _t
+    from relation_os.extract import (EntityOut, Extraction, FactOut,
+                                     normalize_event, normalize_extraction)
+    assert normalize_event("2027-03") == ("2027-03-15", None)
+    assert normalize_event(" 2027-3 ") == ("2027-03-15", None)
+    assert normalize_event("2027-13") == (None, None)          # no such month
+    assert normalize_event("2027-03-04") == ("2027-03-04", None)
+    assert normalize_event("March 2027") == (None, None)       # not the shape
+    # through the real parse and boundary, Gemini's own answer
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    year = e.today_date().year + 1
+    m.says(e, "Kal Rohit se mila, uski shaadi March mein hai", {
+        "entities": _ents(("Rohit", "person")),
+        "facts": [{"person": "Rohit", "text": "wedding is in March",
+                   "category": "fam", "event_date": f"{year}-03"}]})
+    # ... and a month the user never named is still refused
+    m.says(e, "Rohit's wedding is soon", {
+        "entities": _ents(("Rohit", "person")),
+        "facts": [{"person": "Rohit", "text": "wedding is soon",
+                   "category": "fam", "event_date": f"{year}-05"}]})
+    dates = dict(e.con.execute("SELECT text, event_date FROM fact").fetchall())
+    assert dates == {"wedding is in March": f"{year}-03-15", "wedding is soon": None}
+
+
+def test_the_calendar_lists_the_day_after_tomorrow():
+    """Live: "parso Riya ka birthday hai" came back undated every time — the
+    prompt listed no value for two days out, and the model is told to copy a
+    listed value, never to add. Now it is listed, licensed and a window."""
+    import time as _t
+    from relation_os.extract import (EntityOut, Extraction, FactOut, date_anchors,
+                                     find_window, normalize_extraction)
+    now = _t.time()
+    today = dt.datetime.fromtimestamp(now).date()
+    two = (today + dt.timedelta(days=2)).isoformat()
+    back = (today - dt.timedelta(days=2)).isoformat()
+    anchors = date_anchors(now)
+    assert f"day after tomorrow={two}" in anchors
+    assert f"day before yesterday={back}" in anchors
+    w = find_window("anything on the day after tomorrow?", today)
+    assert (w.start, w.end) == (two, two)          # not tomorrow as well
+    w = find_window("tomorrow or the day after tomorrow?", today)
+    assert (w.start, w.end) == ((today + dt.timedelta(days=1)).isoformat(), two)
+    said = "dinner with Disha the day after tomorrow"
+    ext = Extraction(entities=[EntityOut("Disha", "person")], facts=[
+        FactOut("Disha", "dinner", "evt", event_date=two)])
+    assert normalize_extraction(ext, said, now, None).facts[0].event_date == two
