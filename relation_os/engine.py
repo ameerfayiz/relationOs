@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from . import embed, er
 from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
-                 delete_tenant, now,
+                 delete_tenant, move_identities, now,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
@@ -417,6 +417,12 @@ def check_client_key(key: str) -> str:
         raise ValueError(f"an idempotency key is 1-{MAX_CLIENT_KEY} printable "
                          f"characters without surrounding spaces")
     return key
+
+
+class AccountConflict(Exception):
+    """Two accounts asked to become one both hold memories. Merging two graphs
+    would duplicate every entity or silently reconcile them (invariant 3), so
+    a link joins an account only while one side is empty."""
 
 
 class IdempotencyConflict(Exception):
@@ -4299,6 +4305,48 @@ class Engine:
             lambda: delete_tenant(self.con, self.tenant_id))
         self.self_id = None
         return {"removed": removed}
+
+    def holds_memories(self) -> bool:
+        """Has this account been told or given anything — a note, or an
+        entity other than SELF (an import writes entities)? Two seeks."""
+        con, tid = self.con, self.tenant_id
+        return bool(
+            con.execute("SELECT 1 FROM note WHERE tenant_id=? LIMIT 1",
+                        (tid,)).fetchone()
+            or con.execute("SELECT 1 FROM entity WHERE tenant_id=? "
+                           "AND kind!='self' LIMIT 1", (tid,)).fetchone())
+
+    def link_account(self, other: "Engine") -> str:
+        """Account linking: make this account and `other` one, so every
+        identity that reached either reaches the same graph. The EMPTY side
+        joins the other (`other` when both are: the account a link is
+        confirmed from is the one already in use) and is erased; when both
+        hold memories nothing changes (AccountConflict) — the user exports or
+        clears one first, never a silent merge. Returns which side joined
+        ("other"|"self"); either engine for the joined side is stale after."""
+        if other.tenant_id == self.tenant_id:
+            raise ValueError("these sign-ins already open one account")
+        if not other.holds_memories():
+            other._join(self)
+            return "other"
+        if not self.holds_memories():
+            self._join(other)
+            return "self"
+        raise AccountConflict("both accounts hold memories")
+
+    def _join(self, holder: "Engine") -> None:
+        """Hand every identity of this (empty) tenant to `holder` and erase
+        this one — `delete_account` with the identities kept, through the one
+        wholesale-rewrite path. A timezone the holder never set is carried."""
+        con, tid = self.con, self.tenant_id
+
+        def then():
+            con.execute("UPDATE tenant SET tz=coalesce(tz, (SELECT tz FROM "
+                        "tenant WHERE id=?)) WHERE id=?", (tid, holder.tenant_id))
+            move_identities(con, tid, holder.tenant_id)
+            delete_tenant(con, tid)
+        self._rewrite_tenant(then)
+        self.self_id = None
 
     def _rewrite_tenant(self, then):
         """THE wholesale-rewrite path (clear, restore, account deletion): wipe

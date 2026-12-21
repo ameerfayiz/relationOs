@@ -3150,7 +3150,8 @@ def test_a_page_never_reaches_the_bot_only_roster(tmp_path):
     (_tma(7, age=miniapp.INIT_DATA_MAX_AGE_S + 60), "expired"),
     (_tma(7, token="1:SOMEONE-ELSES-BOT"), "signature"),
     ({"Authorization": "tma "}, "missing"),
-    ({"Authorization": "Bearer abc"}, "unsupported"),
+    ({"Authorization": "Basic abc"}, "unsupported"),
+    ({"Authorization": "Bearer abc"}, "session expired"),
     ({}, "internal token"),
 ])
 def test_a_forged_or_stale_page_is_refused_and_provisions_nobody(tmp_path,
@@ -6791,3 +6792,303 @@ def test_the_page_browses_by_the_servers_links():
     assert "&start=" in week and "o.date === r.today" in week
     assert "r.start" not in week.replace("r.start !== r.today", "")
     assert "Date(" not in week and "setDate" not in week   # no client date math
+
+
+# ---- the app user: Google sign-in, linking Telegram, a lost phone ----------------
+# A bot user installs the phone app, signs in with Google and links it to the
+# chat in one tap; an app-first user brings their memories into the chat; two
+# full accounts are never merged; a link someone else sent is cancelled; a lost
+# phone is signed out from the chat; a stolen refresh token ends its session;
+# an app credential never impersonates anyone or reaches the bot's routes;
+# erasing the account signs every device out; a v14 file is upgraded.
+
+def _app(tmp_path, monkeypatch, provider=None, db_path=None):
+    from relation_os import auth
+    from relation_os.config import AuthConfig
+    from tests import oidc
+    p = provider or oidc.Provider()
+    monkeypatch.setattr(auth, "http_fetch", p.fetch)
+    c = TestClient(create_app(Config(
+        db_path=db_path or str(tmp_path / "t.db"), server=ServerConfig(),
+        briefing=BriefingConfig(hour=0, quiet_start=0, quiet_end=0),
+        auth=AuthConfig(oidc_clients={"google": [oidc.CLIENT_ID]}))),
+        raise_server_exceptions=False)
+    p.lock = c.app.state.lock          # the keys are never fetched under it
+    return c, p
+
+
+def _sign_in(c, sub="g-ravi", device="Pixel 8"):
+    from tests import oidc
+    r = c.post("/v1/auth/sign-in", json={
+        "provider": "google", "id_token": oidc.id_token(sub), "device": device})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _as(tokens):
+    return {"Authorization": f"Bearer {tokens['access_token']}"}
+
+
+def _entity_names(c, headers):
+    return sorted(e["canonical_name"] for e in c.get("/v1/entities", headers=headers)
+                  .json()["entities"])
+
+
+def test_a_bot_user_installs_the_app_and_links_it_in_one_tap(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    ravi.say("person: Arjun; int: chess")
+    before = _tenants(c)
+    app = _sign_in(c)
+    assert app["providers"] == ["google"] and app["token_type"] == "Bearer"
+    assert _entity_names(c, _as(app)) == []                  # a fresh account
+    c.post("/v1/tenant/tz", json={"tz": "Asia/Kolkata"}, headers=_as(app))
+    link = c.post("/v1/auth/link", headers=_as(app)).json()
+
+    asked = ravi.say(f"/start link_{link['code']}")           # the app's deep link
+    assert link["match"] in asked and "Pixel 8" in asked and "Google" in asked
+    assert _entity_names(c, _as(app)) == []                  # nothing before the tap
+    assert "linked" in ravi.tap("Link")
+
+    assert _entity_names(c, _as(app)) == ["Arjun"]           # one graph now
+    c.post("/v1/notes", json={"text": "person: Meera; int: yoga"},
+           headers=_as(app))
+    assert "Meera" in ravi.say("/entities")
+    assert _tenants(c) == before                             # the empty one is gone
+    assert sorted(c.get("/v1/auth/sessions", headers=_as(app))
+                  .json()["providers"]) == ["google", "telegram"]
+    eng = c.app.state.make_engine("telegram:7")
+    assert eng.con.execute("SELECT tz FROM tenant WHERE id=?",
+                           (eng.tenant_id,)).fetchone()[0] == "Asia/Kolkata"
+    assert "expired" in ravi.say(f"/link {link['code']}")    # spent
+    tablet = _sign_in(c, device="Tablet")                    # a second device
+    assert sorted(tablet["providers"]) == ["google", "telegram"]
+    assert _entity_names(c, _as(tablet)) == ["Arjun", "Meera"]
+
+
+def test_an_app_first_user_brings_their_memories_into_the_chat(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    app = _sign_in(c, "g-aisha")
+    c.post("/v1/notes", json={"text": "person: Zoya; int: pottery"},
+           headers=_as(app))
+    code = c.post("/v1/auth/link", headers=_as(app)).json()["code"]
+    aisha = _Chat(tmp_path, monkeypatch, c=c, uid=8)
+    aisha.say(f"/link {code}")
+    assert "memories you saved in the app" in aisha.tap("Link")
+    assert "Zoya" in aisha.say("/entities")
+    aisha.say("person: Kabir; int: cricket")
+    assert _entity_names(c, _as(app)) == ["Kabir", "Zoya"]
+
+
+def test_two_full_accounts_are_never_merged_until_one_is_cleared(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    ravi.say("person: Arjun; int: chess")
+    app = _sign_in(c)
+    c.post("/v1/notes", json={"text": "person: Neha; int: tennis"},
+           headers=_as(app))
+    code = c.post("/v1/auth/link", headers=_as(app)).json()["code"]
+    ravi.say(f"/link {code}")
+    assert "both accounts already hold memories" in ravi.tap("Link")
+    assert _entity_names(c, _as(app)) == ["Neha"]            # nothing moved
+    assert "Neha" not in ravi.say("/entities")
+    # the existing erase path, from the app — then the same code links
+    c.post("/v1/clear", json={"confirm": "delete everything"}, headers=_as(app))
+    ravi.say(f"/link {code}")
+    assert "the app now opens everything" in ravi.tap("Link")
+    assert _entity_names(c, _as(app)) == ["Arjun"]
+
+
+def test_a_link_someone_else_sent_never_opens_your_memories_without_your_tap(
+        tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    victim = _Chat(tmp_path, monkeypatch, c=c)
+    victim.say("person: Arjun; int: chess; loop: return the book")
+    mallory = _sign_in(c, "g-mallory", device="Mallory's phone")
+    code = c.post("/v1/auth/link", headers=_as(mallory)).json()["code"]
+    asked = victim.say(f"/start link_{code}")
+    assert "Mallory's phone" in asked and "someone may be trying" in asked
+    chips = victim.last
+    assert "not linked" in victim.tap("Cancel")
+    assert _entity_names(c, _as(mallory)) == []
+    victim.last = chips                                      # the old chip, tapped late
+    assert "isn't open" in victim.tap("Link")
+    assert _entity_names(c, _as(mallory)) == []
+    # a group member tapping someone else's chip links nothing either
+    victim.say(f"/link {code}")
+    other = victim.bot.handle_callback({"id": "cb", "from": {"id": 9}, "data": "li",
+                                        "message": {"message_id": 1,
+                                                    "chat": {"id": 7}}})
+    assert "isn't open" in _text(other)
+    assert _entity_names(c, _as(mallory)) == []
+
+
+def test_a_link_code_expires_and_only_the_other_sign_in_can_confirm_it(
+        tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    app = _sign_in(c)
+    code = c.post("/v1/auth/link", headers=_as(app)).json()["code"]
+    own = c.post("/v1/auth/link/confirm", json={"code": code, "confirm": True},
+                 headers=_as(app))
+    assert own.status_code == 400
+    fresh = c.post("/v1/auth/link", headers=_as(app)).json()["code"]
+    assert "expired" in ravi.say(f"/link {code}")            # replaced
+    store = c.app.state.sessions
+    real = store.clock
+    store.clock = lambda: real() + 11 * 60
+    try:
+        assert "expired" in ravi.say(f"/link {fresh}")
+    finally:
+        store.clock = real
+    assert "usage" in ravi.say("/link") and "usage" in ravi.say("/start link_")
+    assert "relationOs bot" in ravi.say("/start")            # still the help
+
+
+def test_a_lost_phone_is_signed_out_from_the_chat(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    assert ravi.say("/devices").startswith("📱 no app")
+    phone = _sign_in(c, device="Pixel 8")
+    code = c.post("/v1/auth/link", headers=_as(phone)).json()["code"]
+    ravi.say(f"/link {code}")
+    ravi.tap("Link")
+    tablet = _sign_in(c, device="Tablet")
+    listed = ravi.say("/devices")
+    assert "Pixel 8" in listed and "Tablet" in listed and "active just now" in listed
+    assert "signed out" in ravi.tap("sign out Pixel 8")
+    assert c.get("/v1/entities", headers=_as(phone)).status_code == 401
+    assert c.get("/v1/entities", headers=_as(tablet)).status_code == 200
+    stranger = {"X-User-Id": "telegram:9"}
+    tid = tablet["session_id"]
+    assert c.delete(f"/v1/auth/sessions/{tid}", headers=stranger).status_code == 404
+    assert c.get("/v1/entities", headers=_as(tablet)).status_code == 200
+    assert c.post("/v1/auth/sign-out", headers=_as(tablet)).json()["signed_out"]
+    assert c.get("/v1/entities", headers=_as(tablet)).status_code == 401
+
+
+def test_a_stolen_refresh_token_ends_the_session_and_signing_in_mends_it(
+        tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    app = _sign_in(c)
+    fresh = c.post("/v1/auth/refresh",
+                   json={"refresh_token": app["refresh_token"]}).json()
+    assert c.get("/v1/entities", headers=_as(fresh)).status_code == 200
+    assert c.get("/v1/entities", headers=_as(app)).status_code == 401
+    stolen = c.post("/v1/auth/refresh", json={"refresh_token": app["refresh_token"]})
+    assert stolen.status_code == 401
+    assert c.get("/v1/entities", headers=_as(fresh)).status_code == 401
+    assert c.post("/v1/auth/refresh", json={
+        "refresh_token": fresh["refresh_token"]}).status_code == 401
+    again = _sign_in(c)
+    assert c.get("/v1/entities", headers=_as(again)).status_code == 200
+    for junk in ("", "rosr_nothing", app["access_token"], "x" * 200):
+        assert c.post("/v1/auth/refresh",
+                      json={"refresh_token": junk}).status_code == 401
+
+
+def test_an_app_credential_never_impersonates_or_reaches_the_bots_routes(
+        tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    app = _sign_in(c)
+    for extra in ({"X-User-Id": "telegram:7"}, {"X-Internal-Token": "t"}):
+        r = c.get("/v1/entities", headers={**_as(app), **extra})
+        assert r.status_code == 400 and "carries its own identity" in r.text
+    # even on a dev server with no internal token to withhold
+    assert c.get("/v1/tenants/push-roster?provider=google",
+                 headers=_as(app)).status_code == 401
+    bot = {"X-User-Id": "telegram:7"}
+    for path in ("/v1/auth/link", "/v1/auth/sign-out"):
+        r = c.post(path, headers=bot)
+        assert r.status_code == 401 and "app session" in r.text
+    r = c.post("/v1/auth/unlink", json={"provider": "google"}, headers=_as(app))
+    assert r.status_code == 400                              # its own sign-in
+    assert c.post("/v1/auth/unlink", json={"provider": "telegram"},
+                  headers=_as(app)).status_code == 404       # nothing linked
+
+
+def test_a_refused_sign_in_provisions_nobody(tmp_path, monkeypatch):
+    from tests import oidc
+    c, provider = _app(tmp_path, monkeypatch)
+    before = _tenants(c)
+
+    def sign(**body):
+        return c.post("/v1/auth/sign-in", json={"provider": "google", **body})
+    assert sign(id_token=oidc.id_token(aud="other-app")).status_code == 401
+    assert sign(id_token="garbage").status_code == 401
+    assert sign(id_token=oidc.id_token(), device="a\nb").status_code == 422
+    assert c.post("/v1/auth/sign-in", json={
+        "provider": "github", "id_token": oidc.id_token()}).status_code == 404
+    provider.down = True
+    down = sign(id_token=oidc.id_token("new-kid-user", header={
+        "alg": "RS256", "kid": "never-seen"}))
+    assert down.status_code in (401, 503)       # cached keys: refused, never 500
+    assert _tenants(c) == before
+    (tmp_path / "off").mkdir()
+    off = _client(tmp_path / "off")             # app sign-in not configured
+    assert off.post("/v1/auth/sign-in", json={
+        "provider": "google", "id_token": oidc.id_token()}).status_code == 404
+
+
+def test_a_provider_outage_on_first_sign_in_is_a_retry_not_a_refusal(
+        tmp_path, monkeypatch):
+    from tests import oidc
+    c, provider = _app(tmp_path, monkeypatch)
+    provider.down = True
+    r = c.post("/v1/auth/sign-in", json={"provider": "google",
+                                         "id_token": oidc.id_token()})
+    assert r.status_code == 503 and r.headers["Retry-After"] == "30"
+    provider.down = False
+    assert _sign_in(c)["providers"] == ["google"]
+
+
+def test_erasing_the_account_signs_every_device_out_but_clearing_does_not(
+        tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    ravi.say("person: Arjun; int: chess")
+    app = _sign_in(c)
+    ravi.say(f"/link {c.post('/v1/auth/link', headers=_as(app)).json()['code']}")
+    ravi.tap("Link")
+    ravi.say("/clear")
+    ravi.tap("Yes")
+    assert c.get("/v1/entities", headers=_as(app)).status_code == 200
+    ravi.say("/deleteaccount")
+    ravi.tap("Yes")
+    assert c.get("/v1/entities", headers=_as(app)).status_code == 401
+    con = c.app.state.make_engine("cli:local").con
+    assert con.execute("SELECT count(*) FROM auth_session").fetchone()[0] == 0
+    fresh = _sign_in(c)                           # a brand-new, empty account
+    assert fresh["providers"] == ["google"] and _entity_names(c, _as(fresh)) == []
+
+
+def test_unlinking_telegram_gives_the_chat_a_fresh_start(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    ravi.say("person: Arjun; int: chess")
+    app = _sign_in(c)
+    ravi.say(f"/link {c.post('/v1/auth/link', headers=_as(app)).json()['code']}")
+    ravi.tap("Link")
+    r = c.post("/v1/auth/unlink", json={"provider": "telegram"}, headers=_as(app))
+    assert r.json()["providers"] == ["google"]
+    assert "Arjun" not in ravi.say("/entities")              # the chat starts over
+    assert _entity_names(c, _as(app)) == ["Arjun"]           # the app keeps them
+
+
+def test_a_v14_file_upgraded_keeps_everyone_and_learns_sessions(tmp_path, monkeypatch):
+    from relation_os import db
+    path = str(tmp_path / "v14.db")
+    with monkeypatch.context() as m:
+        m.setattr(db, "MIGRATIONS", db.MIGRATIONS[:14])
+        m.setattr(db, "SCHEMA_VERSION", 14)
+        con = db.connect(path)
+        db.ensure_tenant(con, db.Identity("telegram", "7"))
+        con.close()
+    assert db.upgrade_file(path).to_version == db.SCHEMA_VERSION
+    c, _ = _app(tmp_path, monkeypatch, db_path=path)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    ravi.say("person: Arjun; int: chess")
+    app = _sign_in(c)
+    ravi.say(f"/link {c.post('/v1/auth/link', headers=_as(app)).json()['code']}")
+    ravi.tap("Link")
+    assert _entity_names(c, _as(app)) == ["Arjun"]

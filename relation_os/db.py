@@ -770,6 +770,39 @@ def _v14_note_search(con: sqlite3.Connection) -> None:
     con.execute("INSERT INTO note_fts(note_fts) VALUES('rebuild')")
 
 
+def _v15_auth_sessions(con: sqlite3.Connection) -> None:
+    """App sign-in sessions (`sessions.SessionStore`). A row is one signed-in
+    device: the identity it signed in as (provider, subject — never a tenant
+    id, so linking that identity to another tenant carries its sessions with
+    it), SHA-256 hashes of its access and refresh tokens (a copy of the file
+    signs nobody in), their expiries, the refresh token it rotated away from
+    (`prev_refresh_hash`: presenting that one again means it was stolen, and
+    the session ends), and at most one pending account-link code. Account
+    data, not graph: not in `_WIPE_ORDER` (a /clear keeps you signed in), not
+    exported; `delete_tenant` and `unlink_identity` end an identity's
+    sessions with it."""
+    con.execute("""CREATE TABLE auth_session(
+      id INTEGER PRIMARY KEY,
+      provider TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      device TEXT NOT NULL DEFAULT '',
+      access_hash TEXT NOT NULL UNIQUE,
+      access_expires REAL NOT NULL,
+      refresh_hash TEXT NOT NULL UNIQUE,
+      prev_refresh_hash TEXT,
+      refresh_expires REAL NOT NULL,
+      link_hash TEXT UNIQUE,
+      link_expires REAL,
+      created_at REAL NOT NULL,
+      refreshed_at REAL NOT NULL,
+      FOREIGN KEY(provider, subject) REFERENCES tenant_identity(provider, subject)
+    )""")
+    con.execute("CREATE INDEX auth_session_identity "
+                "ON auth_session(provider, subject)")
+    con.execute("CREATE INDEX auth_session_prev ON auth_session(prev_refresh_hash) "
+                "WHERE prev_refresh_hash IS NOT NULL")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -792,6 +825,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(13, "ER outcomes: the user's answer on the pass it settles",
               _v13_er_outcomes),
     Migration(14, "full-text search over the notes", _v14_note_search),
+    Migration(15, "app sign-in sessions", _v15_auth_sessions),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -1126,9 +1160,44 @@ def delete_tenant(con: sqlite3.Connection, tenant_id: int) -> None:
     inverse. The caller owns the transaction and must already have wiped the
     tenant's graph (Engine.delete_account): with foreign keys checked at COMMIT,
     any row still pointing at this tenant fails the commit instead of being
-    orphaned."""
+    orphaned. The identities' sign-in sessions end with them."""
+    con.execute("DELETE FROM auth_session WHERE (provider, subject) IN "
+                "(SELECT provider, subject FROM tenant_identity WHERE tenant_id=?)",
+                (tenant_id,))
     con.execute("DELETE FROM tenant_identity WHERE tenant_id=?", (tenant_id,))
     con.execute("DELETE FROM tenant WHERE id=?", (tenant_id,))
+
+
+def tenant_identities(con: sqlite3.Connection, tenant_id: int) -> list[Identity]:
+    """Every identity that reaches one tenant (Telegram, an app sign-in…),
+    oldest first. One seek on tenant_identity_tenant."""
+    return [Identity(r[0], r[1]) for r in con.execute(
+        "SELECT provider, subject FROM tenant_identity WHERE tenant_id=? "
+        "ORDER BY created_at, provider", (tenant_id,))]
+
+
+def move_identities(con: sqlite3.Connection, from_tenant: int, to_tenant: int) -> None:
+    """Every identity of one tenant now reaches another — account linking's
+    one write (`Engine.join_account`). Sessions follow: they name the
+    identity, not the tenant. The caller owns the transaction."""
+    con.execute("UPDATE tenant_identity SET tenant_id=? WHERE tenant_id=?",
+                (to_tenant, from_tenant))
+
+
+def unlink_identity(con: sqlite3.Connection, tenant_id: int, identity: Identity) -> bool:
+    """Detach one identity from its tenant, ending its sessions; the next
+    request from it provisions a fresh, empty tenant. Refused (False) when it
+    is not this tenant's, or is the tenant's only way in — an account nobody
+    can reach is an account deleted without the confirmation erasure takes."""
+    ids = tenant_identities(con, tenant_id)
+    if identity not in ids or len(ids) < 2:
+        return False
+    con.execute("DELETE FROM auth_session WHERE provider=? AND subject=?",
+                (identity.provider, identity.subject))
+    con.execute("DELETE FROM tenant_identity WHERE provider=? AND subject=?",
+                (identity.provider, identity.subject))
+    con.commit()
+    return True
 
 
 def push_roster(con: sqlite3.Connection, provider: str) -> list[str]:
