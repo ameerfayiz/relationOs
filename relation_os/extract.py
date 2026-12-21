@@ -19,6 +19,8 @@ Dictation grammar the mock understands (one clause per ';'):
   "loop: <text> [@yyyy-mm-dd[ hh:mm]]"     -> open loop
   "met|call|msg: [<text>] [@yyyy-mm-dd]"   -> the note-taker met/called/messaged
                                               the subject (an interaction fact)
+  "done: <text> [@yyyy-mm-dd]"             -> a fact reporting something finished
+                                              (may tick off an open loop)
   "edge: <name> <relation> <name>"         -> typed relationship ('user' = self)
   "contact: <channel> <value>"             -> subject's contact channel
   "gift: <item> [@yyyy-mm-dd]"             -> gift given to subject
@@ -80,6 +82,11 @@ class FactOut:
     # (INTERACTIONS: met/call/message/video/email) — never set for hearsay.
     # normalize_extraction (B13) owns its vocabulary and its date.
     interaction: str | None = None
+    # The fact reports something pending as now finished ("Arun returned my
+    # tripod", "paid the rent"). Never stored: it only lets the save receipt
+    # offer to tick off a matching open loop (Engine.loops_done_by) — the user
+    # taps, nothing closes by itself. normalize_extraction (B17) owns it.
+    done: bool = False
 
 
 @dataclass
@@ -120,6 +127,12 @@ class Extraction:
     edges: list[EdgeOut] = field(default_factory=list)
     contacts: list[ContactOut] = field(default_factory=list)
     gifts: list[GiftOut] = field(default_factory=list)
+
+    def asserts(self) -> bool:
+        """Does it say anything the graph would store? (Entities alone do
+        not: a name with nothing about it writes no row.)"""
+        return bool(self.facts or self.edges or self.gifts or self.contacts
+                    or self.aliases)
 
     def to_json(self) -> str:
         """The extraction as stored with a parked note (`pending_reference.
@@ -560,6 +573,10 @@ class RuleExtractor:
                                          event_date=date))
             elif head == "loop" and subject:
                 out.facts.append(self._fact(subject, body, "evt", is_loop=True))
+            elif head == "done" and subject:
+                f = self._fact(subject, body, "evt")
+                f.done = True
+                out.facts.append(f)
             elif head in _INTERACTION_HEADS and subject:
                 kind = _INTERACTION_HEADS[head]
                 f = self._fact(subject, body, "evt")
@@ -991,7 +1008,8 @@ def _drop_blank_names(ext: Extraction) -> None:
                  if not (_blank(f.person) or _blank(f.text))]
     for f in ext.facts:
         f.participants = [p for p in f.participants if not _blank(p.person)]
-    ext.edges = [e for e in ext.edges if not (_blank(e.a) or _blank(e.b))]
+    ext.edges = [e for e in ext.edges
+                 if not (_blank(e.a) or _blank(e.b) or _blank(e.relation))]
     ext.contacts = [c for c in ext.contacts
                     if not (_blank(c.person) or _blank(c.value))]
     ext.gifts = [g for g in ext.gifts
@@ -1039,6 +1057,15 @@ def _normalize_interactions(ext: Extraction, note_ts: float, tz=None) -> None:
             f.event_date, f.event_time, f.recurrence = touch_date, None, None
 
 
+def _normalize_done(ext: Extraction) -> None:
+    """B17 — only a real True on a non-loop fact reports something finished:
+    an open loop is still to do. A date says nothing either way ("booked the
+    dentist for the 14th" is done today; the 14th is the appointment), so
+    telling a plan from a completion is the model's, by the prompt."""
+    for f in ext.facts:
+        f.done = f.done is True and not f.is_loop
+
+
 def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
                          tz=None, dates_licensed: bool = False) -> Extraction:
     """The single extraction-normalization boundary (invariant-11 style: model
@@ -1076,6 +1103,9 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           open loop, or dated in the future -> no interaction; undated -> the
           note's day in the tenant calendar. Runs after B5, so a date B5
           refused is re-derived from the note, never from the model.
+      B17 Completions — `done` survives only as a real True on a non-loop
+          fact: a to-do reports nothing finished (a date decides nothing —
+          "booked the dentist for the 14th" is done now).
       B15 One spelling per note — a slot naming a declared entity by another
           case or spacing ("voicestack" beside the declared "Voicestack")
           takes the declared spelling. Ingest keys the note's new entities by
@@ -1115,6 +1145,7 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
         _license_future_dates(ext, transcript, note_ts, tz)
         _license_future_times(ext, transcript, note_ts, tz)
     _normalize_interactions(ext, note_ts, tz)
+    _normalize_done(ext)
     _recover_quoted_nicknames(ext, transcript)
     _link_bare_roles(ext)
     return ext

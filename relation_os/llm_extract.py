@@ -119,6 +119,10 @@ Rules:
   participants); null for anything someone else reported, and for plans.
   It goes on its own fact about the meeting itself ("called Meera", dated that
   day) — never on a fact about something said there ("moving to Pune").
+- done: true ONLY on a fact reporting that something pending is now finished —
+  returned, paid back, sent, submitted, booked, fixed, replied, called back
+  ("Arun returned my tripod", "paid the rent"); false for news, states, plans
+  and ordinary meetings. Never an open loop.
 - contacts: contact details SHARED ABOUT OTHERS (phone/email/handle).
   Never record the note-taker's own phone/email/handle.
 - gifts: things given or received, so the user never re-gifts.
@@ -144,7 +148,7 @@ Rules:
 - open_loops: things to ask/do later (follow-ups on future events, promises made).
 - Respond with ONLY this JSON, no markdown, no commentary:
 {{"entities":[{{"mention":"Name","kind":"person","aliases":[],"new":false}}],
- "facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null,"participants":[{{"person":"Other Name","role":"spouse"}}],"relation":null,"interaction":null}}],
+ "facts":[{{"person":"Name","text":"...","category":"fam","event_date":null,"event_time":null,"recurrence":null,"participants":[{{"person":"Other Name","role":"spouse"}}],"relation":null,"interaction":null,"done":false}}],
 "open_loops":[{{"person":"Name","text":"ask about ...","event_date":null,"event_time":null}}],
 "edges":[{{"a":"Name","relation":"spouse","b":"Name","attrs":null}}],
 "contacts":[{{"person":"Name","channel":"phone","value":"..."}}],
@@ -273,9 +277,10 @@ class LLMExtractor:
         # spouse reference to be confirmed/resolved by the engine.
         if relation is None and category == "fam" and "married" in str(j.get("text", "")).lower():
             relation = "spouse"
-        # Raw: normalize_extraction (B13) owns the vocabulary and the date rule.
+        # Raw: normalize_extraction owns the vocabulary and the date rule
+        # (B13) and what counts as a completion (B17).
         interaction = None if is_loop else j.get("interaction")
         return FactOut(j["person"], j["text"], category, date,
                        is_loop=is_loop, event_time=time_, recurrence=recur,
                        participants=participants, relation=relation,
-                       interaction=interaction)
+                       interaction=interaction, done=j.get("done"))

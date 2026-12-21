@@ -173,10 +173,7 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
             (eng.tenant_id, pid, pid)):
         lines.append(f"E P{e['entity_a']}({e['na']}) {e['relation']} "
                      f"P{e['entity_b']}({e['nb']}){edge_attr_suffix(e)}")
-    for c in con.execute(
-            "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=? "
-            "AND status='active' ORDER BY created_at DESC LIMIT 5",
-            (eng.tenant_id, pid)):
+    for c in eng.contacts(pid, 5):
         lines.append(f"C P{pid} {c['channel']} {c['value']}")
     for g in con.execute(
             "SELECT item, direction, occasion, event_date FROM gift "

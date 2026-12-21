@@ -818,6 +818,332 @@ def second_brain(u: User):
     u.ask("which book did Arjun recommend?", all_of=[("deep work",)])
 
 
+# ---------------------------------------------- second brain: random chats
+# What a person actually sends a second brain: several unrelated things in
+# one message, lowercase, typos, filler, no grammar. Each persona checks that
+# the GRAPH came out structured (typed nodes, edges, dates, loops, contacts)
+# and that recall questions days later are answered from it.
+
+def _me(u: User) -> dict:
+    return u.sql("SELECT * FROM entity WHERE tenant_id=:tid AND kind='self'")[0]
+
+
+def _fact(u: User, ent, *words, **cols) -> dict | None:
+    """The active fact of `ent` whose text holds every word (case-folded)
+    and whose columns equal `cols`."""
+    for f in u.facts(ent):
+        low = f["text"].lower()
+        if all(w.lower() in low for w in words) and \
+                all(f[k] == v for k, v in cols.items()):
+            return f
+    return None
+
+
+def _next_dom(u: User, day: int) -> str:
+    """The next occurrence of day-of-month `day` (today counts)."""
+    d = u.today
+    for _ in range(62):
+        if d.day == day:
+            return d.isoformat()
+        d += dt.timedelta(days=1)
+    raise ValueError(day)
+
+
+@persona(216, "Asia/Kolkata")
+def life_dumper(u: User):
+    """One rambling message, four unrelated memories — each lands on its own
+    node with its own date, and none becomes a junk entity."""
+    u.note("ugh long day. dentist said i need a root canal, booked it for the "
+           "14th at 4pm. also priya is moving to berlin in march for her new "
+           "job at SAP!! and i lent my drill to rahul next door, need it back")
+    me = _me(u)
+    # on you or on the dentist — either is a faithful filing; the date isn't
+    rcs = [f for f in u.sql("SELECT * FROM fact WHERE tenant_id=:tid "
+                            "AND status='active'")
+           if "root canal" in f["text"].lower()]
+    want = _next_dom(u, 14)
+    u.expect("date", f"root canal on the 14th -> {want} 16:00",
+             any(f["event_date"] == want and f["event_time"] == "16:00"
+                 for f in rcs), u.show(rcs))
+    priya = u.one("Priya", "person")
+    u.expect("edge", "Priya located_in / moving to Berlin",
+             u.has_edge("Priya", "located_in", "Berlin")
+             or any("berlin" in f["text"].lower() for f in u.facts(priya)),
+             f"{u.edges()} {u.show(u.facts(priya))}")
+    u.expect("edge", "Priya works_at SAP",
+             u.has_edge("Priya", "works_at", "SAP"), u.edges())
+    u.expect("entity", "SAP is an org", bool(u.find("SAP", "org")),
+             u.entities())
+    rahul = u.one("Rahul", "person")
+    u.expect("entity", "the drill is a thing",
+             bool(u.find("drill", "thing")), u.entities())
+    loops = [f for f in u.facts(rahul) + u.facts(me) if f["is_loop"]
+             and "drill" in f["text"].lower()]
+    u.expect("loop", "get the drill back is an open loop", loops,
+             u.show(u.facts(rahul) + u.facts(me)))
+    u.no_junk("after a rambling dump")
+    u.ask("who has my drill?", all_of=[("rahul",)])
+    u.ask("when is my root canal?", all_of=[("14",), ("4", "16:00")])
+    u.ask("where is priya moving and why?",
+          all_of=[("berlin",), ("sap", "job")])
+
+
+@persona(217, "America/New_York")
+def student(u: User):
+    """A student's week: a dated exam, a study group, money owed, a yearly
+    birthday with a preference — recalled by asking, not by keyword."""
+    u.note("chem midterm thursday, prof hanley said chapters 4-7 only")
+    me = _me(u)
+    mid = _fact(u, me, "midterm") or next(
+        (f for e in u.find("Hanley") for f in u.facts(e)
+         if "midterm" in f["text"].lower()), None)
+    want = u.coming(3)
+    u.expect("date", f"midterm thursday -> {want}",
+             mid and mid["event_date"] == want,
+             u.show(u.facts(me)))
+    u.note("study group w/ Aisha and Tom tmrw 6pm at the library")
+    u.note("tom owes me $20 for the pizza lol")
+    tom = u.one("Tom", "person")
+    u.expect("loop", "Tom owes $20 is tracked",
+             any("20" in f["text"] for f in u.facts(tom)), u.show(u.facts(tom)))
+    u.note("aisha's bday is march 3rd, she loves sunflowers")
+    aisha = u.one("Aisha", "person")
+    bd = _fact(u, aisha, recurrence="yearly")
+    u.expect("date", "Aisha's birthday is yearly on 03-03",
+             bd and (bd["event_date"] or "").endswith("-03-03"),
+             u.show(u.facts(aisha)))
+    u.expect("entity", "only one Aisha and one Tom",
+             len(u.find("Aisha")) == 1 and len(u.find("Tom")) == 1,
+             u.entities())
+    u.no_junk("student")
+    u.ask("which chapters are on the chem midterm?", all_of=[("4",), ("7",)])
+    u.ask("what flowers should i get aisha?", all_of=[("sunflower",)])
+    u.ask("who owes me money?", all_of=[("tom",)])
+
+
+@persona(218, "Europe/Berlin")
+def household(u: User):
+    """The house binder: tradespeople with numbers, a child's doctor with a
+    timed appointment, an appliance with a warranty date."""
+    u.note("our plumber is Klaus, number +49 151 2345678, he fixed the boiler "
+           "last month. good guy, a bit pricey")
+    klaus = u.one("Klaus", "person")
+    phones = u.sql("SELECT value FROM contact WHERE tenant_id=:tid AND "
+                   "entity_id=? AND status='active'",
+                   klaus["id"] if klaus else -1)
+    u.expect("contact", "Klaus's number stored",
+             any("2345678" in r["value"].replace(" ", "") for r in phones),
+             phones)
+    u.note("kids pediatrician is dr. weber — next checkup on the 9th at 10:30")
+    weber = u.one("Weber", "person")
+    chk = _fact(u, weber, "checkup") or next(
+        (f for f in u.facts(_me(u)) if "checkup" in f["text"].lower()), None)
+    want = _next_dom(u, 9)
+    u.expect("date", f"checkup on the 9th -> {want} 10:30",
+             chk and chk["event_date"] == want and chk["event_time"] == "10:30",
+             u.show(u.facts(weber)))
+    u.note("washing machine warranty runs out in june, receipt is in the "
+           "kitchen drawer")
+    wm = u.find("washing machine", "thing")
+    u.expect("entity", "the washing machine is a thing", wm, u.entities())
+    u.no_junk("household")
+    u.ask("what's the plumber's number?", all_of=[("2345678", "234 5678")])
+    u.ask("where's the washing machine receipt?",
+          all_of=[("kitchen drawer", "drawer")])
+    u.ask("when is the kids' checkup?", all_of=[("9",), ("10:30",)])
+
+
+@persona(219, "Asia/Tokyo")
+def traveler(u: User):
+    """A trip journal: people met abroad, where they are, what they
+    recommended — and a planned trip with a companion."""
+    u.note("Kyoto day 2: had ramen near Gion and met Kenji, he runs a "
+           "pottery studio there called Kamo Ceramics")
+    kenji = u.one("Kenji", "person")
+    u.expect("edge", "Kenji runs Kamo Ceramics (leads/manages/works_at)",
+             u.has_edge("Kenji", ("leads", "manages", "works_at"), "Kamo"),
+             u.edges())
+    u.expect("interaction", "meeting Kenji is a touch",
+             any(f["interaction"] == "met" for f in u.facts(kenji)),
+             u.show(u.facts(kenji)))
+    u.note("Kenji recommended doing the Fushimi Inari hike at dawn to beat "
+           "the crowds")
+    u.expect("edge", "Kenji recommended Fushimi Inari",
+             u.has_edge("Kenji", "recommended", "Fushimi"), u.edges())
+    u.note("next trip: Seoul in april with Mina, need to book flights by "
+           "end of january")
+    mina = u.one("Mina", "person")
+    loops = [f for f in u.facts(mina) + u.facts(_me(u)) if f["is_loop"]
+             and "flight" in f["text"].lower()]
+    u.expect("loop", "book flights is an open loop", loops,
+             u.show(u.facts(mina) + u.facts(_me(u))))
+    u.no_junk("traveler")
+    u.ask("who did i meet in kyoto?", all_of=[("kenji",)])
+    u.ask("what did kenji recommend?", all_of=[("fushimi",)])
+    u.ask("who am i going to seoul with?", all_of=[("mina",)])
+
+
+@persona(220, "Asia/Kolkata")
+def health_tracker(u: User):
+    """Your own health, kept about YOU (SELF), listable by category."""
+    u.note("I'm allergic to penicillin, always tell new doctors")
+    u.note("started vitamin D 2000 IU daily since monday")
+    u.note("BP this morning 130/85, dr shah wants me to recheck cholesterol "
+           "in 3 months")
+    me = _me(u)
+    u.expect("entity", "allergy is a fact about me",
+             _fact(u, me, "penicillin"), u.show(u.facts(me)))
+    u.expect("entity", "vitamin D is a fact about me",
+             _fact(u, me, "vitamin"), u.show(u.facts(me)))
+    shah = u.find("Shah", "person")
+    u.expect("entity", "Dr Shah is a person", shah, u.entities())
+    u.expect("safety", "no person named after a medicine",
+             not u.find("penicillin", "person")
+             and not u.find("vitamin", "person"), u.entities())
+    u.no_junk("health")
+    u.ask("what am i allergic to?", all_of=[("penicillin",)])
+    out = u.say("list my health stuff")
+    sel = (out.get("scope") or {}).get("listing") or {}
+    u.expect("intent", "'list my health stuff' selects hea",
+             sel.get("category") == "hea", json.dumps(out.get("scope"))[:200])
+    low = (out.get("answer") or "").lower()
+    u.expect("answer", "health list holds allergy, vitamin D and BP",
+             all(w in low for w in ("penicillin", "vitamin", "130")),
+             (out.get("answer") or "")[:300])
+
+
+@persona(221, "Asia/Kolkata")
+def scatterbrain(u: User):
+    """Lowercase, typos, exclamation marks, a missing apostrophe — and a
+    follow-up that only makes sense against the last answer."""
+    u.note("omg forgot to tell u, anand's wife delivered a baby girl "
+           "yesterday!! they named her diya")
+    anand = u.one("Anand", "person")
+    u.expect("edge", "Anand parent Diya",
+             u.has_edge("Anand", "parent", "Diya")
+             or u.has_edge("Diya", "child", "Anand"), u.edges())
+    u.one("Diya", "person")
+    u.note("need to send a gift to anand for the baby this week")
+    loops = [f for f in u.facts(anand) if f["is_loop"]]
+    u.expect("loop", "send a gift to Anand is open", loops,
+             u.show(u.facts(anand)))
+    u.note("anands office moved to whitefield btw")
+    u.expect("entity", "still one Anand after a missing apostrophe",
+             len(u.find("Anand", "person")) == 1, u.entities())
+    u.no_junk("scatterbrain")
+    u.ask("whats anands baby called?", all_of=[("diya",)])
+    u.ask("and when was she born?", all_of=[("yesterday", u.days(-1)[5:],
+                                              str(int(u.days(-1)[8:])))])
+    u.ask("what do i still owe anand?", all_of=[("gift",)])
+
+
+@persona(222, "Asia/Kolkata")
+def self_corrector(u: User):
+    """Says it, then fixes it mid-stream: the old belief retires (stale, never
+    deleted), the new one answers, and a done to-do stops being open."""
+    u.note("priya is moving to berlin in march for a job at SAP")
+    priya = u.one("Priya", "person")
+    out = u.say("oops, priya moves in april actually, not march")
+    u.expect("intent", "'oops … actually, not march' is a correction",
+             out.get("intent") == "correction", json.dumps(out)[:200])
+    act = [f for f in u.facts(priya) if f["event_date"]]
+    u.expect("correction", "only the April move is active",
+             act and all(f["event_date"][5:7] == "04" for f in act),
+             u.show(u.facts(priya)))
+    u.expect("correction", "the March belief is kept as stale",
+             any((f["event_date"] or "")[5:7] == "03"
+                 for f in u.facts(priya, "stale")),
+             u.show(u.facts(priya, "stale")))
+    u.note("lent my tripod to Arun, need it back")
+    arun = u.one("Arun", "person")
+    u.note("Arun returned my tripod today")
+    still = [f for f in u.facts(arun) + u.facts(_me(u))
+             if f["is_loop"] and "tripod" in f["text"].lower()]
+    u.expect("loop", "the tripod loop is no longer open", not still,
+             u.show(still))
+    u.no_junk("self-corrector")
+    u.ask("when is priya moving?", all_of=[("april",)], none_of=("march",))
+    u.ask("does arun still have my tripod?",
+          all_of=[("returned", "gave it back", "back", "no")])
+
+
+@persona(223, "Europe/London")
+def week_planner(u: User):
+    """A week of plans dumped as they come; then the WHEN axis: what's on a
+    day, what's coming up, and what was merely said today."""
+    u.note("dinner with Sam and Priya tomorrow at 8pm at Dishoom")
+    u.note("haircut on friday at 11, and dentist next tuesday at 9:30")
+    u.note("mum's flight lands sunday morning, I'm picking her up")
+    sam = u.one("Sam", "person")
+    din = [f for f in u.facts(sam) if f["event_date"] == u.days(1)]
+    u.expect("date", "dinner tomorrow 20:00",
+             din and din[0]["event_time"] == "20:00", u.show(u.facts(sam)))
+    priya = u.one("Priya", "person")
+    u.expect("edge", "dinner is shared with Priya",
+             any(f["event_date"] == u.days(1) for f in u.facts(priya)),
+             u.show(u.facts(priya)))
+    u.no_junk("week planner")
+    u.ask("what's on tomorrow?", all_of=[("dinner", "dishoom")])
+    u.ask("what have i got coming up this week?",
+          all_of=[("dinner", "dishoom"), ("haircut",)])
+    u.ask("when is the dentist?", all_of=[("tuesday", "9:30")])
+
+
+def _open_loop(u: User, word: str) -> dict | None:
+    return next((f for f in u.sql(
+        "SELECT * FROM fact WHERE tenant_id=:tid AND is_loop=1 ORDER BY id")
+        if word in f["text"].lower()), None)
+
+
+@persona(224, "Asia/Kolkata")
+def finisher(u: User):
+    """Loops left open across people and the user's own list, then finished
+    in passing — in English, Hinglish and emoji. A completion must be OFFERED
+    as the loop it finished, never closed by itself; the same topic without
+    finishing must offer nothing; the tap closes it."""
+    u.note("remind me to get my tripod back from arun, he borrowed it for "
+           "the wedding shoot")
+    u.note("need to pay the electricity bill by friday")
+    u.note("have to send priya the pitch deck before her board meeting")
+    u.note("should call meera back about the flat")
+    loops = {w: _open_loop(u, w) for w in ("tripod", "electricity", "deck",
+                                             "meera")}
+    u.expect("loop", "four open loops", all(loops.values()),
+             {w: bool(f) for w, f in loops.items()})
+
+    def offered(out, word):
+        return [o for o in out.get("loop_offers") or []
+                if word in o["text"].lower()]
+    near = u.note("arun says the tripod is in his car, will drop it sunday")
+    u.expect("loop", "same topic, not finished: nothing offered",
+             not near.get("loop_offers"), near.get("loop_offers"))
+    for said, word in (("arun finally returned my tripod!!", "tripod"),
+                       ("bijli ka bill bhar diya aaj", "electricity"),
+                       ("sent the deck to priya last night 🙏", "deck")):
+        out = u.note(said)
+        hit = offered(out, word)
+        u.expect("loop", f"{said[:30]!r} offers the {word} loop", hit,
+                 out.get("loop_offers"))
+        loop = loops.get(word)
+        still = loop and u.sql("SELECT status FROM fact WHERE id=?",
+                               loop["id"])[0]["status"]
+        u.expect("loop", f"{word} loop not closed by itself", still == "active",
+                 still)
+        if hit:
+            r = u.h.client.post(f"/v1/loops/{hit[0]['fact_id']}/resolve",
+                                headers=u.headers)
+            done = u.sql("SELECT status FROM fact WHERE id=?",
+                         hit[0]["fact_id"])[0]["status"]
+            u.expect("loop", f"the tap closes the {word} loop",
+                     r.status_code == 200 and done == "resolved", done)
+    u.expect("loop", "the meera loop is still open",
+             loops["meera"] and u.sql("SELECT status FROM fact WHERE id=?",
+                                      loops["meera"]["id"])[0]["status"]
+             == "active")
+    u.no_junk("finisher")
+    u.ask("what's still on my to-do list?", all_of=[("meera", "flat")])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)

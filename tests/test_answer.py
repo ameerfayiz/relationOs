@@ -74,7 +74,11 @@ def test_context_falls_back_to_rrf():
     assert "Infosys" in ctx and "[Meera]" in ctx
 
 
-def test_context_scopes_first_person_question_to_self():
+def test_context_leads_a_first_person_question_with_self():
+    """SELF's own facts lead a first-person question; anything else is only
+    the bounded "# also relevant" net every anchor has (a second brain files
+    the user's life on other nodes too — see the life dumper in
+    test_messy_users.py)."""
     e = engine()
     e.ingest("person: user; evt: had a haircut at Naturals @2026-07-14")
     s = synth(e)
@@ -82,10 +86,12 @@ def test_context_scopes_first_person_question_to_self():
     assert s.detect_people("When did I have a haircut lately?") == []
     ctx = s.context("When did I have a haircut lately?", [])
 
-    assert "haircut at Naturals" in ctx
-    assert "@2026-07-14" in ctx            # structured date survives RRF path
-    assert "fountain pens" not in ctx
-    assert "works at Infosys" not in ctx
+    own, _, also = ctx.partition("# also relevant:")
+    assert "haircut at Naturals" in own
+    assert "@2026-07-14" in own            # structured date survives RRF path
+    assert "[me]" in own.splitlines()[0]
+    assert "[me]" not in also              # SELF's lines are not repeated
+    assert len(also.strip().splitlines()) <= 4   # AUGMENT_TOP_K
     assert "\nE " not in ctx
 
 

@@ -281,6 +281,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     opener = cfg_mod.build_opener(cfg)  # None unless briefing.opener
     profile_writer = cfg_mod.build_profile_writer(cfg)  # None unless profile.summary
     small_talk = cfg_mod.build_small_talk(cfg)  # None without a model: tip only
+    # How close a completion must be to an open loop for the receipt to offer
+    # ticking it off: the embedder space's correction ASK threshold — the same
+    # "related enough to ask the user" question, already per-embedder.
+    loop_offer_min = cfg_mod.correction_thresholds(cfg)[1]
     classifier = cfg_mod.build_intent_classifier(cfg)
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
@@ -469,6 +473,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         the gifts, edges, contacts and declared aliases written under it — so a
         saved gift is never invisible (B6) and a fact-less save never reads as
         "saved 0 fact(s):" (B8). A parked note wrote nothing, so its set is empty.
+        `loop_offers` = open loops a completion in it may have finished
+        (`Engine.loops_done_by`) — offered, never closed: the client's tap
+        goes to `POST /loops/{id}/resolve`.
         """
         nid = result["note_id"]
         writeset = eng.note_writeset(nid, result.get("applied_aliases", []))
@@ -480,7 +487,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             for p in result["pending_confirms"]]
         ref = result["pending_reference"]
         references = [] if ref is None else [_reference_body(eng, ref)]
-        return {"note_id": nid, **writeset,
+        # Completions are a write-time signal (never stored), so a replay
+        # rebuilt from provenance offers nothing — its first answer did.
+        offers = eng.loops_done_by(result.get("completions", ()), loop_offer_min)
+        return {"note_id": nid, **writeset, "loop_offers": offers,
                 "pending_confirms": confirms, "pending_references": references,
                 # an edited message: the earlier note this one replaced
                 "revises_note_id": result.get("revises_note_id"),

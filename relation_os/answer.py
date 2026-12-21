@@ -126,6 +126,7 @@ DETECT_BITS_FRAC = 0.3
 LABEL_MIN_CORPUS = 20
 GLOBAL_TOP_K = 8        # fallback context size when no person detected
 AUGMENT_TOP_K = 4       # content-RRF lines added to a person/place-anchored context
+CONTACTS_PER_ENTITY = 2  # C lines per entity a content-retrieved fact hangs off
 # Conversational working memory: a follow-up window, not a transcript. A short
 # deictic question ("how do you know?", "and her?") is answerable only against
 # the previous exchange; an hour later it is a new conversation. Small and
@@ -255,13 +256,20 @@ class QueryPlan:
     vectors: object = None            # embed.Vectors, released once ranked
     nearest: list[int] | None = None
     listing: ListSelector | None = None
+    # A self-anchored question ranks twice from one embedding: SELF's own
+    # facts lead, the tenant's back them (`context`'s `_augment`).
+    own_vectors: object = None
+    own_nearest: list[int] | None = None
 
 
 def _self_only(question: str, people, window, listing=None) -> bool:
-    """Does content retrieval search only the note-taker's own facts? The one
-    rule `context` branches on and `plan` scopes the vectors by. A listing
-    is an axis like the others: "list my open to-dos" says "my" and means
-    every open loop, not SELF's."""
+    """Is the note-taker the question's only anchor? The one rule `context`
+    branches on and `plan` reads SELF's vectors for. SELF's own facts then
+    LEAD the context — never all of it: a second brain files the user's life
+    on the things and people it is about ("when is my root canal" lives on
+    the dentist, "who owes me money" on Tom), so the `_augment` net every
+    other anchor has backs it. A listing is an axis like the others: "list
+    my open to-dos" says "my" and means every open loop, not SELF's."""
     return (not people and window is None and listing is None
             and mentions_self(question) and not _is_graph_question(question))
 
@@ -534,19 +542,37 @@ class Synthesizer:
         precise instruments stay precise: _same_moment is unchanged; this only
         guarantees reachability."""
         lines: list[str] = []
+        rows = []
         for r in self.eng.ask(question, top=GLOBAL_TOP_K, nearest=nearest):
             if f"F{r['id']} " in already:
                 continue
+            rows.append(r)
             lines.append(_fact_line(self.eng, r) + event_suffix(r)
                          + (" !loop" if r["is_loop"] else ""))
             if len(lines) >= AUGMENT_TOP_K:
                 break
+        lines += [c for c in self._contact_lines(rows) if c not in already]
         return ("\n# also relevant:\n" + "\n".join(lines)) if lines else ""
+
+    def _contact_lines(self, rows) -> list[str]:
+        """C lines for the entities retrieved fact lines hang off — name-keyed
+        like those lines. A slice carries its person's contacts; a fact
+        reached by content ("our plumber is Klaus") must bring them too, or
+        "what's the plumber's number?" sees the plumber and not the number.
+        The slice's read (`Engine.contacts`), newest `CONTACTS_PER_ENTITY`
+        per entity — bounded by the retrieved rows."""
+        names: dict[int, str] = {}
+        for r in rows:
+            names.setdefault(r["entity_id"], r["canonical_name"])
+        return [f"C [{name}] {c['channel']} {c['value']}"
+                for eid, name in names.items()
+                for c in self.eng.contacts(eid, CONTACTS_PER_ENTITY)]
 
     def context(self, question: str, people: list[tuple[int, str]],
                 window: DateWindow | None = None,
                 nearest: list[int] | None = None,
-                listing: ListSelector | None = None) -> str:
+                listing: ListSelector | None = None,
+                own_nearest: list[int] | None = None) -> str:
         """Assemble context from the resolved axes. Axes COMPOSE (AND), they
         never compete: 'what's coming up for Arjun next month' is Arjun's
         slice ∩ the window, which the old people-else-window-else-global
@@ -568,15 +594,17 @@ class Synthesizer:
             out = (ctx + self._augment(question, ctx, nearest)).lstrip("\n")
             return out or "(no matching facts)"
         if _self_only(question, people, window):
-            # A first-person-only question should search the tenant's reserved
-            # SELF node, not fall back to unrelated whole-graph retrieval.
+            # The note-taker's own facts lead; the user's life filed on
+            # other nodes stays reachable through the same net as any anchor.
             rows = self.eng.ask(question, top=GLOBAL_TOP_K,
-                                entity_id=self.eng.self_id, nearest=nearest)
-            return "\n".join(
+                                entity_id=self.eng.self_id, nearest=own_nearest)
+            own = "\n".join(
                 _fact_line(self.eng, r)
                 + event_suffix(r)
                 + (" !loop" if r["is_loop"] else "")
-                for r in rows) or "(no matching facts)"
+                for r in rows)
+            return (own + self._augment(question, own, nearest)).lstrip("\n") \
+                or "(no matching facts)"
         rows = self.eng.ask(question, top=GLOBAL_TOP_K, nearest=nearest)
         lines = [
             _fact_line(self.eng, r)
@@ -594,6 +622,7 @@ class Synthesizer:
                     f"AND (e.entity_a IN ({ph}) OR e.entity_b IN ({ph}))",
                     (self.eng.tenant_id, *pids, *pids)):
                 lines.append(f"E {e['na']} {e['relation']} {e['nb']}")
+        lines += self._contact_lines(rows)
         return "\n".join(dict.fromkeys(lines)) or "(no matching facts)"
 
     # ---- the synthesis call ----
@@ -625,15 +654,18 @@ class Synthesizer:
             inherited = bool(people or window or listing)
         own = _self_only(retrieval_q, people, window, listing)
         return QueryPlan(question, people, window, turns, retrieval_q, inherited,
-                         self.eng.vectors(self.eng.self_id if own else None),
-                         listing=listing)
+                         self.eng.vectors(), listing=listing,
+                         own_vectors=(self.eng.vectors(self.eng.self_id)
+                                      if own else None))
 
     def rank(self, plan: QueryPlan) -> QueryPlan:
         """Embed the retrieval text and rank the plan's vectors — NO DB access,
         so the server runs it between two lock blocks."""
         qv = self.eng.embedder.embed(plan.retrieval_q)
         plan.nearest = plan.vectors.nearest(qv, SEM_TOP_K)
-        plan.vectors = None
+        if plan.own_vectors is not None:
+            plan.own_nearest = plan.own_vectors.nearest(qv, SEM_TOP_K)
+        plan.vectors = plan.own_vectors = None
         return plan
 
     def prepare(self, question: str, plan: QueryPlan | None = None,
@@ -658,7 +690,7 @@ class Synthesizer:
         people, window = plan.people, plan.window
         scope = QueryScope(tuple(people), window, plan.inherited, plan.listing)
         ctx = self.context(plan.retrieval_q, people, window, plan.nearest,
-                           plan.listing)
+                           plan.listing, plan.own_nearest)
         history = _render_history(plan.turns)
         now = self.eng.local_now().strftime("%Y-%m-%d %H:%M (%A)")
         prompt = PROMPT.format(now=now, context=ctx, history=history,

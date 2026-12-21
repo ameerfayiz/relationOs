@@ -176,10 +176,13 @@ class LLMIntentClassifier:
         # "show my photos" always means the reserved note-taker entity.
         if self.fallback._SELF_PHOTO.search(s):
             return Intent(PHOTO, s, "user")
+        # The call stands outside the fallback: no answer at all is the
+        # provider's ProviderError for the server's boundary (503, nothing
+        # written); only an unusable answer falls back to the rule grammar.
+        raw = self.client.complete(PROMPT.format(text=s), max_tokens=100,
+                                   json_mode=True)
         try:
-            j = json.loads(clean_json(
-                self.client.complete(PROMPT.format(text=s), max_tokens=100,
-                                     json_mode=True)))
+            j = json.loads(clean_json(raw))
             kind = j.get("kind")
             if kind not in KINDS:
                 raise ValueError(f"unknown kind: {kind!r}")
