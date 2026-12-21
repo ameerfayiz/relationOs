@@ -277,9 +277,10 @@ class LLMExtractor:
         # spouse reference to be confirmed/resolved by the engine.
         if relation is None and category == "fam" and "married" in str(j.get("text", "")).lower():
             relation = "spouse"
-        # Raw: normalize_extraction (B13) owns the vocabulary and the date rule.
+        # Raw: normalize_extraction owns the vocabulary and the date rule
+        # (B13) and what counts as a completion (B17).
         interaction = None if is_loop else j.get("interaction")
         return FactOut(j["person"], j["text"], category, date,
                        is_loop=is_loop, event_time=time_, recurrence=recur,
                        participants=participants, relation=relation,
-                       interaction=interaction, done=j.get("done") is True)
+                       interaction=interaction, done=j.get("done"))

@@ -559,20 +559,14 @@ class Synthesizer:
         like those lines. A slice carries its person's contacts; a fact
         reached by content ("our plumber is Klaus") must bring them too, or
         "what's the plumber's number?" sees the plumber and not the number.
-        One seek per entity on contact's (tenant, entity, status) index,
-        newest `CONTACTS_PER_ENTITY` each — bounded by the retrieved rows."""
+        The slice's read (`Engine.contacts`), newest `CONTACTS_PER_ENTITY`
+        per entity — bounded by the retrieved rows."""
         names: dict[int, str] = {}
         for r in rows:
             names.setdefault(r["entity_id"], r["canonical_name"])
-        out: list[str] = []
-        for eid, name in names.items():
-            out += [f"C [{name}] {c['channel']} {c['value']}"
-                    for c in self.eng.con.execute(
-                        "SELECT channel, value FROM contact WHERE tenant_id=? "
-                        "AND entity_id=? AND status='active' "
-                        "ORDER BY created_at DESC LIMIT ?",
-                        (self.eng.tenant_id, eid, CONTACTS_PER_ENTITY))]
-        return out
+        return [f"C [{name}] {c['channel']} {c['value']}"
+                for eid, name in names.items()
+                for c in self.eng.contacts(eid, CONTACTS_PER_ENTITY)]
 
     def context(self, question: str, people: list[tuple[int, str]],
                 window: DateWindow | None = None,

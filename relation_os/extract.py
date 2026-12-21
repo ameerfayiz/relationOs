@@ -128,6 +128,12 @@ class Extraction:
     contacts: list[ContactOut] = field(default_factory=list)
     gifts: list[GiftOut] = field(default_factory=list)
 
+    def asserts(self) -> bool:
+        """Does it say anything the graph would store? (Entities alone do
+        not: a name with nothing about it writes no row.)"""
+        return bool(self.facts or self.edges or self.gifts or self.contacts
+                    or self.aliases)
+
     def to_json(self) -> str:
         """The extraction as stored with a parked note (`pending_reference.
         extraction`): what the model said, kept so answering "which X?" needs

@@ -170,16 +170,19 @@ class LLMIntentClassifier:
         self.fallback = fallback or RuleIntentClassifier()
 
     def classify(self, text: str) -> Intent:
-        from .llm import ProviderError, clean_json
+        from .llm import clean_json
         s = text.strip()
         # This is a deterministic routing rule, not a semantic judgement:
         # "show my photos" always means the reserved note-taker entity.
         if self.fallback._SELF_PHOTO.search(s):
             return Intent(PHOTO, s, "user")
+        # The call stands outside the fallback: no answer at all is the
+        # provider's ProviderError for the server's boundary (503, nothing
+        # written); only an unusable answer falls back to the rule grammar.
+        raw = self.client.complete(PROMPT.format(text=s), max_tokens=100,
+                                   json_mode=True)
         try:
-            j = json.loads(clean_json(
-                self.client.complete(PROMPT.format(text=s), max_tokens=100,
-                                     json_mode=True)))
+            j = json.loads(clean_json(raw))
             kind = j.get("kind")
             if kind not in KINDS:
                 raise ValueError(f"unknown kind: {kind!r}")
@@ -189,9 +192,5 @@ class LLMIntentClassifier:
             # a malformed selector is dropped, never a failed classification
             listing = ListSelector.parse(j.get("list")) if kind == QUESTION else None
             return Intent(kind, s, person, listing)
-        except ProviderError:
-            # the provider gave no answer at all: the one boundary (503,
-            # nothing written, retried with the same key) — never a guess
-            raise
         except Exception:                                          # noqa: BLE001
             return self.fallback.classify(s)

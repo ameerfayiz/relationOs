@@ -2120,13 +2120,11 @@ class Engine:
             (tid, *notes, *args, LOOP_SCAN)).fetchall()
         if not loops:
             return []
-        vecs = [embed.from_blob(r["embedding"]) for r in loops]
+        candidates = embed.Vectors((r["id"], r["embedding"]) for r in loops)
         best: dict[int, float] = {}
         for d in done:
-            dv = embed.from_blob(d["embedding"])
-            score, i = max((embed.cosine(dv, v), i) for i, v in enumerate(vecs))
+            ((score, lid),) = candidates.scored(embed.from_blob(d["embedding"]), 1)
             if score >= min_score:
-                lid = loops[i]["id"]
                 best[lid] = max(score, best.get(lid, score))
         by_id = {r["id"]: r for r in loops}
         return [{"fact_id": lid, "text": by_id[lid]["text"],
@@ -2233,6 +2231,15 @@ class Engine:
                 f"IN ({ph}) AND +status='active' UNION SELECT fact_id FROM "
                 f"fact_participant WHERE tenant_id=? AND entity_id IN ({ph}))",
                 (self.tenant_id, *ids, self.tenant_id, *ids))
+
+    def contacts(self, entity_id: int, limit: int) -> list[sqlite3.Row]:
+        """An entity's live contact details, newest first — what a C line of
+        model context shows (the slice, synthesis). One seek on contact's
+        (tenant, entity, status) index; a retired number identifies nobody."""
+        return self.con.execute(
+            "SELECT channel, value FROM contact WHERE tenant_id=? AND entity_id=? "
+            "AND status='active' ORDER BY created_at DESC LIMIT ?",
+            (self.tenant_id, entity_id, limit)).fetchall()
 
     def active_facts(self, entity_id: int) -> list[sqlite3.Row]:
         held, args = self.facts_held([entity_id])

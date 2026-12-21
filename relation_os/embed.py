@@ -98,11 +98,15 @@ class Vectors:
     def __len__(self) -> int:
         return len(self.ids)
 
+    def scored(self, query, k: int) -> list[tuple[float, int]]:
+        """The `k` most similar as (cosine, id), best first — for a caller
+        that thresholds the score as well as ranking by it."""
+        return heapq.nlargest(k, ((_dot(query, array("f", b)), fid)
+                                  for fid, b in zip(self.ids, self.blobs)))
+
     def nearest(self, query, k: int) -> list[int]:
         """The `k` ids most similar to `query`, best first."""
-        return [fid for _, fid in heapq.nlargest(
-            k, ((_dot(query, array("f", b)), fid)
-                for fid, b in zip(self.ids, self.blobs)))]
+        return [fid for _, fid in self.scored(query, k)]
 
 
 class Embedder:

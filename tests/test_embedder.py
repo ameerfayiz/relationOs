@@ -198,3 +198,17 @@ def test_calibrate_proposes_ordered_thresholds():
     from relation_os.calibrate import propose_thresholds
     t_retract, t_ask, _ = propose_thresholds(HashEmbedder())
     assert 0.0 < t_ask < t_retract < 1.0
+
+
+def test_vectors_scored_is_the_ranking_nearest_reads():
+    """`scored` hands back the cosine a thresholding caller needs; `nearest`
+    is the same ranking without it, ties to the higher id."""
+    from relation_os import embed
+    h = embed.HashEmbedder()
+    texts = {1: "get tripod back from Arun", 2: "pay the electricity bill",
+             3: "get tripod back from Arun"}
+    vs = embed.Vectors((i, embed.to_blob(h.embed(t))) for i, t in texts.items())
+    q = h.embed("Arun returned the tripod")
+    scored = vs.scored(q, 3)
+    assert [i for _, i in scored] == vs.nearest(q, 3) == [3, 1, 2]
+    assert abs(scored[0][0] - embed.cosine(q, h.embed(texts[3]))) < 1e-6

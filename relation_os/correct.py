@@ -400,12 +400,6 @@ Respond with ONLY this JSON, no markdown, no commentary:
 RESTATE_MAX_TOKENS = 300
 
 
-def _asserts(ext: Extraction) -> bool:
-    """Does an extraction say anything the graph would store?"""
-    return bool(ext.facts or ext.edges or ext.gifts or ext.contacts
-                or ext.aliases)
-
-
 class LLMCorrector:
     """Grounds target selection in the slice: the model picks fact ids from
     context rather than guessing. Falls back to the deterministic corrector on
@@ -445,14 +439,19 @@ class LLMCorrector:
         deterministic cosine method on the already-prepared note — and to the
         deterministic reattribution patterns, so "that was another Sahal" still
         works when the model misbehaves."""
-        from .llm import ProviderError, clean_json
+        from .llm import clean_json
         context, before, prepared = ctx
         prepared = prepared or self.eng.prepare_note(text)   # outside the lock
         reattribute = restated = None
+        # The call stands outside the fallback: a provider that gave NO answer
+        # raises its ProviderError to the server's one boundary (503, nothing
+        # written, retried with the same key). Only an answer that cannot be
+        # used falls back — a rule guess is no stand-in for a missing model.
+        raw = self.client.complete(
+            PROMPT.format(context=context or "(nothing stored yet)", text=text),
+            max_tokens=RESTATE_MAX_TOKENS, json_mode=True)
         try:
-            j = json.loads(clean_json(self.client.complete(
-                PROMPT.format(context=context or "(nothing stored yet)", text=text),
-                max_tokens=RESTATE_MAX_TOKENS, json_mode=True)))
+            j = json.loads(clean_json(raw))
             ids = [int(i) for i in j.get("retract_fact_ids", [])]
             wp = j.get("wrong_person")
             if isinstance(wp, dict) and wp.get("name"):
@@ -463,10 +462,6 @@ class LLMCorrector:
                     "other": bool(wp.get("other"))}
             restated = j.get("restated")
             use_llm = True
-        except ProviderError:
-            # the provider gave no answer at all: the one boundary (503,
-            # nothing written, retried with the same key) — never a guess
-            raise
         except Exception:                                          # noqa: BLE001
             ids, use_llm = [], False
         if reattribute is None:
@@ -476,7 +471,7 @@ class LLMCorrector:
             # either way — phase_c falls through when it doesn't resolve.
             reattribute = detect_reattribution(text)
         if (reattribute is None and isinstance(restated, str)
-                and restated.strip() and not _asserts(prepared.extraction)):
+                and restated.strip() and not prepared.extraction.asserts()):
             # An elliptical correction ("april actually, not march") asserts
             # nothing on its own — its subject is the fact it corrects, which
             # only the graph holds — so the retraction used to land with
