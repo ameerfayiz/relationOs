@@ -6042,9 +6042,10 @@ def test_the_calendar_routes_are_reads_scoped_to_the_caller(tmp_path):
 # Both clients render the server's labels and counts (no date is computed on
 # the client), and a done tap is the reminder push's own `d:` route.
 
-def _chips(reply):
+def _chips(reply, kind=None):
+    """A reply's callback data; `kind` keeps one callback (`"d"`, `"wk"`)."""
     return [b["callback_data"] for row in (getattr(reply, "buttons", None) or [])
-            for b in row]
+            for b in row if kind is None or b["callback_data"].split(":")[0] == kind]
 
 
 def test_the_bot_week_shows_every_day_and_offers_done_only_where_a_tap_means_it(
@@ -6061,12 +6062,12 @@ def test_the_bot_week_shows_every_day_and_offers_done_only_where_a_tap_means_it(
     ids = {f["text"]: f["fact_id"] for f in
            c.get("/v1/facts", headers={"X-User-Id": "telegram:7"}).json()["facts"]}
     # the routine's later days carry no chip: a tap settles TODAY's occurrence
-    assert sorted(_chips(week)) == sorted([f"d:{ids['water plants']}",
+    assert sorted(_chips(week, "d")) == sorted([f"d:{ids['water plants']}",
                                            f"d:{ids['send report']}"])
     tap = {"id": "q", "from": {"id": 7}, "data": f"d:{ids['water plants']}"}
     assert bot.handle_callback(tap).startswith("✅ done — next")
     again = bot.handle(7, "/week", 7)
-    assert _chips(again) == [f"d:{ids['send report']}"]
+    assert _chips(again, "d") == [f"d:{ids['send report']}"]
     assert "✅ [me] water plants" in again.text      # today's, ticked off
 
 
@@ -6091,7 +6092,7 @@ def test_the_bot_week_span_is_clamped_and_junk_is_the_default(tmp_path, monkeypa
     assert tb.WEEK_MAX_DAYS == AGENDA_MAX_DAYS       # the server's ceiling
     c = _client(tmp_path)
     bot = _bot_on(c, monkeypatch)
-    assert "nothing on your calendar" in bot.handle(7, "/week", 7)
+    assert "nothing on your calendar" in bot.handle(7, "/week", 7).text
     bot.handle(7, "person: user; loop: water plants !daily", 7)
     assert bot.handle(7, "/week 999", 7).text.count("📅") == AGENDA_MAX_DAYS
     assert bot.handle(7, "/week 2", 7).text.count("📅") == 2
@@ -6105,7 +6106,7 @@ def test_the_page_reads_the_week_and_the_routines():
     assert '"/agenda?days=7"' in js and '"/routines"' in js
     assert "week, routines" in js                    # both are views
     # a done is the one loop route, offered on a one-shot or today's occurrence
-    assert "/loops/${factId}/resolve" in js and "o.date === r.start" in js
+    assert "/loops/${factId}/resolve" in js and "o.date === r.today" in js
     assert 'go("week")' in js and 'go("routines")' in js   # reached from Today
     assert ".strip" in (miniapp.STATIC_DIR / "app.css").read_text()
 
@@ -6150,9 +6151,10 @@ class _Chat:
                                                uid=self.uid))
         return _text(self.last)
 
-    def buttons(self):
+    def buttons(self, kind=None):
+        """The last reply's buttons; `kind` keeps one callback (`"d"`, `"wk"`)."""
         return [b for row in (getattr(self.last, "buttons", None) or [])
-                for b in row]
+                for b in row if kind is None or b["callback_data"].split(":")[0] == kind]
 
     def tap(self, label):
         """Press the button whose label contains `label` (exactly one)."""
@@ -6340,7 +6342,7 @@ def test_aisha_the_student_types_hinglish(tmp_path, monkeypatch):
     assert week.count("physics tuition") == 1 and "17:00" in week
     # a dated to-do is tappable; the exam and tuition (no to-dos) are not, and
     # an undated to-do has no day on a calendar at all
-    assert {b["text"] for b in u.buttons()} == {"✅ buy a gift for Riya"}
+    assert {b["text"] for b in u.buttons("d")} == {"✅ buy a gift for Riya"}
     assert "study for maths exam" not in week
     two = u.say("/week 14")
     assert two.count("physics tuition") == 2
@@ -6394,7 +6396,7 @@ def test_lakshmi_cares_for_her_parents_in_manglish(tmp_path, monkeypatch):
     r = u.say("/routines")
     assert "check Amma's sugar" in r and "done 1 of 1" in r
     # tomorrow's sugar check has no chip — a tap would settle today's again
-    assert [b["text"] for b in (u.say("/week 2") and u.buttons())] == []
+    assert [b["text"] for b in (u.say("/week 2") and u.buttons("d"))] == []
 
 
 def test_vikram_the_networker_keeps_in_touch(tmp_path, monkeypatch):
@@ -6606,3 +6608,186 @@ def test_the_calendar_lists_the_day_after_tomorrow():
     ext = Extraction(entities=[EntityOut("Disha", "person")], facts=[
         FactOut("Disha", "dinner", "evt", event_date=two)])
     assert normalize_extraction(ext, said, now, None).facts[0].event_date == two
+
+
+# ---- the week browser: ◀ ▶ through the calendar. The server computes every
+# neighbouring span (invariant 11); the bot and the page follow its links.
+
+def _agenda(c, uid=7, **q):
+    return c.get("/v1/agenda", params=q, headers={"X-User-Id": f"telegram:{uid}"}).json()
+
+
+def test_the_agenda_names_its_neighbours_and_walks_back_to_where_it_began(tmp_path):
+    c = _client(tmp_path)
+    here = _agenda(c)
+    today = dt.date.fromisoformat(here["today"])
+    assert here["start"] == here["today"] and here["days"] == 7
+    assert here["next"] == (today + dt.timedelta(days=7)).isoformat()
+    assert here["prev"] == (today - dt.timedelta(days=7)).isoformat()
+    assert here["label"].count("–") == 1                   # "Mon 21 Dec – Sun 27 Dec"
+    # three steps on, three back: the same span, whatever month or year it crosses
+    r = here
+    for _ in range(3):
+        r = _agenda(c, start=r["next"])
+    assert r["today"] == here["today"]                       # today never moves
+    for _ in range(3):
+        r = _agenda(c, start=r["prev"])
+    assert (r["start"], r["end"]) == (here["start"], here["end"])
+    # a fortnight steps by a fortnight
+    two = _agenda(c, days=14)
+    assert two["next"] == (today + dt.timedelta(days=14)).isoformat()
+    # the far ends of the calendar are a refusal, never a 500
+    h = {"X-User-Id": "telegram:7"}
+    for bad in ("9999-12-30", "0001-01-02", "2026-02-30", "next"):
+        assert c.get("/v1/agenda", params={"start": bad}, headers=h).status_code == 422
+
+
+def test_the_planner_browses_ahead_and_finishes_next_weeks_errand_early(
+        tmp_path, monkeypatch):
+    """Priya plans ahead: a daily routine, a parcel to post in 9 days, Mom's
+    birthday in 3 weeks. This week shows none of the later ones; ▶ does."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    today = dt.date.fromisoformat(_agenda(c)["today"])
+    nine = (today + dt.timedelta(days=9)).isoformat()
+    bday = (today + dt.timedelta(days=21)).replace(year=1960).isoformat()
+    bot.handle(7, "person: user; loop: water plants !daily", 7)
+    bot.handle(7, f"person: user; loop: post the parcel @{nine}", 7)
+    bot.handle(7, f"person: Mom; fam: birthday @{bday} !yearly", 7)
+
+    week = bot.handle(7, "/week", 7)
+    assert "post the parcel" not in week.text and "birthday" not in week.text
+    assert "🗓" not in week.text                       # this week needs no title
+    assert _chips(week, "wk") == [f"wk:{(today - dt.timedelta(days=7)).isoformat()}:7",
+                                  f"wk:{(today + dt.timedelta(days=7)).isoformat()}:7"]
+
+    nxt = bot.handle_callback({"id": "q", "from": {"id": 7},
+                               "data": _chips(week, "wk")[1]})
+    assert nxt.text.startswith("🗓 ")                  # browsing names the span
+    assert "post the parcel" in nxt.text and nxt.text.count("water plants") == 7
+    fid = int(_chips(nxt, "d")[0].split(":")[1])
+    # next week's routine days carry no chip — a tap settles TODAY's occurrence,
+    # so a chip there would tick off the wrong day. Only the one-shot is offered.
+    assert len(_chips(nxt, "d")) == 1
+    assert "today" in [b["text"] for row in nxt.buttons for b in row]
+    # /week next is the same span as the tap
+    assert bot.handle(7, "/week next", 7).text == nxt.text
+    # done early: the parcel is posted, and the week no longer lists it
+    assert bot.handle_callback({"id": "q", "from": {"id": 7},
+                                "data": f"d:{fid}"}).startswith("✅ done")
+    assert "post the parcel" not in bot.handle(7, "/week next", 7).text
+
+    # ▶ ▶ ▶: Mom's birthday, on its day of THIS year
+    r, label = week, None
+    for _ in range(3):
+        r = bot.handle_callback({"id": "q", "from": {"id": 7},
+                                 "data": _chips(r, "wk")[-1]})
+        if "birthday" in r.text:
+            label = r.text
+    assert label and "[Mom] birthday" in label and "🔁 yearly" in label
+    # "today" brings back this week exactly
+    back = [b["callback_data"] for row in r.buttons for b in row if b["text"] == "today"]
+    assert bot.handle_callback({"id": "q", "from": {"id": 7},
+                                "data": back[0]}).text == week.text
+
+
+def test_the_routine_keeper_looks_back_and_sees_what_was_missed(tmp_path, monkeypatch):
+    """Ravi has stretched daily for ten days and ticked it off on two of them.
+    Last week shows ✅ on those, ✗ on the rest, nothing before he started."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    e = c.app.state.make_engine("telegram:7")
+    today = e.today_date()
+    began = _dt_noon(today - dt.timedelta(days=10))
+    said = "person: user; loop: stretch !daily"
+    e.defer_or_ingest(said, prepared=e.prepare_note(said, ts=began))
+    fid = e.con.execute("SELECT id FROM fact WHERE text='stretch'").fetchone()[0]
+    for back in (6, 3):                      # ticked off on two days last week
+        e.resolve_loop(fid, now=_dt_noon(today - dt.timedelta(days=back)))
+
+    last = bot.handle(7, "/week last", 7)
+    stretch = [ln for ln in last.text.splitlines() if "stretch" in ln]
+    assert len(stretch) == 7
+    assert sum(ln.startswith("✅") for ln in stretch) == 2
+    assert sum(ln.startswith("✗") for ln in stretch) == 5
+    assert _chips(last, "d") == []           # the past is not ticked off from here
+    # two weeks back reaches before he started: only the days since
+    earlier = bot.handle_callback({"id": "q", "from": {"id": 7},
+                                   "data": _chips(last, "wk")[0]})
+    assert sum("stretch" in ln for ln in earlier.text.splitlines()) == 7 - 4
+    # and this week's past days were missed too, today's still open
+    now = bot.handle(7, "/week", 7)
+    assert [ln[:2] for ln in now.text.splitlines() if "stretch" in ln][0] == "☐ "
+
+
+def _dt_noon(day: dt.date) -> float:
+    return dt.datetime.combine(day, dt.time(12)).timestamp()
+
+
+def test_a_fat_finger_browses_with_junk_and_never_breaks_the_week(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    from relation_os import telegram_bot as tb
+    today = dt.date.fromisoformat(_agenda(c)["today"])
+    bot.handle(7, "person: user; loop: water plants !daily", 7)
+    # an explicit start, in any order with a span
+    jan = (today + dt.timedelta(days=30)).isoformat()
+    for cmd in (f"/week {jan}", f"/week 3 {jan}", f"/WEEK {jan} 3"):
+        r = bot.handle(7, cmd, 7)
+        assert r.text.startswith("🗓 ") and r.text.count("water plants") in (3, 7)
+    # /week next 14 steps a fortnight; /week last soon ignores the junk word
+    two = bot.handle(7, "/week next 14", 7)
+    assert two.text.count("📅") == 14
+    assert _chips(two, "wk")[0] == f"wk:{today.isoformat()}:14"
+    last = bot.handle(7, "/week last soon", 7)          # told today: last week is empty
+    assert "nothing on your calendar" in last.text
+    assert _chips(last, "wk")[-1] == f"wk:{today.isoformat()}:7"
+    # an impossible date is the server's refusal, phrased — never a crash
+    bad = bot.handle(7, "/week 2026-13-40", 7)
+    bad = bad if isinstance(bad, str) else bad.text
+    assert "error" not in bad.lower() or "date" in bad.lower()
+    assert "Traceback" not in bad
+    # a hand-crafted or truncated callback reads as the default span
+    assert bot.handle_callback({"id": "q", "from": {"id": 7},
+                                "data": f"wk:{jan}"}).text.count("📅") == 7
+    junk = bot.handle_callback({"id": "q", "from": {"id": 7}, "data": "wk:soon:7"})
+    assert isinstance(junk, str) and "Traceback" not in junk
+    assert "/week [next|last|YYYY-MM-DD] [days]" in tb._HELP_TEXT
+    # an empty future week still offers the way back
+    far = bot.handle(7, f"/week {(today + dt.timedelta(days=400)).isoformat()}", 7)
+    assert far.text.count("water plants") == 7      # a daily routine never ends
+    bot.handle_callback({"id": "q", "from": {"id": 7},
+                         "data": f"ds:{_chips(bot.handle(7, '/week', 7), 'd')[0][2:]}"})
+    empty = bot.handle(7, f"/week {(today + dt.timedelta(days=400)).isoformat()}", 7)
+    assert "nothing on your calendar" in empty.text
+    assert f"wk:{today.isoformat()}:7" in _chips(empty, "wk")   # the way back
+
+
+def test_a_shared_group_chat_browses_each_members_own_calendar(tmp_path, monkeypatch):
+    """Two people in one group: a ▶ chip is a read by WHOEVER taps it — the
+    other member taps the same button and sees their own week, never hers."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    today = dt.date.fromisoformat(_agenda(c)["today"])
+    nine = (today + dt.timedelta(days=9)).isoformat()
+    bot.handle(-100, f"person: user; loop: renew passport @{nine}", 7)
+    bot.handle(-100, f"person: user; loop: dentist checkup @{nine}", 8)
+    mine = bot.handle(-100, "/week next", 7)
+    assert "renew passport" in mine.text and "dentist" not in mine.text
+    tap = _chips(bot.handle(-100, "/week", 7), "wk")[1]
+    theirs = bot.handle_callback({"id": "q", "from": {"id": 8}, "data": tap})
+    assert "dentist checkup" in theirs.text and "passport" not in theirs.text
+    # her done chip tapped by him closes nothing of hers
+    fid = _chips(mine, "d")[0]
+    bot.handle_callback({"id": "q", "from": {"id": 8}, "data": fid})
+    assert "renew passport" in bot.handle(-100, "/week next", 7).text
+
+
+def test_the_page_browses_by_the_servers_links():
+    from importlib import resources
+    js = resources.files("relation_os").joinpath("webapp/app.js").read_text()
+    week = js[js.index("async function week("):js.index("// ---- Your routines")]
+    assert 'go("week", r.prev)' in week and 'go("week", r.next)' in week
+    assert "&start=" in week and "o.date === r.today" in week
+    assert "r.start" not in week.replace("r.start !== r.today", "")
+    assert "Date(" not in week and "setDate" not in week   # no client date math

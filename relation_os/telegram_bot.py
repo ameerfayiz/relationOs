@@ -27,7 +27,7 @@ Usage in chat:
   /forget <fact_id>       -> retract a fact
   /delete-edge <edge_id>  -> retract an edge
   /briefings              -> what's coming up (pure read; never consumes a push)
-  /week [days]            -> every occurrence day by day (GET /agenda)
+  /week [next|last|date] [days] -> every occurrence day by day (GET /agenda), ◀ ▶ to browse
   /routines               -> repeating to-dos, done/missed per day (GET /routines)
   /export                 -> full tenant graph as a JSON document
   /import                 -> how to send a contact file or an export to restore
@@ -182,8 +182,8 @@ _HELP_TEXT = (
     "/forget <fact_id> - retract a fact I got wrong\n"
     "/delete-edge <edge_id> - retract a wrong relationship\n"
     "/briefings - what's coming up in the next few days\n"
-    "/week [days] - your calendar, day by day: plans, birthdays, routines "
-    "(/week 14 for two weeks)\n"
+    "/week [next|last|YYYY-MM-DD] [days] - your calendar, day by day: plans, "
+    "birthdays, routines (/week next, /week 14 for two weeks; ◀ ▶ to browse)\n"
     "/routines - your repeating to-dos over the last week: what you did, "
     "what you missed\n"
     "/export - send my whole graph back to you as a JSON file\n"
@@ -375,6 +375,40 @@ def _week_days(arg: str) -> int:
     if arg.isdigit() and int(arg) > 0:
         return min(int(arg), WEEK_MAX_DAYS)
     return WEEK_DAYS
+
+
+# `/week next` / `/week last`: which neighbour of the current span to follow.
+# The bot computes no date — it reads the server's `next`/`prev` start.
+_WEEK_STEPS = {"next": "next", "last": "prev", "prev": "prev", "previous": "prev"}
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _week_args(arg: str) -> tuple[str | None, str | None, int]:
+    """`/week [next|last|YYYY-MM-DD] [days]` -> (step, start, days), in any
+    order. A date is passed through for the server to validate (it owns the
+    calendar); a step names a neighbour the server computes; anything else is
+    junk and reads as the default, like `_week_days`."""
+    step = start = None
+    days = WEEK_DAYS
+    for word in arg.split():
+        w = word.lower()
+        if w in _WEEK_STEPS:
+            step = _WEEK_STEPS[w]
+        elif _ISO_DAY.fullmatch(w):
+            start = w
+        elif w.isdigit():
+            days = _week_days(w)
+    return step, start, days
+
+
+def _week_nav(r: dict) -> list[dict]:
+    """◀ ▶ under a /week reply: the server's own `prev`/`next` starts, the same
+    span. `wk:<start>:<days>` is a read — a stale tap just shows that week."""
+    row = [{"text": "◀ earlier", "callback_data": f"wk:{r['prev']}:{r['days']}"},
+           {"text": "later ▶", "callback_data": f"wk:{r['next']}:{r['days']}"}]
+    if r["start"] != r["today"]:
+        row.insert(1, {"text": "today", "callback_data": f"wk:{r['today']}:{r['days']}"})
+    return row
 
 
 def _done_chip(fact_id: int, text: str) -> dict:
@@ -1137,6 +1171,11 @@ class Bot:
                           + f["text"] + event_suffix(f) + f"  ({when})"))
         return "\n".join(lines)
 
+    def _agenda(self, th: dict, start: str | None, days: int) -> dict:
+        q = {"days": days} | ({"start": start} if start else {})
+        return _http("GET", f"{self.api}/agenda?" + urllib.parse.urlencode(q),
+                     headers=th)
+
     @staticmethod
     def _render_week(r: dict) -> str | Reply:
         """GET /agenda as the chat's calendar: a header per day (the server's
@@ -1144,21 +1183,32 @@ class Bot:
         occurrence. An open to-do the user can finish NOW — a one-shot, or a
         routine's occurrence today — carries the `d:` done chip; a routine's
         later day does not (the tap settles the occurrence nearest today)."""
+        nav = [_week_nav(r)] if "prev" in r else []
+        browsing = r.get("today", r["start"]) != r["start"]
         if not r["items"]:
-            return ("📅 nothing on your calendar for those days — tell me a "
+            text = ("📅 nothing on your calendar for those days — tell me a "
                     "plan, a birthday or a routine and it lands here")
-        lines, rows, day = [], [], None
+            if browsing:
+                text = f"📅 {r['label']}: nothing on your calendar"
+            return Reply(text, nav) if nav else text
+        today = r.get("today", r["start"])
+        lines, rows, day = ([f"🗓 {r['label']}"] if browsing else []), [], None
         for o in r["items"]:
             if o["date"] != day:
                 day = o["date"]
                 lines.append(("\n" if lines else "") + f"📅 {o['label']} — {o['when']}")
-            mark = ("✅ " if o["done"] else "☐ ") if o["is_loop"] else "• "
+            # A routine's day that passed untapped was missed; an open one-shot
+            # is still open, whenever it was due (ISO dates compare as text).
+            missed = o["recurrence"] and not o["done"] and o["date"] < today
+            mark = (("✅ " if o["done"] else "✗ " if missed else "☐ ")
+                    if o["is_loop"] else "• ")
             lines.append(mark + (f"{o['time']} " if o["time"] else "")
                          + f"[{o['entity']}] {o['text']}"
                          + (f"  🔁 {o['repeat']}" if o["repeat"] else ""))
             if (o["is_loop"] and not o["done"] and len(rows) < WEEK_CHIPS
-                    and (not o["recurrence"] or o["date"] == r["start"])):
+                    and (not o["recurrence"] or o["date"] == today)):
                 rows.append([_done_chip(o["fact_id"], o["text"])])
+        rows += nav
         return Reply("\n".join(lines), rows) if rows else "\n".join(lines)
 
     @staticmethod
@@ -1422,10 +1472,11 @@ class Bot:
                              [_touch_row(p["entity_id"], p["entity"])
                               for p in r["due"]])
             if text.startswith("/week"):
-                return self._render_week(
-                    _http("GET", f"{self.api}/agenda?"
-                          + urllib.parse.urlencode({"days": _week_days(text[5:])}),
-                          headers=th))
+                step, start, days = _week_args(text[5:])
+                r = self._agenda(th, start, days)
+                if step:                # follow the server's neighbour, one more read
+                    r = self._agenda(th, r[step], days)
+                return self._render_week(r)
             if text.startswith("/routines"):
                 return self._render_routines(
                     _http("GET", f"{self.api}/routines", headers=th))
@@ -1562,6 +1613,10 @@ class Bot:
                 fid = int(parts[1])
                 r = _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
                 return f"✅ done{_next_time(r)}"
+            if parts[0] == "wk":                   # ◀ ▶ under /week: another span
+                # A read: a truncated or hand-made chip reads as the default span.
+                days = _week_days(parts[2] if len(parts) > 2 else "")
+                return self._render_week(self._agenda(th, parts[1], days))
             if parts[0] == "ds":                   # a repeating reminder ended
                 _http("POST", f"{self.api}/loops/{int(parts[1])}/resolve",
                       {"series": True}, headers=th)

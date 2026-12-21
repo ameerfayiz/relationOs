@@ -148,24 +148,34 @@ function doneButton(factId, label, after) {
   }) }, label);
 }
 
-// ---- This week: GET /agenda — every occurrence, day by day. Labels and
-// distances are the server's; nothing here computes a date.
-async function week() {
-  const r = await api("GET", "/agenda?days=7");
-  const out = [h("h2", null, "This week")];
+// ---- This week: GET /agenda — every occurrence, day by day. Labels,
+// distances and the neighbouring spans (prev/next) are the server's; nothing
+// here computes a date. `start` is the span being browsed (default: today).
+async function week(start) {
+  const r = await api("GET", "/agenda?days=7" + (start ? "&start=" + encodeURIComponent(start) : ""));
+  const browsing = r.start !== r.today;
+  const nav = h("div", { class: "row" },
+    h("button", { class: "chip", onclick: () => go("week", r.prev) }, "◀ earlier"),
+    browsing ? h("button", { class: "chip", onclick: () => go("week") }, "today") : null,
+    h("button", { class: "chip", onclick: () => go("week", r.next) }, "later ▶"));
+  const out = [h("h2", null, browsing ? r.label : "This week"), nav];
   if (!r.items.length)
-    out.push(h("p", { class: "muted" }, "Nothing on your calendar this week. Tell me a plan, a birthday or a routine and it lands here."));
+    out.push(h("p", { class: "muted" }, browsing ? "Nothing on your calendar these days."
+      : "Nothing on your calendar this week. Tell me a plan, a birthday or a routine and it lands here."));
   let day = null;
   for (const o of r.items) {
     if (o.date !== day) { day = o.date; out.push(h("h3", null, `${o.label} · ${o.when}`)); }
-    const open = o.is_loop && !o.done && (!o.recurrence || o.date === r.start);
+    // A routine's tap settles the occurrence nearest today: offered on today's
+    // only. A routine's past day left untapped was missed (ISO dates compare).
+    const open = o.is_loop && !o.done && (!o.recurrence || o.date === r.today);
+    const missed = o.recurrence && o.is_loop && !o.done && o.date < r.today;
     out.push(h("div", { class: "row" },
       h("div", { class: "grow" },
-        h("div", { class: o.done ? "muted" : null },
-          (o.is_loop ? (o.done ? "✅ " : "☐ ") : "") + (o.time ? o.time + " " : "") + o.text),
+        h("div", { class: o.done || missed ? "muted" : null },
+          (o.is_loop ? (o.done ? "✅ " : missed ? "✗ " : "☐ ") : "") + (o.time ? o.time + " " : "") + o.text),
         h("div", { class: "small muted tap", onclick: () => go("person", o.entity_id) },
           o.entity + (o.repeat ? " · 🔁 " + o.repeat : ""))),
-      open ? doneButton(o.fact_id, "✅ done", week) : null));
+      open ? doneButton(o.fact_id, "✅ done", () => week(start)) : null));
   }
   show(out);
 }
