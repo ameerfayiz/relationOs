@@ -297,7 +297,7 @@ def test_yearly_fact_never_shows_the_stored_years_weekday():
     e.ingest("person: Asha; fam: birthday @1990-08-12 !yearly")
     r = e.con.execute("SELECT * FROM fact WHERE text='birthday'").fetchone()
     from relation_os.cli import event_suffix
-    assert event_suffix(r) == " @1990-08-12 (12 Aug)"
+    assert event_suffix(r) == " @1990-08-12 (yearly on 12 Aug)"
     # ...the occurrence's own weekday appears on window lines instead
     win = DateWindow("2026-08-01", "2026-08-31")
     ctx = synth(e)._window_lines(win, [], "")

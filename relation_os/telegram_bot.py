@@ -148,6 +148,7 @@ _HELP_TEXT = (
     "/note <text> - force-save text as a note\n"
     "/answer <question> - ask the LLM directly\n"
     "/ask <query> - search stored facts\n"
+    "/search <words> - search your own notes, word for word\n"
     "/brief <person> - show the top-3 briefing for a person\n"
     "/entities [page] - list entities, 50 per page (/entities 2 for the next)\n"
     "/facts [person] - list active facts with ids (all, or one person's)\n"
@@ -348,6 +349,12 @@ def describe(d: dict) -> str:
     kind = "" if d.get("kind") == "person" else d.get("kind", "")
     bits = [b for b in (kind, d.get("hint")) if b]
     return d.get("name", "?") + (f" ({', '.join(bits)})" if bits else "")
+
+
+def _next_time(resolved: dict) -> str:
+    """A repeating loop done for this time says when it comes back."""
+    nxt = resolved.get("next")
+    return f" — next{event_suffix({'event_date': nxt})}" if nxt else ""
 
 
 def _http(method: str, url: str, payload: dict | None = None,
@@ -1109,10 +1116,13 @@ class Bot:
             return Reply(cls._due_text(entity))
         if reason == "reminder":
             fid = entity["briefing"][0]["fact_id"]
-            return Reply(cls._due_text(entity), [[
-                {"text": "✅ done", "callback_data": f"d:{fid}"},
-                {"text": "⏰ 1h", "callback_data": f"z:{fid}:1h"},
-                {"text": "⏰ tomorrow", "callback_data": f"z:{fid}:tomorrow"}]])
+            rows = [[{"text": "✅ done", "callback_data": f"d:{fid}"},
+                     {"text": "⏰ 1h", "callback_data": f"z:{fid}:1h"},
+                     {"text": "⏰ tomorrow", "callback_data": f"z:{fid}:tomorrow"}]]
+            if entity["briefing"][0].get("recurrence"):   # done = this time
+                rows.append([{"text": "🛑 stop repeating",
+                              "callback_data": f"ds:{fid}"}])
+            return Reply(cls._due_text(entity), rows)
         rows = [_touch_row(entity["entity_id"])]
         if reason == "overdue":
             rows.append([{"text": "⏰ not this week",
@@ -1207,6 +1217,14 @@ class Bot:
                           headers=th)
                 return "\n".join(f"• [{x['entity']}] {x['text']}{event_suffix(x)}"
                                  for x in r["results"]) or "nothing found"
+            if text.startswith("/search "):
+                r = _http("GET", f"{self.api}/notes?"
+                          + urllib.parse.urlencode({"q": text[8:]}), headers=th)
+                lines = [f"🔎 {n['saved']} ({n['ago']}): {n['snippet']}"
+                         for n in r["notes"]]
+                if r.get("more"):
+                    lines.append("… more matches — add a word to narrow it")
+                return "\n".join(lines) or "nothing you said matches that"
             if text.startswith("/brief "):
                 r = _http("GET", f"{self.api}/brief/"
                           + urllib.parse.quote(text[7:].strip()),
@@ -1270,8 +1288,8 @@ class Bot:
                 return self._tag(text[len("/tag"):], th, key)
             if text.startswith("/done "):
                 fid = int(text.split()[1])
-                _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
-                return f"loop #{fid} resolved ✓"
+                r = _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
+                return f"loop #{fid} resolved ✓{_next_time(r)}"
             if text.startswith("/forget "):
                 fid = int(text.split()[1])
                 r = _http("POST", f"{self.api}/forget/{fid}", headers=th)
@@ -1445,10 +1463,14 @@ class Bot:
                 return text
             if parts[0] == "e":                    # a keep-in-touch rhythm chosen
                 return self._set_cadence(int(parts[1]), int(parts[2]), th)
-            if parts[0] == "d":                    # a reminder done
+            if parts[0] == "d":                    # a reminder done (this time)
                 fid = int(parts[1])
-                _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
-                return "✅ done"
+                r = _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
+                return f"✅ done{_next_time(r)}"
+            if parts[0] == "ds":                   # a repeating reminder ended
+                _http("POST", f"{self.api}/loops/{int(parts[1])}/resolve",
+                      {"series": True}, headers=th)
+                return "🛑 stopped — no more reminders for that"
             if parts[0] == "z":                    # a reminder snoozed
                 r = _http("POST", f"{self.api}/facts/{int(parts[1])}/snooze",
                           {"by": parts[2]}, headers=th)

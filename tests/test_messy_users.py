@@ -5154,3 +5154,617 @@ def test_the_page_offers_the_same_tap():
     js = (miniapp.STATIC_DIR / "app.js").read_text()
     assert "r.loop_offers" in js
     assert "`/loops/${o.fact_id}/resolve`" in js
+
+
+# ============ the routine keeper: reminders that repeat ========================
+# "Remind me to take my meds every day at 9", "rent on the 1st of every month",
+# "call Amma every Sunday evening": six kinds of routine, each said messily and
+# returned by a model that spells the rule its own way, sometimes invents a
+# start day, sometimes gives none. Then weeks of the pusher polling every hour:
+# every occurrence is pushed exactly once, at its minute in the user's own
+# clock, never one before it was told, never on a weekend for a weekday one.
+
+import calendar  # noqa: E402
+
+from relation_os.extract import (RECURRENCES, nearest_occurrence,  # noqa: E402
+                                 normalize_recurrence, occurrence_from,
+                                 occurrences)
+
+_REAL = PushPolicy(hour=8, quiet_start=22, quiet_end=7)    # a reminder ignores both
+
+
+def _occurs(rule, anchor, d):
+    """The test's own oracle — calendar arithmetic written out plainly, never
+    the engine's."""
+    if d < anchor and rule != "yearly":
+        return False
+    last = calendar.monthrange(d.year, d.month)[1]
+    return {"daily": True,
+            "weekdays": d.weekday() < 5,
+            "weekly": (d - anchor).days % 7 == 0,
+            "fortnightly": (d - anchor).days % 14 == 0,
+            "monthly": d.day == min(anchor.day, last),
+            "yearly": d.month == anchor.month
+            and d.day == min(anchor.day, last)}[rule]
+
+
+def _this(weekday, day):                      # the user's "this <weekday>"
+    return day + dt.timedelta(days=(weekday - day.weekday()) % 7)
+
+
+def _first_of_month(day):
+    return day if day.day == 1 else (day.replace(day=1) + dt.timedelta(days=32)
+                                     ).replace(day=1)
+
+
+# kind -> (said, who, loop text, rule, its spellings, clock, the first day as
+# the model reads it from the told day, days to watch)
+_ROUTINES = {
+    "pill_taker": ("remind me to take my BP meds every day at 9am pls", "user",
+                   "take BP meds", "daily", ["daily", "Daily", " DAILY ", "day"],
+                   "09:00", None, 9),
+    "office_worker": ("standup every weekday 10:30, remind me", "user",
+                      "join standup", "weekdays",
+                      ["weekdays", "Weekday", "WEEKDAYS"], "10:30", None, 16),
+    "son": ("call amma every sunday evening at 7pm", "Amma", "call Amma",
+            "weekly", ["weekly", "Weekly", "week"], "19:00",
+            lambda d: _this(6, d), 30),
+    "tenant": ("rent is due on the 1st of every month, ping me at 9am", "user",
+               "pay rent", "monthly", ["monthly", "Monthly", "month"], "09:00",
+               _first_of_month, 75),
+    "scrum_master": ("sprint review every other friday 4pm", "user",
+                     "run sprint review", "fortnightly",
+                     ["fortnightly", "biweekly", "Biweekly"], "16:00",
+                     lambda d: _this(4, d), 45),
+    "spouse": ("our anniversary is 14 feb, remind me every year at 8am",
+               "user", "plan anniversary", "yearly",
+               ["yearly", "annually", "Yearly"], "08:00",
+               lambda d: dt.date(d.year if (d.month, d.day) <= (2, 14)
+                                 else d.year + 1, 2, 14), 12),
+}
+
+
+def _routine(kind, seed):
+    """One user of `kind` under one seed: told at a random moment of 2027 in a
+    random timezone, the model's answer messy. Returns (engine, model, fact id,
+    the anchor the test expects, the told instant, rule, clock, days)."""
+    rng = random.Random(f"routine:{kind}:{seed}")
+    said, who, text, rule, spellings, clock, first, days = _ROUTINES[kind]
+    tz = rng.choice(["UTC", "Asia/Kolkata", "America/New_York"])
+    zone = zoneinfo.ZoneInfo(tz)
+    if kind == "spouse":
+        day = dt.date(2027, 2, 14) - dt.timedelta(days=rng.randint(0, 9))
+    else:
+        day = dt.date(2027, rng.randint(1, 11), rng.randint(1, 28))
+    told = dt.datetime.combine(day, dt.time(rng.randint(6, 22),
+                                            rng.choice([0, 15, 45])), zone)
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    e.tz_name = tz
+    model_day = (first(day) if first else
+                 rng.choice([None, day + dt.timedelta(days=1)]))  # invented "tomorrow"
+    loop = {"person": who, "text": text, "event_time": clock,
+            "recurrence": rng.choice(spellings),
+            "event_date": model_day.isoformat() if model_day else None}
+    entities = [] if who == "user" else _ents((who, "person"))
+    said = _messy(rng, said)
+    m.answers[said.strip()] = {"entities": entities, "facts": [],
+                               "open_loops": [loop]}
+    r = e.defer_or_ingest(said, prepared=e.prepare_note(said, told.timestamp()))
+    assert r["pending_reference"] is None
+    fid = e.con.execute("SELECT id FROM fact WHERE text=? AND is_loop=1",
+                        (text,)).fetchone()[0]
+    anchor = first(day) if first else day           # a routine starts when told
+    return e, m, fid, anchor, told, rule, clock, days
+
+
+def _poll(e, start, hours, policy=_REAL, ack=True):
+    """The pusher, hourly on the hour from `start`: every reminder claimed, as
+    (fact id, occurrence day, the local moment it was claimed); everything
+    delivered is acknowledged, as the bot does."""
+    zone = e._tzinfo()
+    t = (start.replace(minute=0, second=0, microsecond=0)
+         + dt.timedelta(hours=1)).timestamp()
+    pushed, digest = [], []
+    for _ in range(hours):
+        for item in e.claim_due(policy, within_days=3, now=t):
+            f = item["briefing"][0]
+            if item["reason"] == "reminder":
+                pushed.append((f["fact_id"], f["event_date"],
+                               dt.datetime.fromtimestamp(t, zone)))
+            elif item["reason"] == "date":
+                digest += [x["fact_id"] for x in item["briefing"]]
+            if ack:
+                e.ack_notifications(item["ledger_ids"], now=t)
+        t += 3600
+    return pushed, digest
+
+
+def _expected(rule, anchor, told, clock, end):
+    hh, mm = map(int, clock.split(":"))
+    zone, out = told.tzinfo, []
+    d = told.date()
+    while d <= end.date():
+        at = dt.datetime.combine(d, dt.time(hh, mm), zone)
+        if _occurs(rule, anchor, d) and told < at and at + dt.timedelta(hours=1) <= end:
+            out.append(d.isoformat())
+        d += dt.timedelta(days=1)
+    return out
+
+
+@pytest.mark.parametrize("seed", range(2))
+@pytest.mark.parametrize("kind", sorted(_ROUTINES))
+def test_every_occurrence_of_a_routine_is_pushed_once_at_its_minute(kind, seed):
+    e, _, fid, anchor, told, rule, clock, days = _routine(kind, seed)
+    row = e.con.execute("SELECT recurrence, event_date, event_time FROM fact "
+                        "WHERE id=?", (fid,)).fetchone()
+    assert tuple(row) == (rule, anchor.isoformat(), clock), (kind, seed)
+    pushed, digest = _poll(e, told, days * 24)
+    end = (told.replace(minute=0, second=0, microsecond=0)
+           + dt.timedelta(hours=days * 24 + 1))
+    mine = [(d, at) for f, d, at in pushed if f == fid]
+    assert [d for d, _ in mine] == _expected(rule, anchor, told, clock, end), \
+        (kind, seed, told)
+    hh, mm = map(int, clock.split(":"))
+    for d, at in mine:                       # at its minute, in their clock
+        due = dt.datetime.combine(dt.date.fromisoformat(d), dt.time(hh, mm),
+                                  told.tzinfo)
+        assert due <= at < due + dt.timedelta(hours=1)
+    assert fid not in digest                 # a timed routine is no morning news
+    assert e.con.execute("SELECT status FROM fact WHERE id=?",
+                         (fid,)).fetchone()[0] == "active"
+
+
+@pytest.mark.parametrize("kind", sorted(_ROUTINES))
+def test_stop_repeating_ends_the_routine_and_nothing_else(kind):
+    e, m, fid, anchor, told, rule, clock, days = _routine(kind, 7)
+    after = told + dt.timedelta(hours=days * 12)
+    day = (after + dt.timedelta(days=2)).date().isoformat()
+    m.says(e, f"remind me to return meera's charger on {day} at 6pm", {
+        "entities": _ents(("Meera", "person")), "facts": [], "open_loops": [
+            {"person": "Meera", "text": "return Meera's charger",
+             "event_date": day, "event_time": "18:00"}]})
+    _poll(e, told, days * 12)
+    assert e.resolve_loop(fid, series=True) == {"resolved": fid}
+    later, _ = _poll(e, after, days * 24)
+    assert [p for p in later if p[0] == fid] == []
+    assert [d for f, d, _ in later if f != fid] == [day]     # the one-shot stands
+    assert e.con.execute("SELECT status FROM fact WHERE id=?",
+                         (fid,)).fetchone()[0] == "resolved"
+
+
+def test_paid_early_settles_the_coming_occurrence_and_late_settles_none():
+    """Done is nearest-occurrence: "paid the rent" on the 28th settles the 1st
+    (three days away, not the 1st gone by); tapped on the 3rd, the 1st is
+    history and next month's reminder still comes."""
+    e, _, fid, anchor, told, rule, clock, _ = _routine("tenant", 0)
+    zone = told.tzinfo
+    first = dt.date.fromisoformat(occurrence_from(anchor, rule, told.date()
+                                                  + dt.timedelta(days=1)).isoformat())
+    early = dt.datetime.combine(first - dt.timedelta(days=3), dt.time(20), zone)
+    r = e.resolve_loop(fid, now=early.timestamp())
+    nxt = occurrence_from(anchor, rule, first + dt.timedelta(days=1))
+    assert r == {"resolved": fid, "repeats": "monthly", "next": nxt.isoformat()}
+    pushed, _ = _poll(e, early, 24 * 40)
+    assert [d for f, d, _ in pushed if f == fid] == [nxt.isoformat()]
+    late = dt.datetime.combine(nxt + dt.timedelta(days=2), dt.time(12), zone)
+    r = e.resolve_loop(fid, now=late.timestamp())      # nearest = the one gone by
+    after = occurrence_from(anchor, rule, nxt + dt.timedelta(days=1))
+    assert r["next"] == after.isoformat()
+    pushed, _ = _poll(e, late, 24 * 35)
+    assert after.isoformat() in [d for f, d, _ in pushed if f == fid]
+
+
+def test_snoozing_a_routine_moves_this_occurrence_only():
+    e, _, fid, anchor, told, rule, clock, _ = _routine("pill_taker", 1)
+    zone = told.tzinfo
+    day = told.date() + dt.timedelta(days=2)
+    at = dt.datetime.combine(day, dt.time(9, 5), zone)
+    moved = e.snooze_fact(fid, "1h", now=at.timestamp())
+    with pytest.raises(ValueError, match="already snoozed"):   # the double tap
+        e.snooze_fact(fid, "1h", now=at.timestamp() + 30)
+    pushed, _ = _poll(e, at, 48)
+    days = [(f, d) for f, d, _ in pushed]
+    assert (moved["fact_id"], day.isoformat()) in days      # the moved one, once
+    assert (fid, day.isoformat()) not in days               # not twice that day
+    assert (fid, (day + dt.timedelta(days=1)).isoformat()) in days  # series goes on
+    # "tomorrow" on a daily one: the copy stands in for tomorrow's occurrence
+    at2 = dt.datetime.combine(day + dt.timedelta(days=2), dt.time(9, 5), zone)
+    moved2 = e.snooze_fact(fid, "tomorrow", now=at2.timestamp())
+    tomorrow = (day + dt.timedelta(days=3)).isoformat()
+    pushed, _ = _poll(e, at2, 30)
+    hits = [(f, d) for f, d, _ in pushed if d == tomorrow]
+    assert hits == [(moved2["fact_id"], tomorrow)]
+
+
+def test_an_untimed_routine_is_the_digests_and_a_settled_one_is_not():
+    e = make_engine()
+    e.tz_name = "UTC"
+    T = "person: user; loop: water the plants @2027-03-01 !weekly"
+    e.defer_or_ingest(T, prepared=e.prepare_note(T, _ts(2027, 2, 27)))
+    fid = e.con.execute("SELECT id FROM fact WHERE text='water the plants'"
+                        ).fetchone()[0]
+    items = e.due_items(within_days=3, now=_ts(2027, 3, 6, 9))
+    (f,) = [x for i in items if i.reason == "date" for x in i.facts]
+    assert (f["fact_id"], f["event_date"]) == (fid, "2027-03-08")
+    e.resolve_loop(fid, now=_ts(2027, 3, 6, 9))       # done ahead of Monday
+    assert not [i for i in e.due_items(3, now=_ts(2027, 3, 6, 10))
+                if i.reason == "date"]
+    later = [x for i in e.due_items(3, now=_ts(2027, 3, 13, 9))
+             if i.reason == "date" for x in i.facts]
+    assert [x["event_date"] for x in later] == ["2027-03-15"]
+
+
+def test_a_weekly_dinner_gets_its_pre_meeting_push_every_week():
+    e = make_engine()
+    e.tz_name = "UTC"
+    T = "person: Arjun; evt: dinner with Arjun @2027-05-07 20:00 !weekly"
+    e.defer_or_ingest(T, prepared=e.prepare_note(T, _ts(2027, 5, 1)))
+    seen = []
+    for week in range(3):
+        day = dt.date(2027, 5, 7) + dt.timedelta(days=7 * week)
+        now = dt.datetime.combine(day, dt.time(19, 40), UTC).timestamp()
+        items = [i for i in e.claim_due(OPEN, now=now) if i["reason"] == "meeting"]
+        seen += [i["briefing"][0]["event_date"] for i in items]
+        for i in items:
+            e.ack_notifications(i["ledger_ids"], now=now)
+        assert not [i for i in e.claim_due(OPEN, now=now + 600)
+                    if i["reason"] == "meeting"]                 # once a week
+    assert seen == ["2027-05-07", "2027-05-14", "2027-05-21"]
+
+
+@pytest.mark.parametrize("value,rule", [
+    ("weekly", "weekly"), (" Weekly ", "weekly"), ("BIWEEKLY", "fortnightly"),
+    ("annually", "yearly"), ("weekday", "weekdays"), ("hourly", None),
+    ("every 3 days", None), ("", None), (None, None), (7, None), (["daily"], None)])
+def test_the_boundary_folds_a_models_spelling_of_the_rule(value, rule):
+    assert normalize_recurrence(value) == rule
+
+
+def test_a_routine_never_counts_as_a_touch_and_an_undated_weekly_one_repeats_nothing():
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    r = m.says(e, "i call mom every sunday, and i water plants weekly", {
+        "entities": _ents(("Mom", "person")), "facts": [
+            {"person": "Mom", "text": "called Mom", "category": "fam",
+             "interaction": "call", "recurrence": "weekly",
+             "event_date": _this(6, dt.date.today()).isoformat()},
+            {"person": "user", "text": "water plants", "category": "pre",
+             "recurrence": "weekly"}]})
+    assert r["pending_reference"] is None
+    rows = {x["text"]: x for x in e.con.execute(
+        "SELECT text, interaction, recurrence, event_date FROM fact")}
+    assert rows["called Mom"]["interaction"] is None         # a habit, not a call
+    assert rows["called Mom"]["recurrence"] == "weekly"
+    assert rows["water plants"]["recurrence"] is None         # no anchor
+    assert e.last_touch([_pid(e, "Mom")]) == {}
+
+
+def test_the_occurrence_arithmetic_agrees_with_the_plain_calendar():
+    rng = random.Random(14)
+    for _ in range(300):
+        rule = rng.choice(RECURRENCES)
+        y, mo = rng.randint(2024, 2027), rng.randint(1, 12)
+        anchor = dt.date(y, mo, rng.randint(1, calendar.monthrange(y, mo)[1]))
+        lo = anchor + dt.timedelta(days=rng.randint(-40, 400))
+        hi = lo + dt.timedelta(days=rng.randint(0, 120))
+        want = [lo + dt.timedelta(days=i) for i in range((hi - lo).days + 1)
+                if _occurs(rule, anchor, lo + dt.timedelta(days=i))]
+        assert occurrences(anchor, rule, lo, hi) == want, (rule, anchor, lo, hi)
+        near = nearest_occurrence(anchor, rule, lo)
+        if want or rule != "yearly":
+            assert _occurs(rule, anchor, near) or near == anchor
+
+
+def test_the_answer_reads_the_next_occurrence_off_the_line():
+    e = make_engine()
+    e.ingest("person: user; loop: join standup @2026-01-05 10:30 !weekdays")
+    ctx = Synthesizer(e, None).context("when is my next standup?", [])
+    today = e.today_date()
+    nxt = next(today + dt.timedelta(days=i) for i in range(4)
+               if (today + dt.timedelta(days=i)).weekday() < 5)
+    from relation_os.extract import date_label
+    assert f"(weekdays, next {date_label(nxt.isoformat())})" in ctx
+
+
+def test_a_restore_keeps_routines_and_refuses_a_rule_it_does_not_know():
+    e = make_engine()
+    e.ingest("person: user; loop: pay rent @2027-01-01 09:00 !monthly")
+    dump = e.export()
+    e2 = make_engine("bob")
+    e2.import_graph(e2.prepare_import(copy.deepcopy(dump)))
+    assert e2.con.execute("SELECT recurrence FROM fact WHERE tenant_id=? AND "
+                          "text='pay rent'", (e2.tenant_id,)).fetchone()[0] == "monthly"
+    bad = copy.deepcopy(dump)
+    bad["facts"][0]["recurrence"] = "hourly"
+    with pytest.raises(ValueError, match="recurrence"):
+        e2.import_graph(e2.prepare_import(bad))
+
+
+def test_the_prompt_teaches_every_rule_and_the_first_occurrence():
+    from relation_os.llm_extract import PROMPT
+    for rule in RECURRENCES:
+        assert f'"{rule}"' in PROMPT
+    assert "event_date = its FIRST" in PROMPT
+
+
+def test_finishing_a_routine_offers_it_and_the_tap_is_this_time_only():
+    from relation_os.config import _EMBED_THRESHOLDS
+    e, m, fid, anchor, told, rule, clock, _ = _routine("tenant", 3)
+    r = m.says(e, "paid the rent!!", {"entities": [], "facts": [
+        {"person": "user", "text": "paid the rent", "category": "evt",
+         "done": True}]})
+    offers = e.loops_done_by(r["completions"], _EMBED_THRESHOLDS["hash"][1])
+    assert [o["fact_id"] for o in offers] == [fid]
+    assert offers[0]["recurrence"] == "monthly"
+    e.resolve_loop(fid)
+    assert e.con.execute("SELECT status FROM fact WHERE id=?",
+                         (fid,)).fetchone()[0] == "active"
+
+
+def test_the_bot_offers_stop_on_a_routine_and_says_when_it_comes_back(
+        tmp_path, monkeypatch):
+    c = _done_server(tmp_path, monkeypatch, {
+        "remind me to take meds daily at 9am": {
+            "entities": [], "facts": [], "open_loops": [
+                {"person": "user", "text": "take meds", "event_time": "09:00",
+                 "recurrence": "daily"}]}})
+    from relation_os import telegram_bot as tb
+    bot = _bot_on(c, monkeypatch)
+    msg = {"from": {"id": 7}, "chat": {"id": 7}, "message_id": 1}
+    bot.route(7, {**msg, "text": "remind me to take meds daily at 9am"})
+    eng = c.app.state.make_engine("telegram:7")
+    zone = eng._tzinfo()
+    at = dt.datetime.combine(eng.today_date() + dt.timedelta(days=1),
+                             dt.time(9, 10), zone).timestamp()
+    (item,) = [i for i in eng.claim_due(OPEN, now=at) if i["reason"] == "reminder"]
+    reply = tb.Bot._render_due(item)
+    datas = [b["callback_data"] for row in reply.buttons for b in row]
+    fid = item["briefing"][0]["fact_id"]
+    assert datas == [f"d:{fid}", f"z:{fid}:1h", f"z:{fid}:tomorrow", f"ds:{fid}"]
+    assert "(daily" in reply.text
+    out = bot.handle_callback({"id": "q", "from": {"id": 7}, "data": f"d:{fid}"})
+    assert out.startswith("✅ done — next @")
+    out = bot.handle_callback({"id": "q", "from": {"id": 7}, "data": f"ds:{fid}"})
+    assert out.startswith("🛑 stopped")
+    assert eng.con.execute("SELECT status FROM fact WHERE id=?",
+                           (fid,)).fetchone()[0] == "resolved"
+
+
+def test_the_page_offers_stop_on_a_routine():
+    from relation_os import miniapp
+    js = (miniapp.STATIC_DIR / "app.js").read_text()
+    assert "{ series: true }" in js and "f0.recurrence" in js
+
+
+# ============ the rememberer: what the extractor dropped, the note kept ========
+# A rambling message carries more than any extraction keeps: the model files
+# "met Arjun, he's into photography" and drops "drives a blue Tesla now". The
+# words are in the note — and now within reach: a question whose answer only
+# the note holds gets the note's words (N lines), a question the facts already
+# answer pays nothing for them, a corrected or edited note never speaks for
+# the user again, and /search finds anything they said, in any script.
+
+_DROPPED = {
+    # kind: (the message, the model's answer (missing the detail), a question
+    #        only the dropped detail answers, the word the answer needs)
+    "networker": ("met Arjun at the lake today, he's big into photography and he "
+                  "drives a blue Tesla now, wants a Leica for his birthday",
+                  {"entities": _ents(("Arjun", "person")), "facts": [
+                      {"person": "Arjun", "text": "into photography",
+                       "category": "int"}]},
+                  "what car does arjun drive?", "tesla"),
+    "parent": ("pta meeting was ok, Ms Rao said Kabir needs to practise his "
+               "multiplication tables and the school trip is to the planetarium",
+               {"entities": _ents(("Ms Rao", "person"), ("Kabir", "person")),
+                "facts": [{"person": "Kabir", "text": "needs to practise "
+                           "multiplication tables", "category": "fam"}]},
+               "where is the school trip going?", "planetarium"),
+    "homeowner": ("plumber Suresh fixed the leak, he said the geyser valve is a "
+                  "Racold part and the warranty runs till 2028",
+                  {"entities": _ents(("Suresh", "person")), "facts": [
+                      {"person": "Suresh", "text": "plumber, fixed the leak",
+                       "category": "wrk"}]},
+                  "which brand is the geyser valve?", "racold"),
+    "code_switcher": ("kal Meera ke ghar gaye the, unki beti ka naam Anaya hai "
+                      "aur wo bharatanatyam seekh rahi hai",
+                      {"entities": _ents(("Meera", "person")), "facts": [
+                          {"person": "Meera", "text": "has a daughter named Anaya",
+                           "category": "fam"}]},
+                      "anaya kya seekh rahi hai?", "bharatanatyam"),
+    "traveler": ("landed in Lisbon, the hostel is Lisb'On Hostel near Rossio, "
+                 "wifi password is on the fridge",
+                 {"entities": _ents(("Lisbon", "place")), "facts": [
+                     {"person": "user", "text": "landed in Lisbon",
+                      "category": "evt"}]},
+                 "what was the name of the hostel near rossio?", "hostel"),
+    "malayali": ("ഇന്ന് രാജുവിനെ കണ്ടു, അവന്റെ പുതിയ കട കൊച്ചിയിൽ ആണ്",
+                 {"entities": _ents(("Raju", "person")), "facts": [
+                     {"person": "Raju", "text": "met today", "category": "evt"}]},
+                 "കൊച്ചിയിൽ ആരുടെ കട?", "കൊച്ചിയിൽ"),
+}
+
+from relation_os.engine import ClientRequest  # noqa: E402
+
+_SMALLTALK_NOTES = ["gym was brutal today", "rained the whole evening",
+                    "finished the book finally", "coffee with the team at 4",
+                    "long day, early night"]
+
+
+def _rememberer(kind, seed):
+    rng = random.Random(f"dropped:{kind}:{seed}")
+    said, answer, question, word = _DROPPED[kind]
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    noise = rng.sample(_SMALLTALK_NOTES, rng.randint(0, 4))
+    order = noise + [said]
+    rng.shuffle(order)
+    for text in order:
+        m.says(e, text, answer if text == said else {
+            "entities": [], "facts": [{"person": "user", "text": text,
+                                       "category": "evt"}]})
+    return e, m, rng.choice([question, question.upper(), question.rstrip("?"),
+                             "hey " + question]), word
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("kind", sorted(_DROPPED))
+def test_a_detail_the_model_dropped_is_still_answerable(kind, seed):
+    e, _, question, word = _rememberer(kind, seed)
+    stored = " ".join(r[0] for r in e.con.execute("SELECT text FROM fact"))
+    assert word not in stored.lower()                  # the graph never kept it
+    ctx = Synthesizer(e, None).context(question, [])
+    notes = [ln for ln in ctx.splitlines() if ln.startswith("N")]
+    assert notes and word in notes[0].lower(), (kind, seed, ctx)
+    assert len(notes) <= 2                             # NOTE_TOP_K
+
+
+@pytest.mark.parametrize("kind", sorted(_DROPPED))
+def test_the_user_finds_it_by_searching_their_own_words(kind):
+    e, _, _, word = _rememberer(kind, 0)
+    hits = e.search_notes(word, 5)
+    assert hits and word in hits[0]["snippet"].lower()
+
+
+def test_a_question_the_facts_answer_pays_nothing_for_the_note():
+    """The note says nothing the facts above it do not: no N line — its ~35
+    tokens buy nothing."""
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    m.says(e, "Arjun collects vintage fountain pens", {
+        "entities": _ents(("Arjun", "person")), "facts": [
+            {"person": "Arjun", "text": "collects vintage fountain pens",
+             "category": "int"}]})
+    s = Synthesizer(e, None)
+    for q in ["what does arjun collect?", "Arjun's fountain pens?",
+              "WHAT PENS DOES ARJUN COLLECT"]:
+        ctx = s.context(q, s.detect_people(q))
+        assert "\nN" not in ctx and not ctx.startswith("N"), (q, ctx)
+
+
+def test_stemming_finds_another_inflection():
+    e = make_engine()
+    e.ingest("person: Meera; int: she drives to Kochi every weekend")
+    assert e.search_notes("who is driving to kochi", 3)
+    assert e.search_notes("DRIVE", 3)
+
+
+def test_words_the_user_took_back_never_speak_for_them_again():
+    """An edited message: the replaced words are gone from both the answer and
+    the search. A corrected one (every fact retired): gone from the answer —
+    the user said otherwise since — still found by a search of what they said."""
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    m.answers["moving to Pune in March, the flat is in Baner"] = {
+        "entities": _ents(("Pune", "place")), "facts": [
+            {"person": "user", "text": "moving to Pune in March", "category": "evt"}]}
+    e.defer_or_ingest("moving to Pune in March, the flat is in Baner",
+                      request=ClientRequest.of("chat:1", "notes", "a"))
+    m.answers["moving to Pune in March, the flat is in Aundh"] = {
+        "entities": _ents(("Pune", "place")), "facts": [
+            {"person": "user", "text": "moving to Pune in March", "category": "evt"}]}
+    e.defer_or_ingest("moving to Pune in March, the flat is in Aundh",
+                      request=ClientRequest.of("chat:1:e1", "notes", "b"),
+                      revises="chat:1")
+    s = Synthesizer(e, None)
+    ctx = s.context("which area is the flat in?", [])
+    assert "Aundh" in ctx and "Baner" not in ctx
+    assert [r["snippet"] for r in e.search_notes("baner", 5)] == []
+    # a note whose every fact was retired: not the user's word any more
+    m.says(e, "Kiran's wedding is in Goa, the venue is Taj Fort Aguada", {
+        "entities": _ents(("Kiran", "person")), "facts": [
+            {"person": "Kiran", "text": "wedding in Goa", "category": "evt"}]})
+    fid = e.con.execute("SELECT id FROM fact WHERE text='wedding in Goa'").fetchone()[0]
+    e.supersede_fact(fid)
+    assert "Aguada" not in s.context("what is the wedding venue?", [])
+    assert e.search_notes("aguada", 5)
+
+
+def test_a_search_is_one_tenants_words_and_hostile_input_is_just_words():
+    m = _Model()
+    a = make_engine("alice", extractor=m.ex)
+    b = make_engine("bob", extractor=m.ex)
+    m.says(a, "the locker code is 4471, don't tell anyone", {"entities": [],
+           "facts": [{"person": "user", "text": "has a locker", "category": "pre"}]})
+    assert b.search_notes("locker code", 5) == []
+    assert "4471" not in Synthesizer(b, None).context("what's the locker code?", [])
+    for q in ['"', "it's", "NEAR(locker", "locker*", "-code", "a OR", ")(", "",
+              "   ", "?", "locker AND", "^code", "locker:code", "😀"]:
+        a.search_notes(q, 5)                               # never an FTS error
+    assert a.search_notes("LOCKER code!!", 5)
+
+
+def test_erasure_and_restore_keep_the_search_index_honest(tmp_path):
+    m = _Model()
+    e = make_engine(extractor=m.ex)
+    m.says(e, "the spare key is under the blue flowerpot", {"entities": [],
+           "facts": [{"person": "user", "text": "has a spare key", "category": "pre"}]})
+    dump = e.export()
+    e.clear()
+    assert e.search_notes("flowerpot", 5) == []
+    m.says(e, "bought a new umbrella", {"entities": [], "facts": [
+        {"person": "user", "text": "bought umbrella", "category": "evt"}]})
+    assert e.search_notes("flowerpot", 5) == []          # a reused rowid: no ghost
+    e.import_graph(e.prepare_import(dump))
+    assert e.search_notes("flowerpot", 5)
+    assert e.search_notes("umbrella", 5) == []           # replaced, not merged
+
+
+def test_the_search_reads_by_index():
+    e = make_engine()
+    for i in range(30):
+        e.ingest(f"person: P{i}; int: likes kites number {i}")
+    plans = []
+    e.con.set_trace_callback(lambda sql: plans.append(sql)
+                             if "note_fts MATCH" in sql else None)
+    e.search_notes("kites", 3, current=True)
+    e.con.set_trace_callback(None)
+    (sql,) = plans                         # the statement as run, values bound
+    detail = " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+    scans = [step for step in detail.split(" | ") if step.startswith("SCAN")]
+    assert scans == ["SCAN note_fts VIRTUAL TABLE INDEX 0:M1"]   # the index itself
+    assert "note_revises" in detail and "fact_source_note" in detail
+
+
+def test_an_older_file_gains_note_search_over_the_notes_it_holds(tmp_path,
+                                                                monkeypatch):
+    from relation_os.extract import RuleExtractor
+    from tests.conftest import V1Engine
+    from tests.test_migrations import _shape
+    path = str(tmp_path / "v13.db")
+    con, tids = v1_database(path, users=("7",))
+    V1Engine(con, RuleExtractor(), tids["7"]).ingest(
+        "person: Arjun; int: photography; he drives a blue Tesla now")
+    con.close()
+    monkeypatch.setattr(db, "MIGRATIONS",
+                        tuple(m for m in db.MIGRATIONS if m.version <= 13))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 13)
+    db.upgrade_file(path)
+    monkeypatch.undo()
+    db.upgrade_file(path)
+    con = db.connect(path)
+    e = Engine(con, RuleExtractor(), tids["7"])
+    (hit,) = e.search_notes("tesla", 5)
+    assert "blue Tesla" in hit["snippet"]
+    assert _shape(con) == _shape(db.connect(":memory:"))
+    e.ingest("person: Meera; int: kites")
+    assert e.search_notes("kites", 5)                    # the trigger is live
+
+
+def test_the_bot_searches_and_a_bare_search_shows_its_usage(tmp_path, monkeypatch):
+    c = _done_server(tmp_path, monkeypatch, {
+        "met arjun, he drives a blue tesla now": {
+            "entities": _ents(("Arjun", "person")), "facts": [
+                {"person": "Arjun", "text": "met today", "category": "evt"}]}})
+    bot = _bot_on(c, monkeypatch)
+    msg = {"from": {"id": 7}, "chat": {"id": 7}, "message_id": 1}
+    bot.route(7, {**msg, "text": "met arjun, he drives a blue tesla now"})
+    out = bot.route(7, {**msg, "message_id": 2, "text": "/search tesla"})
+    assert out.startswith("🔎 ") and "blue tesla" in out
+    assert "nothing you said" in bot.route(7, {**msg, "message_id": 3,
+                                                "text": "/search zeppelin"})
+    assert "usage" in bot.route(7, {**msg, "message_id": 4, "text": "/search"})
+    r = c.get("/v1/notes", params={"q": "tesla", "limit": 500},
+              headers=tenant_headers(7)).json()
+    assert len(r["notes"]) == 1 and r["more"] is False
+    assert set(r["notes"][0]) == {"id", "saved", "ago", "snippet"}

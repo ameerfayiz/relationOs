@@ -39,6 +39,7 @@ Endpoints (all under /v1):
   POST /message          {"text": "..."}        -> intent-classified + routed
   POST /notes            {"text": "..."}        -> saved facts + pending confirms
   POST /correct          {"text": "..."}        -> supersede wrong facts/edges
+  GET  /notes?q=...[&limit=]                    -> search your own words
   POST /forget/{fact_id}                        -> retract one fact by id
   POST /forget-edge/{edge_id}                   -> retract one edge by id
   POST /confirm          {"dup_id": 2, "target_id": 1}
@@ -54,7 +55,7 @@ Endpoints (all under /v1):
   GET  /graph[?person=X]                         -> nodes + active edges (with edge ids);
                                                      scoped to one person's connected
                                                      neighborhood, same as /facts
-  POST /loops/{fact_id}/resolve
+  POST /loops/{fact_id}/resolve  [{"series": true}] -> done (a repeating one: this time)
   POST /facts/{fact_id}/snooze   {"by": "1h"|"tomorrow"}  -> a reminder, moved
   POST /entities/{id}/touch      {"channel": "call", "date"?: "..."} -> a logged touch
   PUT  /entities/{id}/cadence    {"every_days": 30|null}  -> keep-in-touch rhythm
@@ -161,6 +162,13 @@ class TouchIn(BaseModel):
     channel: str                       # extract.INTERACTIONS: met, call, message, ...
     # The day it happened (YYYY-MM-DD, the tenant's calendar); omitted = today.
     date: str | None = None
+
+
+NOTES_PAGE = 10          # matches one /notes search answers with
+
+
+class ResolveIn(BaseModel):
+    series: bool = False        # a repeating loop: end the routine, not this one
 
 
 class SnoozeIn(BaseModel):
@@ -1073,6 +1081,27 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                  "transcript": transcript}
                 for ref, transcript in eng.open_questions()]}
 
+    @api.get("/notes")
+    def search_notes(
+            q: str,
+            limit: SqlInt | None = None,
+            caller: db.Identity = CALLER,
+    ):
+        """Search your own words: the notes matching `q`, best first, each a
+        snippet with its saved stamp and age (`Engine.search_notes`) —
+        every note but one an edit replaced: what you said, even if
+        corrected since. `more` = there are further, weaker matches."""
+        n = max(1, min(limit or NOTES_PAGE, NOTES_PAGE))
+        with lock:
+            eng = _require_tenant(caller)
+            rows = eng.search_notes(q, n + 1)
+            notes = [{"id": r["id"], "saved": eng.local_stamp(r["created_at"]),
+                      "ago": eng.age_phrase(r["created_at"]),
+                      "snippet": " ".join(r["snippet"].split())}
+                     for r in rows[:n]]
+        return {"notes": notes,
+                "more": len(rows) > n}
+
     @api.get("/facts")
     def facts(
             person: str | None = None,
@@ -1567,14 +1596,16 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.post("/loops/{fact_id}/resolve")
     def resolve(
             fact_id: SqlInt,
+            body: ResolveIn | None = None,
             caller: db.Identity = CALLER,
     ):
+        """Done. A repeating loop is done for this occurrence (the answer
+        names the `next`); `{"series": true}` ends the routine."""
         with lock:
             eng = _require_tenant(caller)
             if not eng._owns_fact(fact_id):
                 raise HTTPException(404, f"unknown fact: {fact_id}")
-            eng.resolve_loop(fact_id)
-        return {"resolved": fact_id}
+            return eng.resolve_loop(fact_id, series=bool(body and body.series))
 
     # Expose for tests that need to inject tenant without going through Depends.
     # test seam: an engine for an identity (`provider:subject` or Identity)

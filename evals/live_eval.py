@@ -1144,6 +1144,70 @@ def finisher(u: User):
     u.ask("what's still on my to-do list?", all_of=[("meera", "flat")])
 
 
+def _loop(u: User, word: str) -> dict | None:
+    return next((f for f in u.sql(
+        "SELECT * FROM fact WHERE tenant_id=:tid AND status='active' ORDER BY id")
+        if word in f["text"].lower()), None)
+
+
+@persona(225, "Asia/Kolkata")
+def routine_keeper(u: User):
+    """Routines said the way people say them: daily meds, a weekday standup,
+    a Sunday call, rent on the 1st, a fortnightly review — each must repeat
+    by the right rule, at the right minute, from a day the user named (or the
+    day it was told) — and a one-off must not be made to repeat."""
+    u.note("remind me to take my BP meds every day at 9am")
+    u.note("standup is every weekday at 10:30, remind me")
+    u.note("call amma every sunday evening at 7pm")
+    u.note("rent is due on the 1st of every month, ping me at 9am")
+    u.note("sprint review every other friday at 4pm")
+    u.note("remind me to call the bank tomorrow at 11am")
+    want = {"meds": ("daily", "09:00", None), "standup": ("weekdays", "10:30", None),
+            "amma": ("weekly", "19:00", 6), "rent": ("monthly", "09:00", None),
+            "sprint": ("fortnightly", "16:00", 4), "bank": (None, "11:00", None)}
+    for word, (rule, clock, weekday) in want.items():
+        f = _loop(u, word)
+        got = f and (f["recurrence"], f["event_time"])
+        u.expect("time", f"{word}: repeats {rule} at {clock}",
+                 got == (rule, clock), f and u.show([f]))
+        if f and weekday is not None and f["event_date"]:
+            u.expect("date", f"{word}: starts on the right weekday",
+                     dt.date.fromisoformat(f["event_date"]).weekday() == weekday,
+                     f["event_date"])
+    rent = _loop(u, "rent")
+    u.expect("date", "rent starts on a 1st",
+             bool(rent and rent["event_date"] and rent["event_date"].endswith("-01")),
+             rent and rent["event_date"])
+    bank = _loop(u, "bank")
+    u.expect("date", "the bank call is tomorrow, once",
+             bool(bank and bank["event_date"] == u.days(1)), bank and u.show([bank]))
+    u.no_junk("routine keeper")
+    u.ask("when is my next standup?", all_of=[("10:30",)])
+    u.ask("what do i have to do every day?", all_of=[("meds", "bp")])
+
+
+@persona(226, "America/New_York")
+def rememberer(u: User):
+    """Rambling notes whose side details no extraction is asked to keep — then
+    questions only those details answer, a search of the user's own words, and
+    a corrected note that must not speak for them any more."""
+    u.note("met Arjun at the lake today, he's big into photography. random "
+           "but he drives a blue Tesla now and his dog is called Bruno")
+    u.note("plumber Suresh fixed the kitchen leak, said the geyser valve is a "
+           "Racold part and the warranty runs till 2028")
+    u.note("kiran's wedding is in goa at the Taj, end of next month")
+    u.note("actually kiran's wedding moved to Jaipur")
+    u.no_junk("rememberer")
+    u.ask("what's arjun's dog called?", all_of=[("bruno",)])
+    u.ask("what car does arjun drive?", all_of=[("tesla",)])
+    u.ask("which brand was the geyser valve?", all_of=[("racold",)])
+    u.ask("where is kiran's wedding?", all_of=[("jaipur",)])
+    r = u.h.client.get("/v1/notes", params={"q": "bruno"}, headers=u.headers)
+    hits = r.json().get("notes", []) if r.status_code == 200 else []
+    u.expect("answer", "/search finds the dog's name in the user's own words",
+             any("bruno" in n["snippet"].lower() for n in hits), r.text[:200])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)
