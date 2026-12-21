@@ -1359,19 +1359,20 @@ class Bot:
         return sent
 
     def push_roster(self) -> list[int]:
-        """Who proactive briefings go to: the allow-list when there is one,
-        otherwise every Telegram identity the server knows — a hosted bot with
-        open signups has no list in its config, but its identities are exactly
-        the people who have used it. Re-read every cycle so new users join. A
-        Telegram subject is a user id, which is the private chat's id; anything
-        else is not a chat this bot can push to."""
-        allowed = self.cfg.telegram.allowed_user_ids
-        if allowed:
-            return list(allowed)
+        """Who to claim pushes for THIS cycle: the Telegram identities whose
+        tenant the server says may have something due now (`due=true` — the
+        server keeps each tenant's next push moment, so a cycle costs the
+        users with something to push, not every user), narrowed to the
+        allow-list when there is one. Re-read every cycle so new users join.
+        A Telegram subject is a user id, which is the private chat's id;
+        anything else is not a chat this bot can push to."""
         r = _http("GET", f"{self.api}/tenants/push-roster?"
-                  + urllib.parse.urlencode({"provider": IDENTITY_PROVIDER}),
+                  + urllib.parse.urlencode({"provider": IDENTITY_PROVIDER,
+                                            "due": "true"}),
                   headers=self.internal_headers())
-        return [int(s) for s in r["subjects"] if s.isdigit()]
+        due = [int(s) for s in r["subjects"] if s.isdigit()]
+        allowed = set(self.cfg.telegram.allowed_user_ids)
+        return [uid for uid in due if uid in allowed] if allowed else due
 
     def push_all_due(self) -> int:
         """One push cycle over the roster. A failure for one user (blocked the

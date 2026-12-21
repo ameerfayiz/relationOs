@@ -7092,3 +7092,420 @@ def test_a_v14_file_upgraded_keeps_everyone_and_learns_sessions(tmp_path, monkey
     ravi.say(f"/link {c.post('/v1/auth/link', headers=_as(app)).json()['code']}")
     ravi.tap("Link")
     assert _entity_names(c, _as(app)) == ["Arjun"]
+
+
+# ============ the scheduled pusher: claims only for whoever is due =============
+# The bot used to claim pushes for EVERY user EVERY poll — at a few thousand
+# users one cycle outlasted the poll interval and reminders went out late.
+# Each claim now stores the tenant's next push moment (`tenant.push_at`), a
+# write that could move a push earlier resets it by trigger, and the roster
+# lists only the tenants whose moment has come. The proof is differential:
+# the same users, the same messy writes at the same instants, polled the old
+# way (everyone, every poll) and the new way (the due roster only) — the
+# pushes delivered must be identical, item for item and poll for poll, while
+# the new way makes a fraction of the claims.
+
+import hashlib  # noqa: E402
+
+from relation_os import db as _db  # noqa: E402
+from relation_os.extract import tag_transcript  # noqa: E402
+
+_ZONES = ["UTC", "Asia/Kolkata", "America/New_York", "Asia/Kathmandu"]
+_POLL_S = 900
+
+
+def _local(e, t):
+    return dt.datetime.fromtimestamp(t, e._tzinfo())
+
+
+def _say_at(e, t, text):
+    e.defer_or_ingest(text, prepared=e.prepare_note(text, t))
+
+
+def _hm(rng):
+    return f"{rng.randint(6, 22):02d}:{rng.choice([0, 7, 15, 29, 30, 44, 52]):02d}"
+
+
+def _script(seed, users, start, days):
+    """What each user does, at random instants (never aligned to a poll): a
+    life of reminders, routines, meetings, dated plans, health news to follow
+    up, calls, rhythms, snoozes, ticks, a move to another timezone, a circle.
+    Ops are data, applied identically to both worlds."""
+    rng = random.Random(f"pusher:{seed}")
+    ops = []
+    for u in range(users):
+        for _ in range(rng.randint(5, 9)):
+            t = start + rng.uniform(0, days * 86400 - 3600)
+            ops.append((t, u, rng.choice([
+                "reminder", "reminder", "routine", "meeting", "dated", "followup",
+                "touch", "cadence", "snooze", "done", "tz", "circle", "nudge_off"]),
+                rng.random()))
+    return sorted(ops, key=lambda o: o[0])
+
+
+def _apply(e, t, op, r):
+    rng = random.Random(r)
+    day = _local(e, t).date()
+    d = (day + dt.timedelta(days=rng.randint(0, 2))).isoformat()
+    who = rng.choice(["Arjun", "Meera", "Sahal", "Ravi"])
+    if op == "reminder":
+        _say_at(e, t, f"person: me; loop: {rng.choice(['call the bank', 'pay ebill', 'book cab'])} "
+                      f"@{d} {_hm(rng)}")
+    elif op == "routine":
+        rule = rng.choice(["daily", "weekdays", "weekly"])
+        _say_at(e, t, f"person: me; loop: take meds @{day.isoformat()} {_hm(rng)} !{rule}")
+    elif op == "meeting":
+        _say_at(e, t, f"person: {who}; evt: dinner @{d} {_hm(rng)}")
+    elif op == "dated":
+        _say_at(e, t, f"person: {who}; evt: wedding @{d}")
+    elif op == "followup":
+        past = (day - dt.timedelta(days=rng.randint(1, 3))).isoformat()
+        _say_at(e, t, f"person: {who}; hea: knee surgery @{past}")
+    elif op == "touch":
+        _say_at(e, t, f"person: {who}; call:")
+    elif op in ("cadence", "nudge_off"):
+        row = e.con.execute("SELECT id FROM entity WHERE tenant_id=? AND kind='person' "
+                            "ORDER BY id", (e.tenant_id,)).fetchall()
+        if row:
+            pid = row[rng.randrange(len(row))][0]
+            if op == "cadence":
+                e.set_cadence(pid, rng.choice([1, 2, 7]), now=t)
+            else:
+                e.snooze_nudges(pid, rng.randint(1, 3), now=t)
+    elif op in ("snooze", "done"):
+        row = e.con.execute(
+            "SELECT id FROM fact WHERE tenant_id=? AND is_loop=1 AND status='active' "
+            "AND event_time IS NOT NULL ORDER BY id DESC", (e.tenant_id,)).fetchone()
+        if row:
+            try:
+                if op == "snooze":
+                    e.snooze_fact(row[0], rng.choice(["1h", "tomorrow"]), now=t)
+                else:
+                    e.resolve_loop(row[0], now=t)
+            except (ValueError, LookupError):
+                pass                                    # a double tap: both worlds alike
+    elif op == "tz":
+        zone = rng.choice(_ZONES)
+        _db.set_tenant_tz(e.con, e.tenant_id, zone)
+        e.tz_name = zone
+    elif op == "circle":
+        names = [n for n in ("Arjun", "Meera", "Sahal") if rng.random() < 0.6] or ["Ravi"]
+        _say_at(e, t, tag_transcript(names, "college"))
+        gid = e.con.execute("SELECT id FROM entity WHERE tenant_id=? AND kind='group'",
+                            (e.tenant_id,)).fetchone()
+        if gid:
+            e.set_cadence(gid[0], rng.choice([2, 7]), now=t)
+
+
+def _world(seed, users, policy, start, days, scheduled):
+    """One deployment polled every 15 minutes for `days`. `scheduled` = the
+    new pusher (claims only the due roster); otherwise the old one (claims
+    every user). Returns (pushes as the user sees them, claims made)."""
+    rng = random.Random(f"zones:{seed}")
+    con = _db.connect(":memory:")
+    engs = {}
+    for u in range(users):
+        e = make_engine(str(9000 + u), con=con)
+        zone = rng.choice(_ZONES)
+        _db.set_tenant_tz(con, e.tenant_id, zone)
+        e.tz_name = zone
+        engs[str(9000 + u)] = e
+    order = list(engs)
+    ops, i = _script(seed, users, start, days), 0
+    pushes, claims = [], 0
+    t = start + _POLL_S
+    while t <= start + days * 86400:
+        while i < len(ops) and ops[i][0] <= t:
+            ot, u, op, r = ops[i]
+            _apply(engs[order[u]], ot, op, r)
+            i += 1
+        subjects = (_db.push_roster(con, "telegram", due_by=t) if scheduled
+                    else [s.split(":")[1] for s in map(str, (_db.Identity(
+                        "telegram", k) for k in order))])
+        for s in subjects:
+            claims += 1
+            for item in engs[s].claim_due(policy, within_days=3, now=t):
+                seen = (s, t, item["reason"], item["entity"],
+                        tuple((f["text"], f.get("event_date")) for f in item["briefing"]))
+                pushes.append(seen)
+                # a flaky send: ~1 in 6 is never acked and must come back after the lease
+                if hashlib.sha256(repr(seen).encode()).digest()[0] >= 42:
+                    engs[s].ack_notifications(item["ledger_ids"], now=t)
+        t += _POLL_S
+    return pushes, claims
+
+
+_LIVING = PushPolicy(hour=8, quiet_start=22, quiet_end=7)
+
+
+@pytest.mark.parametrize("policy", [_LIVING, OPEN], ids=["8am-quiet-nights", "any-hour"])
+@pytest.mark.parametrize("seed", range(3))
+def test_the_due_roster_pushes_exactly_what_polling_everyone_did(seed, policy):
+    start = _ts(2027, 3, 26, 0) + seed * 3600 * 7   # spans Europe/US DST weekends
+    old, old_claims = _world(seed, 4, policy, start, 3, scheduled=False)
+    new, new_claims = _world(seed, 4, policy, start, 3, scheduled=True)
+    assert old, "the script must push something"
+    assert {p[2] for p in old} >= {"reminder", "date"}
+    # Within one poll the order users are claimed in means nothing (the old
+    # loop went by user, the roster goes by due moment); what and when must
+    # match exactly.
+    assert sorted(new) == sorted(old)
+    assert new_claims * 4 < old_claims
+
+
+def test_a_cycle_costs_the_users_with_something_due_not_every_user():
+    """300 quiet users and one with a 09:07 reminder, polled every minute for
+    a day: after the first cycle (nobody has been looked at yet) each user is
+    claimed once more at the next digest opening, and the reminder at its
+    minute — the old pusher made 301 claims a minute, 433k a day. Each push
+    delivered costs one more look when its lease would have lapsed (a claim
+    cannot know the ack will come): the busy user's digest and reminder."""
+    con = _db.connect(":memory:")
+    engs = {}
+    for u in range(301):
+        engs[str(5000 + u)] = make_engine(str(5000 + u), con=con)
+    busy = engs["5000"]
+    busy.tz_name = None
+    t0 = _ts(2027, 5, 3, 0, 1)
+    _say_at(busy, t0, "person: me; loop: call the bank @2027-05-03 09:07")
+    claims, reminders = [], []
+    t = t0
+    for _ in range(24 * 60):
+        due = _db.push_roster(con, "telegram", due_by=t)
+        claims += [(s, t) for s in due]
+        for s in due:
+            for item in engs[s].claim_due(_LIVING, now=t):
+                if item["reason"] == "reminder":
+                    reminders.append(t)
+                engs[s].ack_notifications(item["ledger_ids"], now=t)
+        t += 60
+    assert reminders == [_ts(2027, 5, 3, 9, 7)]
+    assert len(claims) == 301 * 2 + 1 + 2
+    plan = " ".join(r[3] for r in con.execute(
+        "EXPLAIN QUERY PLAN SELECT ti.subject FROM tenant t CROSS JOIN tenant_identity ti "
+        "ON ti.tenant_id=t.id WHERE t.push_at<=? AND ti.provider=? "
+        "ORDER BY t.push_at, t.id", (t, "telegram")))
+    assert "INDEX tenant_push_at (push_at<?)" in plan, plan
+    assert "INDEX tenant_identity_tenant (tenant_id=?" in plan, plan
+
+
+def _scheduled(e, t):
+    e.claim_due(_LIVING, now=t)
+    at = e.con.execute("SELECT push_at FROM tenant WHERE id=?", (e.tenant_id,)).fetchone()[0]
+    assert at > t
+    return at
+
+
+def _push_at(e):
+    return e.con.execute("SELECT push_at FROM tenant WHERE id=?",
+                         (e.tenant_id,)).fetchone()[0]
+
+
+_T = _ts(2027, 5, 3, 13)        # after the digest: the next look is tomorrow 08:00
+
+
+def _w_reminder(e):
+    _say_at(e, _T, "person: me; loop: call mom @2027-05-03 18:30")
+
+
+def _w_routine(e):
+    _say_at(e, _T, "person: me; loop: water plants @2027-05-03 19:00 !daily")
+
+
+def _w_meeting(e):
+    _say_at(e, _T, "person: Meera; evt: lunch @2027-05-03 16:00")
+
+
+def _w_cadence(e):
+    e.set_cadence(_pid(e, "Arjun"), 1, now=_T)
+
+
+def _w_circle(e):
+    _say_at(e, _T, tag_transcript(["Arjun"], "gym"))
+
+
+def _w_tz(e):
+    _db.set_tenant_tz(e.con, e.tenant_id, "Asia/Kolkata")
+
+
+def _w_snooze(e):
+    fid = e.con.execute("SELECT id FROM fact WHERE text='pick up kid'").fetchone()[0]
+    e.snooze_fact(fid, "1h", now=_T)
+
+
+def _w_reopen(e):            # an edit puts a loop back on the books via a new note
+    _say_at(e, _T, "person: me; loop: pick up kid @2027-05-04 08:15")
+
+
+def _w_merge(e):            # the rhythm and the touches move onto AJ
+    e.merge_entity(_pid(e, "Arjun"), _pid(e, "AJ"))
+
+
+def _w_restore(e):
+    dump = e.export()
+    e.import_graph(e.prepare_import(dump))
+
+
+@pytest.mark.parametrize("write", [_w_reminder, _w_routine, _w_meeting, _w_cadence,
+                                   _w_circle, _w_tz, _w_snooze, _w_reopen,
+                                   _w_merge, _w_restore])
+def test_any_write_that_could_push_sooner_wakes_the_user(write):
+    """Whatever path writes — a note, a rhythm, a circle, a snooze, a merge,
+    a restore, a timezone — the user is looked at again on the next cycle:
+    the reset is a trigger on the rows pushes are computed from, so a write
+    path added tomorrow cannot forget it."""
+    e = _utc_engine()
+    _say_at(e, _T - 60, "person: Arjun; call: @2027-04-01")
+    _say_at(e, _T - 60, "person: AJ; int: chess")
+    _say_at(e, _T - 60, "person: me; loop: pick up kid @2027-05-03 15:00")
+    e.set_cadence(_pid(e, "Arjun"), 30, now=_T - 60)
+    _scheduled(e, _T - 30)
+    assert _db.push_roster(e.con, "telegram", due_by=_T) == []
+    write(e)
+    assert _push_at(e) == 0
+    assert _db.push_roster(e.con, "telegram", due_by=_T) == ["7"]
+
+
+def test_reads_and_acks_leave_the_schedule_alone():
+    """Looking is not writing: a card, a question, the peek, an ack, a done
+    tick on the ledger — none of them can make a push due sooner, so none of
+    them costs a claim."""
+    e = _utc_engine()
+    _say_at(e, _T - 60, "person: Arjun; int: chess")
+    _say_at(e, _T - 60, "person: me; loop: water plants @2027-05-01 19:00 !daily")
+    claimed = e.claim_due(_LIVING, now=_T - 30)
+    at = _push_at(e)
+    e.ack_notifications([i for it in claimed for i in it["ledger_ids"]], now=_T)
+    e.card(_pid(e, "Arjun"))
+    e.due_items(now=_T)
+    e.agenda(7, dt.date(2027, 5, 3))
+    e.routines()
+    fid = e.con.execute("SELECT id FROM fact WHERE text='water plants'").fetchone()[0]
+    e.resolve_loop(fid, now=_T)            # done today: a ledger row, the routine stands
+    e.snooze_nudges(_pid(e, "Arjun"), 3, now=_T)
+    assert _push_at(e) == at
+
+
+def test_the_next_look_is_the_soonest_thing_that_could_be_due():
+    """Spelled out in a user's own clock (Kolkata, +5:30): a 19:10 reminder,
+    a 20:00 dinner (its brief goes at 19:30) and tomorrow's 08:00 digest —
+    the next look is the reminder, then the dinner's lead, then the digest;
+    an unacked push comes back after its lease whatever else is scheduled."""
+    e = _utc_engine()
+    _db.set_tenant_tz(e.con, e.tenant_id, "Asia/Kolkata")
+    e.tz_name = "Asia/Kolkata"
+    k = zoneinfo.ZoneInfo("Asia/Kolkata")
+
+    def at(h, m, day=3):
+        return dt.datetime(2027, 5, day, h, m, tzinfo=k).timestamp()
+    _say_at(e, at(12, 0), "person: me; loop: call the bank @2027-05-03 19:10")
+    _say_at(e, at(12, 0), "person: Meera; evt: dinner @2027-05-03 20:00")
+    for item in e.claim_due(_LIVING, now=at(13, 0)):           # today's digest
+        e.ack_notifications(item["ledger_ids"], now=at(13, 0))
+    assert _push_at(e) == at(13, 10)        # a lease taken just now: looked at again
+    assert e.claim_due(_LIVING, now=at(13, 10)) == []
+    assert _push_at(e) == at(19, 10)
+    for item in e.claim_due(_LIVING, now=at(19, 10)):
+        e.ack_notifications(item["ledger_ids"], now=at(19, 10))
+    assert _push_at(e) == at(19, 20)        # its lease, should the send have failed
+    assert e.claim_due(_LIVING, now=at(19, 20)) == []
+    assert _push_at(e) == at(19, 30)
+    (dinner,) = e.claim_due(_LIVING, now=at(19, 30))          # dropped: never acked
+    assert dinner["reason"] == "meeting"
+    assert _push_at(e) == at(19, 30) + 600                    # the lease lapses first
+    (again,) = e.claim_due(_LIVING, now=at(19, 40))
+    e.ack_notifications(again["ledger_ids"], now=at(19, 40))
+    assert _push_at(e) == at(19, 50)
+    assert e.claim_due(_LIVING, now=at(19, 50)) == []
+    assert _push_at(e) == at(8, 0, day=4)                     # tomorrow's digest
+
+
+def test_quiet_and_odd_policies_never_lose_a_reminder():
+    """A digest hour inside quiet hours never opens: the user is still looked
+    at by their reminders, and at least once a day."""
+    e = _utc_engine()
+    never = PushPolicy(hour=23, quiet_start=22, quiet_end=7)
+    assert never.next_digest(_T, dt.timezone.utc) is None
+    e.claim_due(never, now=_T)
+    assert _push_at(e) == _T + 86400
+    _say_at(e, _T + 10, "person: me; loop: lock the door @2027-05-03 23:30")
+    e.claim_due(never, now=_T + 20)
+    assert _push_at(e) == _ts(2027, 5, 3, 23, 30)
+
+
+def test_changed_timing_rules_reschedule_everyone(tmp_path, monkeypatch):
+    """Stored moments were computed under the configured digest hour: a
+    server restarted with another hour (or another release) looks at every
+    user again on its first cycle; restarted unchanged, it looks at nobody."""
+    def start(hour):
+        return TestClient(create_app(Config(
+            db_path=str(tmp_path / "t.db"), server=ServerConfig(),
+            briefing=BriefingConfig(hour=hour, quiet_start=0, quiet_end=0))))
+    c = start(9)
+    for uid in (31, 32):
+        c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+               headers={"X-User-Id": f"telegram:{uid}"})
+        c.post("/v1/due-briefings/claim", headers={"X-User-Id": f"telegram:{uid}"})
+    roster = "/v1/tenants/push-roster?provider=telegram&due=true"
+    assert c.get(roster).json()["subjects"] == []
+    assert start(9).get(roster).json()["subjects"] == []
+    assert sorted(start(10).get(roster).json()["subjects"]) == ["31", "32"]
+
+
+def test_the_bot_claims_only_for_users_the_server_says_are_due(tmp_path, monkeypatch):
+    """The real bot against the real server: two users chat, both are looked
+    at once; then only the one who writes something is claimed for again.
+    Everyone else costs the bot nothing per cycle."""
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    claimed = []
+    real = bot.push_due_briefings
+    monkeypatch.setattr(bot, "push_due_briefings",
+                        lambda uid: claimed.append(uid) or real(uid))
+    for uid in (41, 42):
+        c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+               headers={"X-User-Id": f"telegram:{uid}"})
+    bot.push_all_due()
+    assert sorted(claimed) == [41, 42]
+    claimed.clear()
+    bot.push_all_due()
+    assert claimed == []
+    c.post("/v1/notes", json={"text": "person: me; loop: renew passport @2031-01-01 09:00"},
+           headers={"X-User-Id": "telegram:42"})
+    bot.push_all_due()
+    assert claimed == [42]
+    claimed.clear()
+    c.post("/v1/tenant/tz", json={"tz": "Asia/Kolkata"},
+           headers={"X-User-Id": "telegram:41"})
+    bot.push_all_due()
+    assert claimed == [41]
+
+
+def test_a_tenant_credential_still_cannot_list_who_is_due(tmp_path):
+    c = _client(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Arjun; int: chess"},
+           headers={"X-User-Id": "telegram:51"})
+    r = c.get("/v1/tenants/push-roster?provider=telegram&due=true",
+              headers={"Authorization": "tma x"})
+    assert r.status_code == 401
+
+
+def test_a_v15_file_upgraded_looks_at_everyone_first(tmp_path, monkeypatch):
+    """An upgraded file knows nobody's next moment: every user is due on the
+    first cycle, the triggers are in place, and the first claim schedules."""
+    path = str(tmp_path / "v15.db")
+    with monkeypatch.context() as m:
+        m.setattr(_db, "MIGRATIONS", _db.MIGRATIONS[:15])
+        m.setattr(_db, "SCHEMA_VERSION", 15)
+        con = _db.connect(path)
+        for uid in ("61", "62"):
+            _db.ensure_tenant(con, _db.Identity("telegram", uid))
+        con.close()
+    assert _db.upgrade_file(path).to_version == _db.SCHEMA_VERSION
+    con = _db.connect(path)
+    assert sorted(_db.push_roster(con, "telegram", due_by=_T)) == ["61", "62"]
+    trig = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+    assert {n for n, *_ in _db._PUSH_TRIGGERS} <= trig
+    e = Engine(con, None, _db.ensure_tenant(con, _db.Identity("telegram", "61")))
+    e.claim_due(_LIVING, now=_T)
+    assert _db.push_roster(con, "telegram", due_by=_T) == ["62"]

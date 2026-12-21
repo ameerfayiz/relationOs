@@ -320,6 +320,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     # a backup, before serving anything (db.upgrade_file).
     store = cfg_mod.open_store(cfg, check_same_thread=False, upgrade=True)
     con, embedder, n_reembedded = store.con, store.embedder, store.reembedded
+    # Stored push moments were computed under the timing rules in force then;
+    # new rules (policy, release, the server's zone) mean every tenant is
+    # looked at afresh on the next push cycle.
+    db.reset_push_schedule(con, policy.fingerprint(cfg.briefing.within_days))
     extractor = cfg_mod.build_extractor(cfg)
     stt = cfg_mod.build_transcriber(cfg)
     llm = cfg_mod.build_llm(cfg)
@@ -1666,6 +1670,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     @api.get("/tenants/push-roster")
     def push_roster(
             provider: str,
+            due: bool = False,
             x_internal_token: str | None = Header(None, alias=TOKEN_HEADER),
             authorization: str | None = Header(None),
     ):
@@ -1675,14 +1680,17 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         it carries no tenant and lists other users, so a tenant credential must
         never reach it — refused by its presence, not only by the token's
         absence (a dev server with no token would otherwise list every user
-        to any signed-in page or app)."""
+        to any signed-in page or app). `due=true` lists only the subjects whose
+        tenant may have something to push NOW (`tenant.push_at`, set by each
+        claim and reset by any write that could move a push earlier): a push
+        cycle then claims for the users with something due, not for all."""
         if authorization is not None:
             raise HTTPException(401, "this route takes the client credential only")
         _require_internal(x_internal_token)
         try:
             with lock:
-                return {"provider": provider,
-                        "subjects": db.push_roster(con, provider)}
+                return {"provider": provider, "subjects": db.push_roster(
+                    con, provider, time.time() if due else None)}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
