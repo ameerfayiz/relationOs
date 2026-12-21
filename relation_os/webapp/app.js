@@ -11,6 +11,10 @@ const DAYS = { 7: "week", 14: "2 weeks", 30: "month", 60: "2 months",
                90: "3 months", 180: "6 months", 365: "year" };
 const TOUCH = [["📞 call", "call"], ["☕ met", "met"], ["💬 message", "message"]];
 const RHYTHMS = [["2 weeks", 14], ["month", 30], ["3 months", 90], ["off", null]];
+// A day of a routine's history, by the server's state (null = no occurrence).
+const CELL = { done: "✅", missed: "✗", moved: "↷", open: "○" };
+// Screens reached from a tab keep that tab lit.
+const TAB_OF = { week: "today", routines: "today" };
 
 // ---- credentials: Telegram's signed initData, or (development only, on a
 // server that allows unauthenticated loopback use) ?user=<telegram id>.
@@ -94,7 +98,7 @@ function go(name, arg, push = true) {
       stack[stack.length - 1][1] === arg) push = false;
   if (push) stack.push([name, arg]);
   if (tg) (stack.length > 1 ? tg.BackButton.show() : tg.BackButton.hide());
-  if (VIEWS[name] !== VIEWS.person) setTab(name);
+  if (VIEWS[name] !== VIEWS.person) setTab(TAB_OF[name] || name);
   VIEWS[name](arg).catch((e) => show(h("p", { class: "muted" }, "⚠️ " + e.message)));
 }
 function back() {
@@ -125,9 +129,69 @@ function rhythmChips(entityId, after) {
 // ---- Today: what is due (a pure read — the bot's push is what consumes it).
 async function today() {
   const r = await api("GET", "/due-briefings");
+  const more = h("div", { class: "chips" },
+    h("button", { onclick: () => go("week") }, "📅 this week ›"),
+    h("button", { onclick: () => go("routines") }, "🔁 your routines ›"));
   if (!r.due.length)
-    return show(h("p", { class: "muted" }, "Nothing due right now. Add a note, or set a rhythm on someone you want to keep in touch with."));
-  show(r.due.map(dueCard));
+    return show(h("p", { class: "muted" }, "Nothing due right now. Add a note, or set a rhythm on someone you want to keep in touch with."), more);
+  show(r.due.map(dueCard), more);
+}
+
+// A loop closes by one route (POST /loops/{id}/resolve) — the push's ✅ done.
+// For a routine it settles the occurrence nearest today, so only a one-shot or
+// today's occurrence is offered the button.
+function doneButton(factId, label, after) {
+  return h("button", { class: "chip primary", onclick: guard(async () => {
+    await api("POST", `/loops/${factId}/resolve`);
+    toast("✅ done");                      // the reloaded view says what is next
+    await after();
+  }) }, label);
+}
+
+// ---- This week: GET /agenda — every occurrence, day by day. Labels and
+// distances are the server's; nothing here computes a date.
+async function week() {
+  const r = await api("GET", "/agenda?days=7");
+  const out = [h("h2", null, "This week")];
+  if (!r.items.length)
+    out.push(h("p", { class: "muted" }, "Nothing on your calendar this week. Tell me a plan, a birthday or a routine and it lands here."));
+  let day = null;
+  for (const o of r.items) {
+    if (o.date !== day) { day = o.date; out.push(h("h3", null, `${o.label} · ${o.when}`)); }
+    const open = o.is_loop && !o.done && (!o.recurrence || o.date === r.start);
+    out.push(h("div", { class: "row" },
+      h("div", { class: "grow" },
+        h("div", { class: o.done ? "muted" : null },
+          (o.is_loop ? (o.done ? "✅ " : "☐ ") : "") + (o.time ? o.time + " " : "") + o.text),
+        h("div", { class: "small muted tap", onclick: () => go("person", o.entity_id) },
+          o.entity + (o.repeat ? " · 🔁 " + o.repeat : ""))),
+      open ? doneButton(o.fact_id, "✅ done", week) : null));
+  }
+  show(out);
+}
+
+// ---- Your routines: GET /routines — each repeating to-do's last week, done
+// only where the user tapped it.
+async function routines() {
+  const r = await api("GET", "/routines");
+  if (!r.routines.length)
+    return show(h("h2", null, "Your routines"), h("p", { class: "muted" },
+      "No repeating to-dos yet. Try: remind me to take my meds every day at 9."));
+  show(h("h2", null, "Your routines"), r.routines.map(routineCard),
+    h("p", { class: "small muted" }, "✅ done · ✗ missed · ↷ moved · ○ today · oldest day first"));
+}
+function routineCard(x) {
+  const last = x.days[x.days.length - 1];
+  return h("div", { class: "card" },
+    h("div", { class: "lead" }, "🔁 " + (x.time ? x.time + " " : "") + x.text),
+    h("div", { class: "small muted" },
+      x.repeat + (x.next ? ` · next ${x.next.label} (${x.next.when})` : "")),
+    h("div", { class: "strip" }, x.days.map((c) => h("span", {
+      class: "cell " + (c.state || "none"), title: `${c.label}: ${c.state || "no occurrence"}`,
+    }, CELL[c.state] || "·"))),
+    h("div", { class: "small" }, x.due ? `done ${x.done} of ${x.due}` : "nothing due yet"),
+    last && last.state === "open"
+      ? h("div", { class: "chips" }, doneButton(x.fact_id, "✅ done today", routines)) : null);
 }
 function dueCard(item) {
   const facts = item.reason === "reminder" || item.reason === "meeting"
@@ -384,7 +448,7 @@ function result(r) {
   return [h("p", null, r.reply || "👋")];
 }
 
-const VIEWS = { today, people: peopleView, person, review, note, you };
+const VIEWS = { today, week, routines, people: peopleView, person, review, note, you };
 
 function start() {
   if (tg) { tg.ready(); tg.expand(); tg.BackButton.onClick(back); }
