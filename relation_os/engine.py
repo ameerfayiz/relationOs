@@ -19,14 +19,17 @@ from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TEXT,
-                      INTERACTIONS, KIND_ORDER, KINDS, NESTED_RELATIONS, ROLE_REF, ROLE_WALK,
-                      Extraction, FactOut, FactParticipantOut,
+                      INTERACTIONS, KIND_ORDER, KINDS, NESTED_RELATIONS, RECURRENCES,
+                      ROLE_REF, ROLE_WALK, Extraction, FactOut, FactParticipantOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
-                      normalize_interaction, normalize_relation, role_relation,
-                      role_walk, synthetic_extraction)
+                      nearest_occurrence, normalize_interaction, normalize_relation,
+                      occurrence_from, occurrences, role_relation, role_walk,
+                      synthetic_extraction)
 
 RRF_K = 60
+NOTE_TOP_K = 2          # raw-note snippets a synthesis context carries
+NOTE_SNIPPET_TOKENS = 24  # words around the match in one snippet (FTS5 max 64)
 SEM_TOP_K = 20          # cosine retriever depth fed to RRF
 # The shape of `Engine.export()` — the portable backup/restore format, which
 # outlives any one release. Bump it when the dump changes shape; a restore
@@ -140,10 +143,11 @@ def _event_epoch(event_date, recurrence: str | None = None,
                  today: float | None = None, tz=None) -> float | None:
     """event_date -> epoch seconds of the SCORING occurrence, or None.
 
-    recurrence='yearly': return the occurrence nearest to `today` (this year's
-    or the adjacent year's, whichever is closer) — otherwise a birthday stored
-    14 months ago scores as ancient history and the ranker stops surfacing it,
-    which defeats the flagship briefing move. One-shot dates return as stored.
+    A series (recurrence in RECURRENCES): the occurrence nearest to `today`
+    (extract.nearest_occurrence) — otherwise a birthday stored 14 months ago
+    scores as ancient history and the ranker stops surfacing it, which defeats
+    the flagship briefing move; a weekly call is as near as its next Sunday.
+    One-shot dates return as stored.
 
     Ingest normalizes event_date, but rows written before that guard existed
     may hold junk, and facts are never rewritten. date_prox stays day-granular
@@ -155,19 +159,31 @@ def _event_epoch(event_date, recurrence: str | None = None,
         t = time.strptime(event_date, "%Y-%m-%d")
     except (ValueError, TypeError):
         return None
-    if recurrence != "yearly" or today is None:
+    if recurrence not in RECURRENCES or today is None:
         return time.mktime(t)
-    ty = _dt.datetime.fromtimestamp(today, tz).year   # tenant-tz year (tz=None: local)
-    candidates = []
-    for year in (ty - 1, ty, ty + 1):
-        for day in (t.tm_mday, t.tm_mday - 1):  # Feb 29 -> Feb 28 off leap years
-            try:
-                candidates.append(time.mktime(time.strptime(
-                    f"{year:04d}-{t.tm_mon:02d}-{day:02d}", "%Y-%m-%d")))
-                break
-            except (ValueError, OverflowError):
-                continue
-    return min(candidates, key=lambda ed: abs(ed - today)) if candidates else None
+    occ = nearest_occurrence(_dt.date(t.tm_year, t.tm_mon, t.tm_mday), recurrence,
+                             _dt.datetime.fromtimestamp(today, tz).date())
+    return time.mktime(occ.timetuple())
+
+
+def _series_next(row, day: _dt.date) -> _dt.date | None:
+    """A fact row's first occurrence on or after `day` (a series' next, a
+    one-shot's own date); None for an unparseable anchor or one gone by."""
+    try:
+        anchor = _dt.date.fromisoformat(row["event_date"])
+    except (TypeError, ValueError):
+        return None
+    return occurrence_from(anchor, row["recurrence"], day)
+
+
+def fts_query(text: str) -> str:
+    """User text -> an FTS5 MATCH expression: every distinct word (er.words
+    — any script, vowel signs kept) as a quoted string, OR-ed; the index's
+    own tokenizer reads each one. Raw text is never passed through: an
+    apostrophe or "?" is FTS5 syntax and crashes the query. '' = no words.
+    The ONE builder fact and note retrieval share."""
+    return " OR ".join('"' + w.replace('"', '""') + '"'
+                       for w in dict.fromkeys(er.words(text)))
 
 
 @dataclass
@@ -1041,7 +1057,7 @@ class Engine:
                    or pid_of.get(f.person)
                    or self._resolve_or_create(f.person, transcript, note_vec=note_vec))
             date, time_ = normalize_event(f.event_date, f.event_time)
-            recur = "yearly" if (f.recurrence == "yearly" and date) else None
+            recur = f.recurrence if date else None     # B18's vocabulary
             fid = self._insert_fact(pid, f, date, time_, recur, note_id, ts)
             if f.done and completions is not None:
                 completions.append(fid)
@@ -2542,7 +2558,8 @@ class Engine:
         c.commit()
 
     def _supersede_copy(self, old: sqlite3.Row,
-                        remap: dict[int, int] | None = None, **changes) -> int:
+                        remap: dict[int, int] | None = None, retire: bool = True,
+                        **changes) -> int:
         """Supersede `old` (a `SELECT * FROM fact` row) with a copy carrying
         `changes` — the ONE way a fact is re-filed (invariant 1: the original
         flips stale, the copy records supersedes_fact_id). Columns are copied
@@ -2550,7 +2567,9 @@ class Engine:
         migration adds (interaction) cannot be silently dropped by a copy.
         Same text, same embedder space: the vector transfers by blob (no
         network — safe under the lock). Participants follow, their entity ids
-        through `remap`. Caller owns the transaction."""
+        through `remap`. `retire=False` keeps `old` standing: one occurrence of
+        a series moved (a snoozed weekly reminder) is a copy of it, and the
+        series goes on. Caller owns the transaction."""
         own = ("id", "status", "supersedes_fact_id")
         cols = [k for k in old.keys() if k not in own]
         unknown = set(changes) - set(cols)
@@ -2575,8 +2594,9 @@ class Engine:
                 "entity_id,role,source_note_id,created_at) VALUES(?,?,?,?,?,?)",
                 (tid, nid, remap.get(fp["entity_id"], fp["entity_id"]),
                  fp["role"], fp["source_note_id"], fp["created_at"]))
-        c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
-                  (old["id"], tid))
+        if retire:
+            c.execute("UPDATE fact SET status='stale' WHERE id=? AND tenant_id=?",
+                      (old["id"], tid))
         return nid
 
     def split_fact(self, fact_id: int, target_id: int | None = None,
@@ -2764,14 +2784,75 @@ class Engine:
             "WHERE m.tenant_id=? AND m.entity_id=? ORDER BY m.created_at DESC",
             (self.tenant_id, pid)).fetchall()
 
-    def resolve_loop(self, fact_id: int) -> None:
+    def search_notes(self, query: str, limit: int = NOTE_TOP_K,
+                     current: bool = False) -> list[sqlite3.Row]:
+        """The user's own words that match `query`, best first — (id,
+        created_at, snippet). The recall net under the graph: a detail no
+        extraction kept is still in its note. `current=True` (what synthesis
+        reads) keeps only words the user still stands by: not a note an edit
+        replaced (`revises_note_id`), nor one whose every fact was retired —
+        "moving in March" after "april actually" says nothing true any more;
+        a search the user runs sees everything they said but the replaced.
+        BM25 over
+        `note_fts` (the porter-stemmed index of migration 14), tenant-filtered
+        like fact retrieval; the filters are index seeks (note_revises,
+        fact_source_note) on the matches only."""
+        q = fts_query(query)
+        if not q or limit <= 0:
+            return []
+        retired = ("AND NOT (EXISTS(SELECT 1 FROM fact f WHERE f.tenant_id=n.tenant_id "
+                   "AND f.source_note_id=n.id) AND NOT EXISTS(SELECT 1 FROM fact f "
+                   "WHERE f.tenant_id=n.tenant_id AND f.source_note_id=n.id "
+                   "AND +f.status!='stale')) " if current else "")
+        return self.con.execute(
+            "SELECT n.id, n.created_at, snippet(note_fts, 0, '', '', '…', ?) "
+            "AS snippet FROM note_fts JOIN note n ON n.id=note_fts.rowid "
+            "WHERE note_fts MATCH ? AND n.tenant_id=? "
+            "AND NOT EXISTS(SELECT 1 FROM note r WHERE r.revises_note_id=n.id) "
+            f"{retired}ORDER BY bm25(note_fts), n.id DESC LIMIT ?",
+            (NOTE_SNIPPET_TOKENS, q, self.tenant_id, int(limit))).fetchall()
+
+    def resolve_loop(self, fact_id: int, series: bool = False,
+                     now: float | None = None) -> dict:
         """Tick off a loop. Only an ACTIVE fact flips: a tap on an offer can
         land after an edit or correction retired the loop, and a stale fact
-        stays stale — history says it was withdrawn, not done."""
-        self.con.execute(
-            "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=? "
-            "AND status='active'", (fact_id, self.tenant_id))
+        stays stale — history says it was withdrawn, not done.
+
+        A repeating loop is done ONE OCCURRENCE at a time: the occurrence
+        nearest today (extract.nearest_occurrence — the briefing's own) is
+        settled in the ledger when it has not passed, so its reminder is never
+        pushed ("paid the rent" on the 28th settles the 1st; tapped on Tuesday,
+        Monday's done is history and next Monday still comes); the series
+        stands, and the answer names its `next` occurrence. `series=True`
+        ends the routine itself — the same status flip as a one-shot."""
+        now = time.time() if now is None else now
+        row = self.con.execute(
+            "SELECT event_date, recurrence FROM fact WHERE id=? AND tenant_id=? "
+            "AND status='active'", (fact_id, self.tenant_id)).fetchone()
+        if row is None or not row["recurrence"] or series:
+            self.con.execute(
+                "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=? "
+                "AND status='active'", (fact_id, self.tenant_id))
+            self.con.commit()
+            return {"resolved": fact_id}
+        today, rule = self.today_date(now), row["recurrence"]
+        anchor = _dt.date.fromisoformat(row["event_date"])
+        occ = nearest_occurrence(anchor, rule, today)
+        if occ >= today:
+            self._settle(fact_id, occ.isoformat(), now)
+        nxt = occurrence_from(anchor, rule, max(occ, today - _dt.timedelta(days=1))
+                              + _dt.timedelta(days=1))
         self.con.commit()
+        return {"resolved": fact_id, "repeats": rule,
+                "next": nxt.isoformat() if nxt else None}
+
+    def _settle(self, fact_id: int, day: str, now: float) -> None:
+        """One occurrence of a series needs no reminder: its ledger row,
+        delivered (a row leased for a push in flight is acknowledged)."""
+        lid = self._lease("reminder", day, fact_id=fact_id, now=now, delivered=True)
+        if lid is not None:
+            self.con.execute("UPDATE notification_log SET delivered_at="
+                             "coalesce(delivered_at, ?) WHERE id=?", (now, lid))
 
     # ---------------- retrieval (§6) ----------------
     def ask(self, query: str, person: str | None = None, top: int = 5,
@@ -2797,14 +2878,12 @@ class Engine:
         pfilter = f"AND {held}" if held else ""
         pargs = (self.tenant_id, *hargs)
 
-        # Retriever 1: BM25 via FTS5. Build the MATCH query from word tokens only
-        # — never pass raw user text (an apostrophe or "?" is FTS5 syntax and
-        # crashes the query). If nothing survives tokenization, skip FTS entirely
-        # and let the cosine retriever carry the query (RRF tolerates an empty list).
-        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        # Retriever 1: BM25 via FTS5 (`fts_query`). If nothing survives
+        # tokenization, skip FTS entirely and let the cosine retriever carry
+        # the query (RRF tolerates an empty list).
+        fts_q = fts_query(query)
         lex: list[int] = []
-        if tokens:
-            fts_q = " OR ".join(tokens)
+        if fts_q:
             lex = [r["id"] for r in self.con.execute(
                 f"SELECT f.id FROM fact_fts ft JOIN fact f ON f.id=ft.rowid "
                 f"WHERE fact_fts MATCH ? AND f.tenant_id=? AND f.status='active' {pfilter} "
@@ -2901,10 +2980,11 @@ class Engine:
 
         Three arms, deduped by fact id, `cap`-bounded:
         - event: one-shot facts with event_date inside [start, end];
-        - yearly: recurrence='yearly' facts whose OCCURRENCE falls inside the
-          window (invariant 13 — a birthday stored as 1990-08-12 IS "coming up"
-          every August; a plain BETWEEN would drop every birthday), sharing
-          _event_epoch's Feb-29 -> Feb-28 fallback;
+        - series: recurring facts (RECURRENCES) whose first OCCURRENCE in
+          the window falls inside it (invariant 13 — a birthday stored as
+          1990-08-12 IS "coming up" every August, the rent every month; a plain
+          BETWEEN would drop them), by extract.occurrence_from — the one
+          recurrence arithmetic, its Feb-29 -> Feb-28 clamp included;
         - told: when the window is not entirely in the future, facts SAVED in
           it (created_at, tenant-tz day bounds — invariant 17). "What did I
           tell you yesterday" is about the recording act, which lives on
@@ -2918,7 +2998,8 @@ class Engine:
         Returns (row, window_date) pairs: window_date is the ISO day the row
         occupies in the window (the occurrence for yearly rows), for the
         caller to render a precomputed distance phrase (invariant 11 — the
-        model copies "in 3w", it never subtracts dates). None for told-only
+        model copies "in 3w", it never subtracts dates); a series' row is its
+        next occurrence in the window. None for told-only
         rows, whose _fact_line already carries the saved age. Event rows come
         soonest-first, told-only rows newest-first."""
         held, pargs = self.facts_held(entity_ids) if entity_ids else ("", ())
@@ -2937,21 +3018,12 @@ class Engine:
         start_d = _dt.date.fromisoformat(start)
         end_d = _dt.date.fromisoformat(end)
         for r in self.con.execute(
-                base + "AND f.recurrence='yearly' AND f.event_date IS NOT NULL",
-                (self.tenant_id, *pargs)):
-            try:
-                t = time.strptime(r["event_date"], "%Y-%m-%d")
-            except (ValueError, TypeError):
-                continue
-            for year in range(start_d.year, end_d.year + 1):
-                for day in (t.tm_mday, t.tm_mday - 1):  # Feb 29 -> Feb 28
-                    try:
-                        occ = _dt.date(year, t.tm_mon, day)
-                    except ValueError:
-                        continue
-                    if start_d <= occ <= end_d:
-                        dated.append((occ.isoformat(), r))
-                    break
+                base + f"AND f.recurrence IN ({','.join('?' * len(RECURRENCES))}) "
+                "AND f.event_date IS NOT NULL",
+                (self.tenant_id, *pargs, *RECURRENCES)):
+            occ = _series_next(r, start_d)
+            if occ is not None and occ <= end_d:
+                dated.append((occ.isoformat(), r))
         dated.sort(key=lambda dr: (dr[0], dr[1]["id"]))
 
         told: list[sqlite3.Row] = []
@@ -3187,10 +3259,67 @@ class Engine:
         return row["id"]
 
     @staticmethod
-    def _due_fact(f, days_until: int) -> dict:
+    def _due_fact(f, days_until: int, on: str | None = None) -> dict:
+        """A pushed fact; `on` = the occurrence a series is pushed for (its
+        event_date in the push — and the day its ledger row is for)."""
         return {"fact_id": f["id"], "text": f["text"],
                 "is_loop": bool(f["is_loop"]), "days_until": days_until,
-                "event_date": f["event_date"], "event_time": f["event_time"]}
+                "event_date": on or f["event_date"], "event_time": f["event_time"],
+                "recurrence": f["recurrence"]}
+
+    def _timed(self, lo: _dt.date, hi: _dt.date, is_loop: bool,
+               where: str = "", args: tuple = ()) -> list[tuple[sqlite3.Row, _dt.datetime]]:
+        """Active TIMED facts occurring in [lo, hi] as (row, the occurrence's
+        moment in the tenant clock), soonest first — THE read of "what is
+        timed on these days" (loops: reminders; the rest: meetings). One-shots
+        by their date, series by every occurrence in the span
+        (extract.occurrences); both on fact_dated. A series never occurs
+        before it was told: "every day at 9", said at 10, starts tomorrow."""
+        tz = self._tzinfo()
+        sel = ("SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+               "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
+               "AND f.event_date IS NOT NULL AND f.is_loop=? "
+               f"AND f.event_time IS NOT NULL {where} ")
+        head = (self.tenant_id, int(is_loop), *args)
+        rows = [(r, [r["event_date"]]) for r in self.con.execute(
+            sel + "AND f.recurrence IS NULL AND f.event_date BETWEEN ? AND ?",
+            (*head, lo.isoformat(), hi.isoformat()))]
+        for r in self.con.execute(
+                sel + f"AND f.recurrence IN ({','.join('?' * len(RECURRENCES))}) "
+                "AND f.event_date <= ?", (*head, *RECURRENCES, hi.isoformat())):
+            try:
+                anchor = _dt.date.fromisoformat(r["event_date"])
+            except ValueError:
+                continue
+            rows.append((r, [d.isoformat() for d in
+                             occurrences(anchor, r["recurrence"], lo, hi)]))
+        out = []
+        for r, days in rows:
+            for day in days:
+                try:
+                    at = _dt.datetime.combine(_dt.date.fromisoformat(day),
+                                              _dt.time.fromisoformat(r["event_time"]), tz)
+                except ValueError:
+                    continue
+                if r["recurrence"] is None or at.timestamp() > r["created_at"]:
+                    out.append((r, at))
+        out.sort(key=lambda ra: (ra[1], ra[0]["id"]))
+        return out
+
+    def _settled(self, fact_ids) -> set[tuple[int, str]]:
+        """(fact, day) occurrences of reminders already delivered or ticked
+        off ahead ("paid the rent" on the 28th settles the 1st's reminder): a
+        series' done is a settled occurrence, never a resolved series. One seek
+        of notification_once per batch, by its own expressions."""
+        ids, out = list(dict.fromkeys(fact_ids)), set()
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            out.update((r[0], r[1]) for r in self.con.execute(
+                "SELECT coalesce(fact_id, 0), sent_date FROM notification_log "
+                "WHERE tenant_id=? AND reason='reminder' AND coalesce(fact_id, 0) "
+                f"IN ({','.join('?' * len(chunk))}) AND delivered_at IS NOT NULL",
+                (self.tenant_id, *chunk)))
+        return out
 
     def _due_dated(self, today: _dt.date, within_days: int) -> list["DueItem"]:
         """Dated facts and loops whose (next) occurrence is in [today,
@@ -3198,49 +3327,45 @@ class Engine:
         is facts_in_window's — one read of dated facts, birthdays by occurrence
         (invariant 13), on the fact_dated index. A touch is not coming up: it
         happened (an interaction is dated the day it took place), so the call
-        you logged this morning is never announced back to you as an event."""
+        you logged this morning is never announced back to you as an event.
+        A series is listed at its next occurrence, unless it is a TIMED
+        reminder (its own minute pushes every occurrence — "meds at 9" is no
+        morning news) or that occurrence was already settled."""
         end = today + _dt.timedelta(days=within_days)
+        rows = [(f, wd) for f, wd in self.facts_in_window(
+                    today.isoformat(), end.isoformat(), cap=DUE_SCAN_CAP, told_cap=0)
+                if f["interaction"] is None and not (
+                    f["recurrence"] and f["is_loop"] and f["event_time"])]
+        settled = self._settled(f["id"] for f, _ in rows if f["recurrence"])
         groups: dict[int, list] = {}
-        for f, wd in self.facts_in_window(today.isoformat(), end.isoformat(),
-                                          cap=DUE_SCAN_CAP, told_cap=0):
-            if f["interaction"] is not None:
+        for f, wd in rows:
+            if (f["id"], wd) in settled:
                 continue
             groups.setdefault(f["entity_id"], []).append(
-                ((_dt.date.fromisoformat(wd) - today).days, f))
+                ((_dt.date.fromisoformat(wd) - today).days, f, wd))
         out = []
         for eid, facts in groups.items():
             facts.sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
             name = facts[0][1]["canonical_name"]
             out.append(DueItem("date", eid, name, f"{name} — coming up",
-                               [self._due_fact(f, d) for d, f in facts[:3]]))
+                               [self._due_fact(f, d, wd) for d, f, wd in facts[:3]]))
         out.sort(key=lambda x: x.facts[0]["days_until"])
         return out
 
     def _due_reminders(self, now: float) -> list["DueItem"]:
         """Open loops with a time whose minute has come (within
         REMINDER_GRACE_S: a reminder the pusher could not deliver for hours is
-        stale, not urgent). Times are the tenant's wall clock."""
-        tz = self._tzinfo()
-        lo = self.today_date(now - REMINDER_GRACE_S).isoformat()
-        out = []
-        for f in self.con.execute(
-                "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
-                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
-                "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
-                "AND f.event_date BETWEEN ? AND ? AND f.is_loop=1 "
-                "AND f.event_time IS NOT NULL ORDER BY f.event_date, f.event_time",
-                (self.tenant_id, lo, self.today_date(now).isoformat())):
-            try:
-                at = _dt.datetime.combine(
-                    _dt.date.fromisoformat(f["event_date"]),
-                    _dt.time.fromisoformat(f["event_time"]), tz).timestamp()
-            except ValueError:
-                continue
-            if now - REMINDER_GRACE_S < at <= now:
-                out.append(DueItem("reminder", f["entity_id"],
-                                   f["canonical_name"], f["text"],
-                                   [self._due_fact(f, 0)]))
-        return out
+        stale, not urgent) — a series at each occurrence, unless that one was
+        already settled. Times are the tenant's wall clock."""
+        timed = [(f, at) for f, at in self._timed(
+                     self.today_date(now - REMINDER_GRACE_S),
+                     self.today_date(now), True)
+                 if now - REMINDER_GRACE_S < at.timestamp() <= now]
+        settled = self._settled(f["id"] for f, _ in timed)
+        return [DueItem("reminder", f["entity_id"], f["canonical_name"],
+                        f["text"], [self._due_fact(f, 0, at.date().isoformat())])
+                for f, at in timed
+                if (f["id"], at.date().isoformat()) not in settled]
 
     def _due_meetings(self, now: float) -> list["DueItem"]:
         """A pre-meeting briefing MEETING_LEAD_S before a timed event (a
@@ -3249,25 +3374,12 @@ class Engine:
         pushed whatever the hour (its time was chosen, like a reminder's),
         once per event. Not a loop (that is a reminder) and never SELF's own
         appointment; once it has started it is no longer ahead of you."""
-        tz = self._tzinfo()
-        lo = self.today_date(now).isoformat()
-        hi = self.today_date(now + MEETING_LEAD_S).isoformat()
         out = []
-        for f in self.con.execute(
-                "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
-                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
-                "AND f.recurrence IS NULL AND f.event_date IS NOT NULL "
-                "AND f.event_date BETWEEN ? AND ? AND f.is_loop=0 "
-                "AND f.event_time IS NOT NULL AND p.kind NOT IN (%s) "
-                "ORDER BY f.event_date, f.event_time"
-                % ",".join("?" * len(UNTOUCHABLE_KINDS)),
-                (self.tenant_id, lo, hi, *UNTOUCHABLE_KINDS)):
-            try:
-                at = _dt.datetime.combine(
-                    _dt.date.fromisoformat(f["event_date"]),
-                    _dt.time.fromisoformat(f["event_time"]), tz).timestamp()
-            except ValueError:
-                continue
+        for f, moment in self._timed(
+                self.today_date(now), self.today_date(now + MEETING_LEAD_S), False,
+                "AND p.kind NOT IN (%s)" % ",".join("?" * len(UNTOUCHABLE_KINDS)),
+                UNTOUCHABLE_KINDS):
+            at = moment.timestamp()
             if not at - MEETING_LEAD_S <= now < at:
                 continue
             others = [r[0] for r in self.con.execute(
@@ -3283,7 +3395,8 @@ class Engine:
                      self.briefing_by_id(f["entity_id"], top=3, today=now)
                      if b["id"] != f["id"]][:2]
             out.append(DueItem("meeting", f["entity_id"], name, lead,
-                               [self._due_fact(f, 0), *brief]))
+                               [self._due_fact(f, 0, moment.date().isoformat()),
+                                *brief]))
         return out
 
     def _due_followups(self, today: _dt.date, limit: int,
@@ -3850,11 +3963,18 @@ class Engine:
         return None if row is None else row["touch_every_days"]
 
     def reschedule_fact(self, fact_id: int, date: str,
-                        time_: str | None = None) -> int:
+                        time_: str | None = None, now: float | None = None) -> int:
         """Move an open loop to a new date/time — supersession, not mutation
         (invariant 1): the old loop flips stale, the copy records
         supersedes_fact_id. Only an ACTIVE loop moves: a double-tapped snooze
-        finds the first tap's copy already in place."""
+        finds the first tap's copy already in place.
+
+        A repeating loop moves one OCCURRENCE: the copy is a one-shot at the
+        new time, the series stands (`_supersede_copy(retire=False)`) and the
+        occurrence nearest today is settled, so it is not pushed twice. A
+        series holds one moved occurrence at a time: a second snooze while
+        the first is still ahead is the double tap."""
+        now = time.time() if now is None else now
         old = self.con.execute("SELECT * FROM fact WHERE id=? AND tenant_id=?",
                                (fact_id, self.tenant_id)).fetchone()
         if old is None:
@@ -3864,8 +3984,24 @@ class Engine:
         date, time_ = normalize_event(date, time_)
         if date is None:
             raise ValueError("not a date")
-        nid = self._supersede_copy(old, event_date=date, event_time=time_,
-                                   recurrence=None)
+        series = old["recurrence"] in RECURRENCES and old["event_date"]
+        if series:
+            local = self.local_now(now)
+            if self.con.execute(
+                    "SELECT 1 FROM fact WHERE tenant_id=? AND is_loop=1 "
+                    "AND status='active' AND supersedes_fact_id=? "
+                    "AND event_date || ' ' || coalesce(event_time, '23:59') > ?",
+                    (self.tenant_id, fact_id, f"{local:%Y-%m-%d %H:%M}")).fetchone():
+                raise ValueError("that reminder is already snoozed")
+            anchor, rule = _dt.date.fromisoformat(old["event_date"]), old["recurrence"]
+            occ = nearest_occurrence(anchor, rule, local.date())
+            if occ >= local.date():
+                self._settle(fact_id, occ.isoformat(), now)
+            moved = _dt.date.fromisoformat(date)       # "tomorrow" on a daily one:
+            if occurrence_from(anchor, rule, moved) == moved:   # the copy stands in
+                self._settle(fact_id, date, now)
+        nid = self._supersede_copy(old, retire=not series, event_date=date,
+                                   event_time=time_, recurrence=None)
         self.con.commit()
         return nid
 
@@ -3885,7 +4021,7 @@ class Engine:
             time_ = (row["event_time"] if row else None) or "09:00"
         else:
             raise ValueError(f"snooze by one of: {', '.join(SNOOZES)}")
-        nid = self.reschedule_fact(fact_id, date, time_)
+        nid = self.reschedule_fact(fact_id, date, time_, now)
         return {"fact_id": nid, "event_date": date, "event_time": time_}
 
     # ---------------- export / import (Phase 4.3) ----------------
@@ -4020,6 +4156,7 @@ class Engine:
                         (self.tenant_id,))
             result = then()
             con.execute("INSERT INTO fact_fts(fact_fts) VALUES('rebuild')")
+            con.execute("INSERT INTO note_fts(note_fts) VALUES('rebuild')")
             con.commit()
         except Exception:
             con.rollback()
@@ -4205,12 +4342,17 @@ class Engine:
             # the synthesis prompt would later have to interpret.
             date, time_ = normalize_event(f.get("event_date"), f.get("event_time"))
             stamp, is_loop = _stamp(f), bool(f.get("is_loop"))
+            # A series repeats from its date: an unknown rule is refused, an
+            # undated one repeats nothing (the boundary's B18).
+            recur = _choice(f, "recurrence", (*RECURRENCES, None), "fact")
+            recur = recur if date else None
             # The interaction rule is the extraction boundary's (B13), applied
             # to the dump as it is to a note: an unknown channel is refused, a
-            # loop or future date is no touch, an undated touch is its day.
+            # loop, a routine or a future date is no touch, an undated touch is
+            # its day.
             interaction, date = normalize_interaction(
                 _choice(f, "interaction", (*INTERACTIONS, None), "fact"),
-                date, is_loop, stamp, self._tzinfo())
+                date, is_loop or recur is not None, stamp, self._tzinfo())
             fid = con.execute(
                 "INSERT INTO fact(tenant_id, entity_id, text, category, event_date,"
                 " event_time, recurrence, is_loop, status, source_note_id,"
@@ -4218,7 +4360,7 @@ class Engine:
                 (self.tenant_id, _ref(entities, f.get("entity_id"), "entity"),
                  str(f.get("text") or ""),
                  _choice(f, "category", CATEGORIES, "fact"), date, time_,
-                 f.get("recurrence"),
+                 recur,
                  int(is_loop),
                  _choice(f, "status", FACT_STATUSES, "fact", "active"),
                  _ref(notes, f.get("source_note_id"), "note"),

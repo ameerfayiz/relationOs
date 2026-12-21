@@ -26,6 +26,7 @@ stopped (or just restart the server — it upgrades at startup, after a backup),
 """
 from __future__ import annotations
 
+import datetime as _dt
 import importlib
 import json
 import os
@@ -34,7 +35,7 @@ import sys
 from . import config as cfg_mod
 from . import db, importer
 from .engine import Engine
-from .extract import RuleExtractor, date_label
+from .extract import RuleExtractor, date_label, occurrence_from, repeat_label
 
 
 def render_path(con, path: list[tuple[str, bool, int]],
@@ -69,21 +70,30 @@ def _col(row, name):
     return row[name] if name in row.keys() else None
 
 
-def event_suffix(f) -> str:
+def event_suffix(f, today: _dt.date | None = None) -> str:
     """§11 date token: ' @yyyy-mm-dd [hh:mm] (Ddd D Mon)'. Empty if no date.
 
     The calendar label is precomputed here — the ONE place an event_date
     becomes rendered text — so no consumer (synthesis prompt, slice, bot
     receipt) ever derives a weekday from the ISO date; that is calendar
     arithmetic and models get it wrong (invariant 11: the bot called Friday
-    2026-07-24 "this Thursday"). A yearly fact labels month+day only: its
-    stored year is the first occurrence, whose weekday is wrong for every
-    later year."""
+    2026-07-24 "this Thursday"). A series (recurrence) labels its RULE
+    instead — '(every Mon)', '(yearly on 12 Aug)' — since the stored date is
+    its first occurrence, and with `today` its next one too ('next Mon 28
+    Dec'), so "when is my next standup?" is copied, never computed."""
     date = _col(f, "event_date")
     if not date:
         return ""
     t = _col(f, "event_time")
-    label = date_label(date, weekday=_col(f, "recurrence") != "yearly")
+    rule = _col(f, "recurrence")
+    label = repeat_label(rule, date) if rule else date_label(date)
+    if label and rule and today is not None:
+        try:
+            nxt = occurrence_from(_dt.date.fromisoformat(date), rule, today)
+        except ValueError:
+            nxt = None
+        if nxt is not None:
+            label += f", next {date_label(nxt.isoformat())}"
     return (f" @{date}" + (f" {t}" if t else "")
             + (f" ({label})" if label else ""))
 
@@ -158,9 +168,8 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     for _, f in items:
         d = eng.local_stamp(f["created_at"])        # tenant-tz 'yymmdd HH:MM'
         line = (f"F{f['id']} P{f['entity_id']} {d} {f['category']} "
-                f"{f['text']}{event_suffix(f)}{shared_participants_suffix(eng, f['id'])}")
-        if _col(f, "recurrence") == "yearly":
-            line += " !yearly"
+                f"{f['text']}{event_suffix(f, eng.today_date())}"
+                f"{shared_participants_suffix(eng, f['id'])}")
         if f["is_loop"]:
             line += " !loop"
         line += f" ({eng.age_phrase(f['created_at'])})"  # trailing (…ago), invariant 11

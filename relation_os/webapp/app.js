@@ -144,6 +144,11 @@ function dueCard(item) {
         await api("POST", `/facts/${f0.fact_id}/snooze`, { by });
         ev.target.closest(".card").remove(); toast(`⏰ moved (${by})`);
       }) }, "⏰ " + by)));
+    if (f0.recurrence)            // ✅ done = this time; this ends the routine
+      chips.append(h("button", { onclick: guard(async (ev) => {
+        await api("POST", `/loops/${f0.fact_id}/resolve`, { series: true });
+        ev.target.closest(".card").remove(); toast("🛑 stopped repeating");
+      }) }, "🛑 stop repeating"));
   } else if (item.reason === "suggest") {
     chips.append(
       h("button", { class: "primary", onclick: guard(async (ev) => {

@@ -752,6 +752,24 @@ def _v13_er_outcomes(con: sqlite3.Connection) -> None:
     con.execute("CREATE INDEX er_log_note ON er_log(tenant_id, note_id)")
 
 
+def _v14_note_search(con: sqlite3.Connection) -> None:
+    """The user's own words become searchable. Retrieval reads FACTS — what an
+    extractor kept — so a detail the model dropped ("…he drives a blue Tesla
+    now") was stored in the note and reachable by no question. `note_fts` is
+    the notes' full-text index, maintained exactly as `fact_fts` is: external
+    content over `note`, an insert trigger (a note is never updated or
+    deleted but by a wholesale rewrite, which rebuilds both indexes), backfilled
+    here. Porter stemming so "drive" finds "drives". `Engine.search_notes`
+    reads it; nothing writes graph rows from it."""
+    con.execute("CREATE VIRTUAL TABLE note_fts USING fts5(raw_transcript, "
+                "content='note', content_rowid='id', "
+                "tokenize='porter unicode61 remove_diacritics 2')")
+    con.execute("CREATE TRIGGER note_ai AFTER INSERT ON note BEGIN "
+                "INSERT INTO note_fts(rowid, raw_transcript) "
+                "VALUES (new.id, new.raw_transcript); END")
+    con.execute("INSERT INTO note_fts(note_fts) VALUES('rebuild')")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -773,6 +791,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(12, "list selectors: category, open loop, kind", _v12_listing_indexes),
     Migration(13, "ER outcomes: the user's answer on the pass it settles",
               _v13_er_outcomes),
+    Migration(14, "full-text search over the notes", _v14_note_search),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

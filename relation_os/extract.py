@@ -14,7 +14,9 @@ Dictation grammar the mock understands (one clause per ';'):
   "event: park meetup" / "group: gym crew" -> non-person entity (also subject)
   "alias: AJ"                              -> extra alias for subject
   "fam|wrk|hea|int|pre|evt: <text>"        -> fact for subject
-     [@yyyy-mm-dd[ hh:mm]] [!yearly]          date/time + yearly recurrence
+     [@yyyy-mm-dd[ hh:mm]] [!yearly]          date/time + recurrence (!daily,
+                                              !weekdays, !weekly, !fortnightly,
+                                              !monthly, !yearly)
      [" | with: Name (role), Other Name"]     shared-event participants
   "loop: <text> [@yyyy-mm-dd[ hh:mm]]"     -> open loop
   "met|call|msg: [<text>] [@yyyy-mm-dd]"   -> the note-taker met/called/messaged
@@ -69,7 +71,7 @@ class FactOut:
     event_date: str | None = None
     is_loop: bool = False
     event_time: str | None = None
-    recurrence: str | None = None       # 'yearly' | None (birthdays, anniversaries)
+    recurrence: str | None = None       # one of RECURRENCES, or None (one-shot)
     # Other graph entities that took part in this same claim/event.  The
     # primary `person` remains for back-compatibility and is also persisted as
     # a participant by Engine.ingest.
@@ -353,6 +355,28 @@ CATEGORIES = {"fam", "wrk", "hea", "int", "pre", "evt"}
 # home: the extraction boundary (B13) and restore validate against it; the
 # schema carries no CHECK, so it can grow without a table rebuild.
 INTERACTIONS = ("met", "call", "message", "video", "email")
+# How a fact repeats (fact.recurrence): the vocabulary's ONE home — the
+# extraction boundary (B18), ingest and restore validate against it, and the
+# occurrence arithmetic below reads it. No CHECK: it can grow without a
+# rebuild. `event_date` is the series' anchor (its first occurrence).
+RECURRENCES = ("daily", "weekdays", "weekly", "fortnightly", "monthly", "yearly")
+_RECURRENCE_SPELLINGS = {"biweekly": "fortnightly", "annually": "yearly",
+                         "annual": "yearly", "weekday": "weekdays",
+                         "day": "daily", "week": "weekly", "month": "monthly",
+                         "year": "yearly"}
+
+
+def normalize_recurrence(value) -> str | None:
+    """A model's or a dump's recurrence -> one of RECURRENCES, or None. Case
+    and the obvious spellings fold ("Biweekly", "annually"); anything else
+    repeats nothing — never a guessed period."""
+    if not isinstance(value, str):
+        return None
+    word = value.strip().lower()
+    word = _RECURRENCE_SPELLINGS.get(word, word)
+    return word if word in RECURRENCES else None
+
+
 # Grammar heads -> interaction; INTERACTION_TEXT = the fact text a bare
 # interaction stands for (a grammar head with no body, a one-tap touch).
 _INTERACTION_HEADS = {"met": "met", "call": "call", "msg": "message"}
@@ -406,7 +430,8 @@ _TIME_24H = re.compile(r"(?<![\d:])(\d{1,2}):(\d{2})(?::\d{2})?(?!\d)")
 _TIME_12H = re.compile(r"(?<!\d)(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?", re.I)
 
 
-def normalize_event(date_raw, time_raw=None) -> tuple[str | None, str | None]:
+def normalize_event(date_raw, time_raw=None, undated_time: bool = False,
+                    ) -> tuple[str | None, str | None]:
     """Coerce extractor output to (yyyy-mm-dd | None, HH:MM | None).
 
     The guard at the extraction boundary: model output is untrusted, and
@@ -414,7 +439,9 @@ def normalize_event(date_raw, time_raw=None) -> tuple[str | None, str | None]:
     a real calendar date is dropped to None rather than persisted — facts are
     append-only (invariant 1), so one bad row would poison briefings forever.
     A time embedded in the date field ("2026-07-06 16:00") is recovered, not
-    discarded.
+    discarded. A time without a date names no moment and is dropped — unless
+    `undated_time` (an extractor's raw read: "meds daily at 9" names no day,
+    and the boundary's B18 gives the routine one).
     """
     date_s = date_raw if isinstance(date_raw, str) else ""
     time_s = time_raw if isinstance(time_raw, str) else ""
@@ -430,7 +457,7 @@ def normalize_event(date_raw, time_raw=None) -> tuple[str | None, str | None]:
 
     # A time may ride along in the date field; the explicit field wins.
     time_out = _parse_time(time_s) or _parse_time(date_s[m.end():] if m else "")
-    return date_out, (time_out if date_out else None)
+    return date_out, (time_out if date_out or undated_time else None)
 
 
 _WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
@@ -538,6 +565,9 @@ def _parse_time(s: str) -> str | None:
 _NEW_PREFIX = re.compile(r"^(?:another|a\s+different|different)\s+", re.I)
 
 
+_REPEAT_MARK = re.compile(r"!(%s)\b" % "|".join(RECURRENCES))
+
+
 class RuleExtractor:
     def extract(self, transcript: str, note_ts: float, tz=None) -> Extraction:
         # Grammar mode does no date-anchor arithmetic, so tz is accepted (uniform
@@ -599,13 +629,14 @@ class RuleExtractor:
                     participants.append(FactParticipantOut(
                         match.group("name").strip(),
                         (match.group("role") or match.group("as_role") or "").strip() or None))
-        recur = "yearly" if "!yearly" in body else None
-        body = body.replace("!yearly", "")
+        marker = _REPEAT_MARK.search(body)
+        recur = normalize_recurrence(marker.group(1)) if marker else None
+        body = _REPEAT_MARK.sub("", body)
         m = _DATE.search(body)
         date, time_ = normalize_event(*(m.groups() if m else (None, None)))
         return FactOut(subject, _DATE.sub("", body).strip(), category,
                        date, is_loop=is_loop, event_time=time_,
-                       recurrence=recur if date else None, participants=participants)
+                       recurrence=recur, participants=participants)
 
 
 # ============================ extraction boundary ============================
@@ -693,6 +724,94 @@ def _next_day_of_month(today: _dt.date, day: int) -> _dt.date | None:
     return None
 
 
+def _clamped(year: int, month: int, day: int) -> _dt.date:
+    """(year, month, day), the day pulled back to the month's last when the
+    month is shorter: rent "on the 31st" is due on 30 April and 28 February,
+    a 29 February birthday on the 28th off leap years."""
+    while True:
+        try:
+            return _dt.date(year, month, day)
+        except ValueError:
+            day -= 1
+
+
+def _month_shift(d: _dt.date, months: int, day: int) -> _dt.date:
+    m = d.month - 1 + months
+    return _clamped(d.year + m // 12, m % 12 + 1, day)
+
+
+_PERIOD_DAYS = {"daily": 1, "weekly": 7, "fortnightly": 14}
+
+
+def occurrence_from(anchor: _dt.date, rule: str, day: _dt.date) -> _dt.date | None:
+    """The first occurrence of a series on or after `day` — THE recurrence
+    arithmetic, with occurrence_before/occurrences/nearest_occurrence built on
+    it (scoring, date windows, reminders, the digest and done-this-time all
+    read a series through these, never their own date math). A series starts
+    at its anchor; a yearly one (a birthday stored with its birth year) occurs
+    in every year. A rule outside RECURRENCES is a one-shot: the anchor, if
+    not before `day`."""
+    if rule != "yearly":
+        day = max(day, anchor)
+    if rule in _PERIOD_DAYS:
+        p = _PERIOD_DAYS[rule]
+        return anchor + _dt.timedelta(days=-(-(day - anchor).days // p) * p)
+    if rule == "weekdays":
+        while day.weekday() > 4:
+            day += _dt.timedelta(days=1)
+        return day
+    if rule == "monthly":
+        d = _clamped(day.year, day.month, anchor.day)
+        return d if d >= day else _month_shift(d, 1, anchor.day)
+    if rule == "yearly":
+        d = _clamped(day.year, anchor.month, anchor.day)
+        return d if d >= day else _clamped(day.year + 1, anchor.month, anchor.day)
+    return anchor if anchor >= day else None
+
+
+def occurrence_before(anchor: _dt.date, rule: str, day: _dt.date) -> _dt.date | None:
+    """The last occurrence on or before `day` (None before the series began)."""
+    if rule != "yearly" and day < anchor:
+        return None
+    if rule in _PERIOD_DAYS:
+        p = _PERIOD_DAYS[rule]
+        return anchor + _dt.timedelta(days=(day - anchor).days // p * p)
+    if rule == "weekdays":
+        while day.weekday() > 4:
+            day -= _dt.timedelta(days=1)
+        return day if day >= anchor else None
+    if rule == "monthly":
+        d = _clamped(day.year, day.month, anchor.day)
+        d = d if d <= day else _month_shift(d, -1, anchor.day)
+        return d if d >= anchor else None
+    if rule == "yearly":
+        d = _clamped(day.year, anchor.month, anchor.day)
+        return d if d <= day else _clamped(day.year - 1, anchor.month, anchor.day)
+    return anchor if anchor <= day else None
+
+
+def occurrences(anchor: _dt.date, rule: str, lo: _dt.date, hi: _dt.date,
+                limit: int = 400) -> list[_dt.date]:
+    """Every occurrence in [lo, hi], soonest first, at most `limit`."""
+    out, d = [], occurrence_from(anchor, rule, lo)
+    while d is not None and d <= hi and len(out) < limit:
+        out.append(d)
+        if rule not in RECURRENCES:
+            break
+        d = occurrence_from(anchor, rule, d + _dt.timedelta(days=1))
+    return out
+
+
+def nearest_occurrence(anchor: _dt.date, rule: str, day: _dt.date) -> _dt.date:
+    """The occurrence nearest `day` — the one a briefing scores (invariant 13)
+    and the one a "done" settles; a tie goes to the coming one."""
+    ahead = occurrence_from(anchor, rule, day)
+    behind = occurrence_before(anchor, rule, day)
+    if ahead is None or behind is None:
+        return ahead or behind or anchor
+    return behind if (day - behind) < (ahead - day) else ahead
+
+
 _FUZZY_DATE = re.compile(                               # a real but imprecise span
     r"\b(?:next|last|this|coming|past|the)\s+(?:month|year|quarter|weekend|fortnight)\b"
     r"|\bin\s+(?:a|an|\d+)\s+(?:day|week|month|year)s?\b"
@@ -770,6 +889,27 @@ def date_label(date_iso: str, weekday: bool = True) -> str:
         return ""
     md = f"{d.day} {_MONTH_ABBR[d.month - 1]}"
     return f"{_WEEKDAYS[d.weekday()][:3]} {md}" if weekday else md
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def repeat_label(rule: str, anchor_iso: str) -> str:
+    """A series' rule as text to copy — 'every Mon', 'monthly on the 1st',
+    'yearly on 12 Aug' — the weekday and day computed here (invariant 11),
+    from the anchor, which every occurrence of a weekly series shares. '' for
+    a rule outside RECURRENCES or a junk anchor."""
+    try:
+        d = _dt.date.fromisoformat(anchor_iso)
+    except (ValueError, TypeError):
+        return ""
+    day = _WEEKDAYS[d.weekday()][:3]
+    return {"daily": "daily", "weekdays": "weekdays",
+            "weekly": f"every {day}", "fortnightly": f"every other {day}",
+            "monthly": f"monthly on the {_ordinal(d.day)}",
+            "yearly": f"yearly on {date_label(anchor_iso, weekday=False)}",
+            }.get(rule, "")
 
 
 class DateWindow(NamedTuple):
@@ -934,7 +1074,10 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
             f.event_date = day
         return
     for f, _ in unlicensed:
-        f.event_date = f.event_time = f.recurrence = None
+        if f.recurrence in _EVERY_DAY:
+            f.event_date = None     # B18 anchors a routine; its time stands trial
+        else:
+            f.event_date = f.event_time = f.recurrence = None
 
 
 _BARE_WEEKDAY = {d.lower(): re.compile(
@@ -1050,11 +1193,38 @@ def normalize_interaction(interaction, event_date: str | None,
 def _normalize_interactions(ext: Extraction, note_ts: float, tz=None) -> None:
     for f in ext.facts:
         date, time_ = normalize_event(f.event_date, f.event_time)
-        kind, touch_date = normalize_interaction(f.interaction, date, f.is_loop,
-                                                 note_ts, tz)
+        # A routine ("I call Mom every Sunday") is a plan, not a touch.
+        kind, touch_date = normalize_interaction(
+            f.interaction, date, f.is_loop or f.recurrence is not None,
+            note_ts, tz)
         f.interaction = kind
         if kind is not None and touch_date != date:   # dated by the boundary
             f.event_date, f.event_time, f.recurrence = touch_date, None, None
+
+
+# A routine whose anchor day says nothing (it happens every day anyway).
+_EVERY_DAY = ("daily", "weekdays")
+
+
+def _normalize_recurrence(ext: Extraction) -> None:
+    """B18, first half: the vocabulary (`normalize_recurrence`)."""
+    for f in ext.facts:
+        f.recurrence = normalize_recurrence(f.recurrence)
+
+
+def _anchor_recurrence(ext: Extraction, note_ts: float, tz=None) -> None:
+    """B18, second half (after B5's dates): a daily or weekday routine with no
+    date starts the day it was told, in the tenant calendar — "meds daily at
+    9" names no day, and its anchor carries none (computed, never asked of the
+    model: invariant 11). Any other series without a date has nothing to
+    repeat from, so it repeats nothing; the fact stands."""
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date().isoformat()
+    for f in ext.facts:
+        if f.recurrence and not normalize_event(f.event_date, None)[0]:
+            if f.recurrence in _EVERY_DAY:
+                f.event_date = today
+            else:
+                f.recurrence = None
 
 
 def _normalize_done(ext: Extraction) -> None:
@@ -1103,6 +1273,11 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
           open loop, or dated in the future -> no interaction; undated -> the
           note's day in the tenant calendar. Runs after B5, so a date B5
           refused is re-derived from the note, never from the model.
+      B18 Recurrence — `normalize_recurrence` folds the value into
+          RECURRENCES (else none); after B5, an undated daily/weekday routine
+          is anchored on the note's day and any other undated series repeats
+          nothing. B5 drops an unlicensed routine's DATE only (its anchor
+          says nothing), and a routine is never an interaction (B13).
       B17 Completions — `done` survives only as a real True on a non-loop
           fact: a to-do reports nothing finished (a date decides nothing —
           "booked the dentist for the 14th" is done now).
@@ -1141,8 +1316,11 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
     _one_spelling(ext)
     _type_relation_objects(ext)
 
+    _normalize_recurrence(ext)
     if not dates_licensed:
         _license_future_dates(ext, transcript, note_ts, tz)
+    _anchor_recurrence(ext, note_ts, tz)
+    if not dates_licensed:
         _license_future_times(ext, transcript, note_ts, tz)
     _normalize_interactions(ext, note_ts, tz)
     _normalize_done(ext)

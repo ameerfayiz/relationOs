@@ -84,7 +84,7 @@ def test_birthday_never_ages_out_of_briefing():
               e.briefing_by_id(pid_by_name(e, "Arjun"), today=today)}
     # decades-old date, yet date_prox contributes ~ W_DATE * e^(-14/14)
     assert scores["birthday"] - scores["fountain pens"] > W_DATE * 0.2
-    assert "!yearly" in slice_entity_id(e, pid_by_name(e, "Arjun"))
+    assert "(yearly on 13 Aug, next " in slice_entity_id(e, pid_by_name(e, "Arjun"))
 
 
 def test_feb29_birthday_survives_non_leap_years():

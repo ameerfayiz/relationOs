@@ -18,8 +18,9 @@ import random
 import re
 from dataclasses import dataclass
 
+from . import er
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
-from .engine import LIST_TOP_K, SEM_TOP_K, Engine
+from .engine import LIST_TOP_K, NOTE_TOP_K, SEM_TOP_K, Engine
 from .extract import (RELATIONS, DateWindow, ListSelector, date_label, find_window,
                       mentions_self)
 from .llm import LLMClient, clean_json
@@ -34,8 +35,8 @@ Facts (line format: F<id> P<entity_id> <yymmdd hh:mm saved> <category> <text> \
 event's calendar day with its weekday, precomputed] \
 [(in 3w)/(5d ago) after a dated line = distance to that event, precomputed \
 — copy these, never compute your own] \
-[!yearly = repeats every year, e.g. birthdays] [!loop = open \
-follow-up]; categories: fam=family wrk=work hea=health int=interest \
+[(every Mon, next Mon 28 Dec) / (yearly on 12 Aug, next …) = a repeating \
+fact: its rule and next occurrence, precomputed] [!loop = open follow-up]; categories: fam=family wrk=work hea=health int=interest \
 pre=preference evt=event. A fact may end in "| shared with:P<id>(name)" \
 to name other participants in the same claim/event; it belongs equally to \
 those participants. k:org/place/event/group/thing = the entity's kind when \
@@ -48,7 +49,9 @@ at a named person when answering how two people connect); use them as the \
 authoritative route — phrase that chain, do not invent a different one. \
 Also use them to explain who the user knows at an organization. C lines \
 are contact details the user was given. G lines are the gift log — \
-"given" means the user gave it, so never suggest re-gifting a given item):
+"given" means the user gave it, so never suggest re-gifting a given item. \
+N lines are snippets of the user's own notes, as saved: use them for what \
+no fact covers; where a fact disagrees, the fact is the later truth):
 
 {context}
 
@@ -262,6 +265,30 @@ class QueryPlan:
     own_nearest: list[int] | None = None
 
 
+# Candidates read per shown snippet: most matches are notes the facts above
+# already answer for, and a dropped detail is rarely the best BM25 match.
+NOTE_SCAN_FACTOR = 4
+
+
+def _stem(word: str) -> str:
+    """A word's comparable head — 'drives'/'drive' -> 'driv', 'collects' ->
+    'colle' — for telling whether two texts share a word in any inflection.
+    A crude cut, used only for the redundancy check below (BM25 itself
+    matches on the index's porter stems)."""
+    return word[:-2] if len(word) > 5 else word[:-1] if len(word) > 3 else word
+
+
+def _novel(question: str, snippet: str, facts: str) -> bool:
+    """Does the note snippet carry a word of the question (3+ letters, any
+    inflection) that no fact line does? Only then does it add anything."""
+    have, said = set(er.words(facts)), set(er.words(snippet))
+
+    def holds(words, stem):
+        return any(w.startswith(stem) for w in words)
+    return any(holds(said, _stem(q)) and not holds(have, _stem(q))
+               for q in set(er.words(question)) if len(q) >= 3)
+
+
 def _self_only(question: str, people, window, listing=None) -> bool:
     """Is the note-taker the question's only anchor? The one rule `context`
     branches on and `plan` reads SELF's vectors for. SELF's own facts then
@@ -397,7 +424,7 @@ class Synthesizer:
         nh = ",".join("?" * len(note_ids))
         rows = self.eng.con.execute(
             f"SELECT DISTINCT f.id, f.category, f.text, f.event_date, "
-            f"f.event_time, f.created_at, p.canonical_name FROM fact f "
+            f"f.event_time, f.recurrence, f.created_at, p.canonical_name FROM fact f "
             f"JOIN entity p ON p.id = f.entity_id "
             # +status: the seek is the notes (fact_source_note); a bare status
             # made the planner walk every active fact of the tenant instead
@@ -407,7 +434,7 @@ class Synthesizer:
             f"LIMIT 10",
             (tid, *note_ids, *pids)).fetchall()
         lines = [_fact_line(self.eng, r)
-                 + event_suffix(r) + shared_participants_suffix(self.eng, r["id"])
+                 + event_suffix(r, self.eng.today_date()) + shared_participants_suffix(self.eng, r["id"])
                  for r in rows
                  if f"F{r['id']} " not in people_slices]
         return ("\n# recorded in the same note (same moment):\n"
@@ -474,12 +501,12 @@ class Synthesizer:
                 cap=WINDOW_TOP_K, told_cap=WINDOW_TOLD_K):
             if f"F{r['id']} " in already:
                 continue
-            line = (_fact_line(self.eng, r) + event_suffix(r)
+            line = (_fact_line(self.eng, r) + event_suffix(r, self.eng.today_date())
                     + shared_participants_suffix(self.eng, r["id"])
                     + (" !loop" if r["is_loop"] else ""))
             if wd:
                 delta = self.eng.day_delta_phrase(wd)
-                if r["recurrence"] == "yearly":
+                if r["recurrence"]:          # the occurrence in the window
                     delta = f"{date_label(wd)}, {delta}"
                 dated.append(line + f" ({delta})")
             else:
@@ -510,7 +537,7 @@ class Synthesizer:
         if listing.selects_facts():
             rows, total = self.eng.facts_listed(listing, pids or None,
                                                 limit=LIST_TOP_K)
-            lines = [_fact_line(self.eng, r) + event_suffix(r)
+            lines = [_fact_line(self.eng, r) + event_suffix(r, self.eng.today_date())
                      + shared_participants_suffix(self.eng, r["id"])
                      + (" !loop" if r["is_loop"] else "") for r in rows]
         elif not pids:
@@ -547,7 +574,7 @@ class Synthesizer:
             if f"F{r['id']} " in already:
                 continue
             rows.append(r)
-            lines.append(_fact_line(self.eng, r) + event_suffix(r)
+            lines.append(_fact_line(self.eng, r) + event_suffix(r, self.eng.today_date())
                          + (" !loop" if r["is_loop"] else ""))
             if len(lines) >= AUGMENT_TOP_K:
                 break
@@ -573,6 +600,39 @@ class Synthesizer:
                 nearest: list[int] | None = None,
                 listing: ListSelector | None = None,
                 own_nearest: list[int] | None = None) -> str:
+        """The facts the axes select, then the user's own words under them
+        (`_note_lines`): a detail no extraction kept is still in its note."""
+        facts = self._fact_context(question, people, window, nearest,
+                                   listing, own_nearest)
+        none = facts == "(no matching facts)"
+        notes = self._note_lines(question, "" if none else facts)
+        if none and notes:
+            return notes.lstrip("\n")
+        return facts + notes
+
+    def _note_lines(self, question: str, facts: str) -> str:
+        """≤NOTE_TOP_K snippets of the notes that best match the question —
+        words the user still stands by (`search_notes(current=True)`), each
+        with its saved stamp and age (invariant 11). A snippet is shown only
+        when it carries a word of the question that no fact line above does
+        (`_novel`): a note the facts already answer for costs nothing, one
+        holding the detail the extractor dropped ("drives a blue Tesla") is
+        the fallback. ~35 tokens a line."""
+        rows = [r for r in self.eng.search_notes(
+                    question, NOTE_TOP_K * NOTE_SCAN_FACTOR, current=True)
+                if _novel(question, r["snippet"], facts)][:NOTE_TOP_K]
+        if not rows:
+            return ""
+        return "\n# your own words (note snippets):\n" + "\n".join(
+            f"N{r['id']} {self.eng.local_stamp(r['created_at'])} "
+            f"\"{' '.join(r['snippet'].split())}\" "
+            f"({self.eng.age_phrase(r['created_at'])})" for r in rows)
+
+    def _fact_context(self, question: str, people: list[tuple[int, str]],
+                      window: DateWindow | None = None,
+                      nearest: list[int] | None = None,
+                      listing: ListSelector | None = None,
+                      own_nearest: list[int] | None = None) -> str:
         """Assemble context from the resolved axes. Axes COMPOSE (AND), they
         never compete: 'what's coming up for Arjun next month' is Arjun's
         slice ∩ the window, which the old people-else-window-else-global
@@ -600,7 +660,7 @@ class Synthesizer:
                                 entity_id=self.eng.self_id, nearest=own_nearest)
             own = "\n".join(
                 _fact_line(self.eng, r)
-                + event_suffix(r)
+                + event_suffix(r, self.eng.today_date())
                 + (" !loop" if r["is_loop"] else "")
                 for r in rows)
             return (own + self._augment(question, own, nearest)).lstrip("\n") \
@@ -608,7 +668,7 @@ class Synthesizer:
         rows = self.eng.ask(question, top=GLOBAL_TOP_K, nearest=nearest)
         lines = [
             _fact_line(self.eng, r)
-            + event_suffix(r)
+            + event_suffix(r, self.eng.today_date())
             + (" !loop" if r["is_loop"] else "")
             for r in rows]
         pids = {r["entity_id"] for r in rows}

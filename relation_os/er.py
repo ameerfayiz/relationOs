@@ -74,6 +74,26 @@ FUZZ_DISCOUNT = 0.5      # a fuzzy agree is worth half an exact agree
 NEW_PRIOR_BITS = 1.0     # baseline odds a mention introduces someone new
 
 
+def words(text: str) -> list[str]:
+    """Free text -> its casefolded words, in order, in ANY script: runs of
+    letters, digits AND combining marks — a Malayalam or Devanagari vowel
+    sign is part of its word ("കൊച്ചിയിൽ" is one word, not four letters). The
+    splitter for searching text (`engine.fts_query`); `tokens` below, the
+    name tokenizer ER's index is built on, still splits at marks — changing
+    it means re-indexing every alias, its own change."""
+    out: list[str] = []
+    buf: list[str] = []
+    for ch in unicodedata.normalize("NFKC", text).casefold():
+        if unicodedata.category(ch)[0] in ("L", "N", "M"):
+            buf.append(ch)
+        elif buf:
+            out.append("".join(buf))
+            buf = []
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
 def tokens(name: str) -> list[str]:
     """Split a name into casefolded tokens, in ANY script.
 

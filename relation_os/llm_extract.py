@@ -112,8 +112,11 @@ Rules:
 - relation: a normalized relationship asserted by the fact (for example
   "spouse" for a marriage date), otherwise null. Use it only when the fact
   truly concerns that relationship; ordinary shared events need null.
-- recurrence: "yearly" on facts that repeat every year (birthday, anniversary,
-  death anniversary) — the date still goes in event_date. Otherwise null.
+- recurrence: how a fact repeats, when the note says it does —
+  "daily"|"weekdays"|"weekly"|"fortnightly"|"monthly"|"yearly" ("every
+  Monday", "rent on the 1st of each month", "meds daily at 9"; a birthday,
+  anniversary or death anniversary is "yearly"). event_date = its FIRST
+  occurrence, copied from the dates listed. Otherwise null.
 - interaction: "met"|"call"|"message"|"video"|"email" ONLY when the note-taker
   personally met, called or messaged that person (put the others present in
   participants); null for anything someone else reported, and for plans.
@@ -257,8 +260,10 @@ class LLMExtractor:
 
     @staticmethod
     def _fact(j: dict, category: str, is_loop: bool = False) -> FactOut:
-        date, time_ = normalize_event(j.get("event_date"), j.get("event_time"))
-        recur = "yearly" if (j.get("recurrence") == "yearly" and date) else None
+        # The time is kept without a day: a routine's (B18 anchors it); any
+        # other undated time is dropped where it is stored (ingest).
+        date, time_ = normalize_event(j.get("event_date"), j.get("event_time"),
+                                      undated_time=True)
         participants = []
         for p in j.get("participants") or []:
             if isinstance(p, str):
@@ -278,9 +283,10 @@ class LLMExtractor:
         if relation is None and category == "fam" and "married" in str(j.get("text", "")).lower():
             relation = "spouse"
         # Raw: normalize_extraction owns the vocabulary and the date rule
-        # (B13) and what counts as a completion (B17).
+        # (B13), what counts as a completion (B17) and how a fact repeats (B18).
         interaction = None if is_loop else j.get("interaction")
         return FactOut(j["person"], j["text"], category, date,
-                       is_loop=is_loop, event_time=time_, recurrence=recur,
+                       is_loop=is_loop, event_time=time_,
+                       recurrence=j.get("recurrence"),
                        participants=participants, relation=relation,
                        interaction=interaction, done=j.get("done"))
