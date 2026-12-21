@@ -6036,3 +6036,75 @@ def test_the_calendar_routes_are_reads_scoped_to_the_caller(tmp_path):
     assert c.get("/v1/agenda?start=soon", headers=h).status_code == 422
     assert c.get(f"/v1/agenda?days={AGENDA_MAX_DAYS + 1}", headers=h).status_code == 422
     assert c.get("/v1/routines?days=0", headers=h).status_code == 422
+
+
+# ---- the calendar in the chat and on the page: /week, /routines, the views.
+# Both clients render the server's labels and counts (no date is computed on
+# the client), and a done tap is the reminder push's own `d:` route.
+
+def _chips(reply):
+    return [b["callback_data"] for row in (getattr(reply, "buttons", None) or [])
+            for b in row]
+
+
+def test_the_bot_week_shows_every_day_and_offers_done_only_where_a_tap_means_it(
+        tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    soon = (dt.date.today() + dt.timedelta(days=2)).isoformat()
+    bot.handle(7, "person: user; loop: water plants !daily", 7)
+    bot.handle(7, f"person: user; loop: send report @{soon}", 7)
+    week = bot.handle(7, "/week", 7)
+    assert week.text.count("📅") == 7                # a header per day
+    assert week.text.count("water plants") == 7      # a daily routine, each day
+    assert week.text.count("send report") == 1 and "🔁 daily" in week.text
+    ids = {f["text"]: f["fact_id"] for f in
+           c.get("/v1/facts", headers={"X-User-Id": "telegram:7"}).json()["facts"]}
+    # the routine's later days carry no chip: a tap settles TODAY's occurrence
+    assert sorted(_chips(week)) == sorted([f"d:{ids['water plants']}",
+                                           f"d:{ids['send report']}"])
+    tap = {"id": "q", "from": {"id": 7}, "data": f"d:{ids['water plants']}"}
+    assert bot.handle_callback(tap).startswith("✅ done — next")
+    again = bot.handle(7, "/week", 7)
+    assert _chips(again) == [f"d:{ids['send report']}"]
+    assert "✅ [me] water plants" in again.text      # today's, ticked off
+
+
+def test_the_bot_routines_show_the_strip_and_a_chip_for_today_alone(
+        tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    assert "no repeating to-dos yet" in bot.handle(7, "/routines", 7)
+    bot.handle(7, "person: user; loop: water plants !daily", 7)
+    r = bot.handle(7, "/routines", 7)
+    fid = int(_chips(r)[0][2:])
+    assert _chips(r) == [f"d:{fid}"]
+    assert "······○" in r.text and "done 0 of 1" in r.text   # told today
+    bot.handle_callback({"id": "q", "from": {"id": 7}, "data": f"d:{fid}"})
+    done = bot.handle(7, "/routines", 7)
+    assert "······✅" in done and "done 1 of 1" in done      # no chip: a str
+    assert bot.handle(8, "/routines", 8).startswith("🔁 no repeating")  # tenant
+
+
+def test_the_bot_week_span_is_clamped_and_junk_is_the_default(tmp_path, monkeypatch):
+    from relation_os import telegram_bot as tb
+    assert tb.WEEK_MAX_DAYS == AGENDA_MAX_DAYS       # the server's ceiling
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    assert "nothing on your calendar" in bot.handle(7, "/week", 7)
+    bot.handle(7, "person: user; loop: water plants !daily", 7)
+    assert bot.handle(7, "/week 999", 7).text.count("📅") == AGENDA_MAX_DAYS
+    assert bot.handle(7, "/week 2", 7).text.count("📅") == 2
+    assert bot.handle(7, "/week soon", 7).text.count("📅") == tb.WEEK_DAYS
+    assert "/week" in tb._HELP_TEXT and "/routines" in tb._HELP_TEXT
+
+
+def test_the_page_reads_the_week_and_the_routines():
+    from relation_os import miniapp
+    js = (miniapp.STATIC_DIR / "app.js").read_text()
+    assert '"/agenda?days=7"' in js and '"/routines"' in js
+    assert "week, routines" in js                    # both are views
+    # a done is the one loop route, offered on a one-shot or today's occurrence
+    assert "/loops/${factId}/resolve" in js and "o.date === r.start" in js
+    assert 'go("week")' in js and 'go("routines")' in js   # reached from Today
+    assert ".strip" in (miniapp.STATIC_DIR / "app.css").read_text()

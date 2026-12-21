@@ -27,6 +27,8 @@ Usage in chat:
   /forget <fact_id>       -> retract a fact
   /delete-edge <edge_id>  -> retract an edge
   /briefings              -> what's coming up (pure read; never consumes a push)
+  /week [days]            -> every occurrence day by day (GET /agenda)
+  /routines               -> repeating to-dos, done/missed per day (GET /routines)
   /export                 -> full tenant graph as a JSON document
   /import                 -> how to send a contact file or an export to restore
   /clear                  -> erase the whole graph (warns + confirms; no undo)
@@ -112,6 +114,17 @@ def _poll_wait(failures: int, exc: BaseException | None = None) -> float | None:
 # not the safety limit.
 ENTITIES_PAGE = 50
 
+# The week view's default span and ceiling. The ceiling is the server's
+# (engine.AGENDA_MAX_DAYS — the bot never imports the engine; pinned equal by
+# test): a larger ask is clamped here rather than refused there.
+WEEK_DAYS = 7
+WEEK_MAX_DAYS = 31
+# A day of a routine's history strip, by the server's `state` (None = the
+# routine does not occur that day).
+ROUTINE_CELLS = {"done": "✅", "missed": "✗", "moved": "↷", "open": "○", None: "·"}
+# Done chips one /week reply offers — a glanceable reply, not a form.
+WEEK_CHIPS = 8
+
 _HELP_TEXT = (
     "relationOs bot\n"
     "\n"
@@ -169,6 +182,10 @@ _HELP_TEXT = (
     "/forget <fact_id> - retract a fact I got wrong\n"
     "/delete-edge <edge_id> - retract a wrong relationship\n"
     "/briefings - what's coming up in the next few days\n"
+    "/week [days] - your calendar, day by day: plans, birthdays, routines "
+    "(/week 14 for two weeks)\n"
+    "/routines - your repeating to-dos over the last week: what you did, "
+    "what you missed\n"
     "/export - send my whole graph back to you as a JSON file\n"
     "/import - how to import contacts, or restore a whole graph from /export\n"
     "/clear - erase everything I remember about you (asks first; no undo)\n"
@@ -349,6 +366,22 @@ def describe(d: dict) -> str:
     kind = "" if d.get("kind") == "person" else d.get("kind", "")
     bits = [b for b in (kind, d.get("hint")) if b]
     return d.get("name", "?") + (f" ({', '.join(bits)})" if bits else "")
+
+
+def _week_days(arg: str) -> int:
+    """`/week 14` = two weeks. Junk reads as the default (a listing is a read,
+    like _page_arg); a span past the server's ceiling is clamped to it."""
+    arg = arg.strip()
+    if arg.isdigit() and int(arg) > 0:
+        return min(int(arg), WEEK_MAX_DAYS)
+    return WEEK_DAYS
+
+
+def _done_chip(fact_id: int, text: str) -> dict:
+    """The reminder push's own `d:` callback: every loop closes by one route.
+    For a routine it settles the occurrence nearest today — so the chip is
+    offered only on a one-shot or on today's occurrence."""
+    return {"text": f"✅ {text}"[:40], "callback_data": f"d:{fact_id}"}
 
 
 def _next_time(resolved: dict) -> str:
@@ -1098,6 +1131,54 @@ class Bot:
                           + f["text"] + event_suffix(f) + f"  ({when})"))
         return "\n".join(lines)
 
+    @staticmethod
+    def _render_week(r: dict) -> str | Reply:
+        """GET /agenda as the chat's calendar: a header per day (the server's
+        label and distance — the bot computes no date), one line per
+        occurrence. An open to-do the user can finish NOW — a one-shot, or a
+        routine's occurrence today — carries the `d:` done chip; a routine's
+        later day does not (the tap settles the occurrence nearest today)."""
+        if not r["items"]:
+            return ("📅 nothing on your calendar for those days — tell me a "
+                    "plan, a birthday or a routine and it lands here")
+        lines, rows, day = [], [], None
+        for o in r["items"]:
+            if o["date"] != day:
+                day = o["date"]
+                lines.append(("\n" if lines else "") + f"📅 {o['label']} — {o['when']}")
+            mark = ("✅ " if o["done"] else "☐ ") if o["is_loop"] else "• "
+            lines.append(mark + (f"{o['time']} " if o["time"] else "")
+                         + f"[{o['entity']}] {o['text']}"
+                         + (f"  🔁 {o['repeat']}" if o["repeat"] else ""))
+            if (o["is_loop"] and not o["done"] and len(rows) < WEEK_CHIPS
+                    and (not o["recurrence"] or o["date"] == r["start"])):
+                rows.append([_done_chip(o["fact_id"], o["text"])])
+        return Reply("\n".join(lines), rows) if rows else "\n".join(lines)
+
+    @staticmethod
+    def _render_routines(r: dict) -> str | Reply:
+        """GET /routines: each repeating to-do with its strip (oldest day
+        first, ending today), done-of-due counted by the server, and when it
+        last and next falls. Today's open occurrence carries the done chip."""
+        if not r["routines"]:
+            return ("🔁 no repeating to-dos yet — say 'remind me to take my "
+                    "meds every day at 9'")
+        lines, rows = [], []
+        for x in r["routines"]:
+            strip = "".join(ROUTINE_CELLS.get(c["state"], "·") for c in x["days"])
+            head = (f"🔁 {x['time'] + ' ' if x['time'] else ''}{x['text']} "
+                    f"({x['repeat']})")
+            tail = []
+            if x["due"]:
+                tail.append(f"done {x['done']} of {x['due']}")
+            if x["next"]:
+                tail.append(f"next {x['next']['label']} ({x['next']['when']})")
+            lines.append(f"{head}\n{strip}  " + " · ".join(tail))
+            if x["days"] and x["days"][-1]["state"] == "open":
+                rows.append([_done_chip(x["fact_id"], x["text"] + " — today")])
+        lines.append("✅ done · ✗ missed · ↷ moved · ○ today · oldest day first")
+        return Reply("\n\n".join(lines), rows) if rows else "\n\n".join(lines)
+
     @classmethod
     def _render_due(cls, entity: dict) -> Reply:
         """One push, by why it was made: a dated briefing or a keep-in-touch
@@ -1334,6 +1415,14 @@ class Bot:
                 return Reply("\n\n".join(self._due_text(p) for p in r["due"]),
                              [_touch_row(p["entity_id"], p["entity"])
                               for p in r["due"]])
+            if text.startswith("/week"):
+                return self._render_week(
+                    _http("GET", f"{self.api}/agenda?"
+                          + urllib.parse.urlencode({"days": _week_days(text[5:])}),
+                          headers=th))
+            if text.startswith("/routines"):
+                return self._render_routines(
+                    _http("GET", f"{self.api}/routines", headers=th))
             if text.startswith("/export"):
                 dump = _http("GET", f"{self.api}/export", headers=th)
                 blob = json.dumps(dump, indent=2, sort_keys=True).encode()
