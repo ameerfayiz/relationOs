@@ -386,8 +386,24 @@ wrong_person and leave retract_fact_ids EMPTY:
 `name` = who the facts are wrongly filed under. Otherwise wrong_person is null.
 A corrected fact VALUE ("she works at Zoho, not Infosys") is NOT wrong_person.
 
+restated: when the user gives only the new value ("april actually, not
+march", "no, Kochi"), the corrected claim as one complete sentence — the fact
+it replaces, with the user's new value (e.g. "Priya is moving to Berlin in
+April for a job at SAP"). null when the user's words state the claim in full,
+or assert nothing new.
+
 Respond with ONLY this JSON, no markdown, no commentary:
-{{"retract_fact_ids":[1,2],"wrong_person":null}}"""
+{{"retract_fact_ids":[1,2],"wrong_person":null,"restated":null}}"""
+
+
+# The answer carries a restated sentence beside the ids (~30 tokens).
+RESTATE_MAX_TOKENS = 300
+
+
+def _asserts(ext: Extraction) -> bool:
+    """Does an extraction say anything the graph would store?"""
+    return bool(ext.facts or ext.edges or ext.gifts or ext.contacts
+                or ext.aliases)
 
 
 class LLMCorrector:
@@ -429,14 +445,14 @@ class LLMCorrector:
         deterministic cosine method on the already-prepared note — and to the
         deterministic reattribution patterns, so "that was another Sahal" still
         works when the model misbehaves."""
-        from .llm import clean_json
+        from .llm import ProviderError, clean_json
         context, before, prepared = ctx
         prepared = prepared or self.eng.prepare_note(text)   # outside the lock
-        reattribute = None
+        reattribute = restated = None
         try:
             j = json.loads(clean_json(self.client.complete(
                 PROMPT.format(context=context or "(nothing stored yet)", text=text),
-                max_tokens=200, json_mode=True)))
+                max_tokens=RESTATE_MAX_TOKENS, json_mode=True)))
             ids = [int(i) for i in j.get("retract_fact_ids", [])]
             wp = j.get("wrong_person")
             if isinstance(wp, dict) and wp.get("name"):
@@ -445,7 +461,12 @@ class LLMCorrector:
                     "target_name": (str(wp["moved_to"])
                                     if wp.get("moved_to") else None),
                     "other": bool(wp.get("other"))}
+            restated = j.get("restated")
             use_llm = True
+        except ProviderError:
+            # the provider gave no answer at all: the one boundary (503,
+            # nothing written, retried with the same key) — never a guess
+            raise
         except Exception:                                          # noqa: BLE001
             ids, use_llm = [], False
         if reattribute is None:
@@ -454,6 +475,16 @@ class LLMCorrector:
             # must not turn "another Sahal" into a lost correction. Tentative
             # either way — phase_c falls through when it doesn't resolve.
             reattribute = detect_reattribution(text)
+        if (reattribute is None and isinstance(restated, str)
+                and restated.strip() and not _asserts(prepared.extraction)):
+            # An elliptical correction ("april actually, not march") asserts
+            # nothing on its own — its subject is the fact it corrects, which
+            # only the graph holds — so the retraction used to land with
+            # nothing in its place. The call that saw both restated it; the
+            # one extractor reads that, outside the lock, and the note keeps
+            # the user's words (provenance, vector, date licensing).
+            prepared = self.eng.prepare_note(text, prepared.ts,
+                                             extract_from=restated.strip())
         return CorrectionPlan(before=before, prepared=prepared,
                               retract_ids=ids, use_llm=use_llm,
                               reattribute=reattribute)

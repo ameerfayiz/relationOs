@@ -991,7 +991,8 @@ def _drop_blank_names(ext: Extraction) -> None:
                  if not (_blank(f.person) or _blank(f.text))]
     for f in ext.facts:
         f.participants = [p for p in f.participants if not _blank(p.person)]
-    ext.edges = [e for e in ext.edges if not (_blank(e.a) or _blank(e.b))]
+    ext.edges = [e for e in ext.edges
+                 if not (_blank(e.a) or _blank(e.b) or _blank(e.relation))]
     ext.contacts = [c for c in ext.contacts
                     if not (_blank(c.person) or _blank(c.value))]
     ext.gifts = [g for g in ext.gifts

@@ -274,4 +274,7 @@ def test_a_question_embeds_and_ranks_outside_the_lock(tmp_path, monkeypatch):
     for q in ("what does Arjun do?", "how do you know?", "what do I like?",
               "anything about chess"):
         assert c.get("/v1/answer", params={"q": q}, headers=h).status_code == 200
-    assert len(ranked) == 4 and ranked[0] == 2 and ranked[2] == 1  # mine: SELF's
+    # every question ranks the tenant's vectors; a self-anchored one ("what
+    # do I like?", and the follow-up that inherits it) SELF's too — from one
+    # embedding, all of it off the lock
+    assert ranked == [2, 2, 2, 1, 2, 1]

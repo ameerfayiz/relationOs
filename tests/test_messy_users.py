@@ -4338,3 +4338,443 @@ def test_calibrate_reads_a_real_deployment_and_touches_nothing(tmp_path,
     calibrate.main(["--config", str(cfg)])
     assert "no database" in capsys.readouterr().out
     assert not (tmp_path / "nope.db").exists()
+
+
+# ============ the life dumper: one rambling message, a life filed everywhere ===
+# Live finding (evals/live_eval.py, Gemini): a second brain is told the user's
+# life in unstructured dumps, and a good extraction files each memory on what
+# it is ABOUT — the root canal on the dentist, the drill with Rahul, the $20
+# on Tom. Then every first-person question ("when is MY root canal?", "who
+# owes ME money?") narrowed its context to the note-taker's own node and
+# answered "I don't have anything about a root canal". And a fact reached by
+# content ("our plumber is Klaus") came without the number stored beside it.
+# The extractions below are the model's own output, replayed.
+
+from relation_os.answer import Synthesizer  # noqa: E402
+
+_DUMP = ("ugh long day. dentist said i need a root canal, booked it for the "
+         "14th at 4pm. also priya is moving to berlin in march for her new job "
+         "at SAP!! and i lent my drill to rahul next door, need it back")
+
+
+def _next_dom(e, day):
+    d = e.today_date()
+    while d.day != day:
+        d += dt.timedelta(days=1)
+    return d.isoformat()
+
+
+def _replay(e, ext, text):
+    """Ingest the model's own output for `text`, then hand the engine back
+    to the grammar for the notes that follow."""
+    from relation_os.extract import RuleExtractor
+    try:
+        return _thing_note(e, ext, text)
+    finally:
+        e.extractor = RuleExtractor()
+
+
+def _dump(e):
+    return _replay(e, Extraction(
+        entities=[EntityOut("dentist"), EntityOut("Priya"),
+                  EntityOut("SAP", "org"), EntityOut("Berlin", "place"),
+                  EntityOut("Rahul"), EntityOut("drill", "thing")],
+        facts=[FactOut("i", "long day", "evt"),
+               FactOut("dentist", "said I need a root canal, booked it for "
+                       "the 14th at 4pm", "hea", _next_dom(e, 14),
+                       event_time="16:00"),
+               FactOut("Priya", "moving to berlin in march for her new job",
+                       "wrk"),
+               FactOut("drill", "lent to rahul next door", "evt"),
+               FactOut("Rahul", "get drill back", "evt", is_loop=True)],
+        edges=[EdgeOut("Priya", "works_at", "SAP"),
+               EdgeOut("Priya", "located_in", "Berlin"),
+               EdgeOut("user", "owns", "drill")]), _DUMP)
+
+
+def test_a_rambling_dump_files_each_memory_on_what_it_is_about():
+    e = make_engine("7")
+    _dump(e)
+    assert _kinds(e) == {"dentist": "person", "Priya": "person", "SAP": "org",
+                         "Berlin": "place", "Rahul": "person", "drill": "thing"}
+    assert {("Priya", "works_at", "SAP"), ("Priya", "located_in", "Berlin"),
+            ("me", "owns", "drill")} <= set(_edges_named(e))
+    rc = [f for f in e.active_facts(_pid(e, "dentist")) if "root canal" in f["text"]]
+    assert [(f["event_date"], f["event_time"]) for f in rc] == [
+        (_next_dom(e, 14), "16:00")]
+    assert [f["text"] for f in e.active_facts(_pid(e, "Rahul")) if f["is_loop"]
+            ] == ["get drill back"]
+    assert [f["text"] for f in e.active_facts(e.self_id)] == ["long day"]
+
+
+def test_a_first_person_question_reaches_the_life_filed_on_others():
+    """SELF's own facts lead a first-person question, and the life filed on
+    other nodes is reached through the same "also relevant" net as any
+    anchor's — it used to be cut off entirely."""
+    e = make_engine("7")
+    _dump(e)
+    e.ingest("person: Tom; evt: owes me $20 for the pizza")
+    s = Synthesizer(e, None)
+    for q, want in (("when is my root canal?", "root canal"),
+                    ("who has my drill?", "lent to rahul"),
+                    ("who owes me money?", "owes me $20")):
+        ctx = s.prepare(q).context
+        assert want in ctx, (q, ctx)
+    first = s.prepare("when is my root canal?").context.splitlines()[0]
+    assert "[me]" in first and "long day" in first       # SELF still leads
+    root = next(line for line in s.prepare("when is my root canal?")
+                .context.splitlines() if "root canal" in line)
+    assert f"@{_next_dom(e, 14)} 16:00" in root           # the date rides along
+
+
+def test_a_fact_found_by_content_brings_its_contacts():
+    """The plumber is found by what the user said about him; his number is
+    a C line beside it — two at most per person, newest first, one seek on
+    contact_entity each."""
+    e = make_engine("7")
+    _replay(e, Extraction(
+        entities=[EntityOut("Klaus")],
+        facts=[FactOut("Klaus", "our plumber, fixed the boiler last month",
+                       "wrk")],
+        contacts=[ContactOut("Klaus", "phone", "+49 151 2345678")]),
+        "our plumber is Klaus, number +49 151 2345678, he fixed the boiler")
+    s = Synthesizer(e, None)
+    for q in ("what's the plumber's number?", "what's my plumber's number?"):
+        assert "C [Klaus] phone +49 151 2345678" in s.prepare(q).context, q
+    for n in ("111", "222", "333"):
+        e.ingest(f"person: Klaus; contact: phone +49151000{n}")
+    ctx = s.prepare("what's the plumber's number?").context
+    assert [ln for ln in ctx.splitlines() if ln.startswith("C ")] == [
+        "C [Klaus] phone +49151000333", "C [Klaus] phone +49151000222"]
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    s.prepare("what's the plumber's number?")
+    e.con.set_trace_callback(None)
+    sql = next(t for t in traced if t.lstrip().startswith("SELECT channel"))
+    plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+    assert "contact_entity" in plan, plan
+
+
+def test_a_first_person_question_through_the_server_sees_the_whole_life(
+        tmp_path, monkeypatch):
+    """The served path ranks SELF's vectors and the tenant's from one
+    embedding off the lock (`rank`), and the prompt the model gets holds
+    the answer it used to be denied."""
+    c, model = _lister(tmp_path, monkeypatch, {
+        "who owes me money?": '{"kind":"question","person":null,"list":null}'})
+    for t in ("person: me; int: plays chess",
+              "person: Tom; evt: owes me $20 for the pizza"):
+        c.post("/v1/notes", json={"text": t}, headers=_H7)
+    body, prompt = _ask(c, model, "who owes me money?")
+    assert body["scope"]["entities"] == []
+    assert "owes me $20" in prompt and "plays chess" in prompt
+
+
+
+# ============ the self-corrector: "april actually, not march" =================
+# Live finding: a correction in chat gives only the NEW value. Read alone,
+# "oops, priya moves in april actually, not march" has no subject matter —
+# the model extracted nothing from it, twice out of twice — so the corrector
+# retracted the March move and stored no April one: the user corrected a
+# date and lost the whole fact. The target-selection call already sees the
+# stored fact beside the correction; it now restates the corrected claim
+# (`restated`), and the extractor reads that sentence.
+
+class _ByText:
+    """An extractor double: the model's own answer per text it reads,
+    nothing for anything else — and it records what it was asked."""
+
+    def __init__(self, answers):
+        self.answers, self.read = answers, []
+
+    def extract(self, transcript, note_ts, tz=None):
+        self.read.append(transcript)
+        return copy.deepcopy(self.answers.get(transcript, Extraction()))
+
+
+class _Corrects:
+    """The target-selection model: a canned JSON answer, prompts recorded."""
+
+    def __init__(self, answer):
+        self.answer, self.prompts = answer, []
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+        self.prompts.append(prompt)
+        return self.answer
+
+
+def _in_months(e, n):
+    """The 15th of the month `n` months after today, and that month's name."""
+    d = e.today_date().replace(day=15)
+    for _ in range(n):
+        d = (d.replace(day=28) + dt.timedelta(days=4)).replace(day=15)
+    return d.isoformat(), d.strftime("%B").lower()
+
+
+def _moving(e, month, iso):
+    return Extraction(
+        entities=[EntityOut("priya"), EntityOut("berlin", "place"),
+                  EntityOut("SAP", "org")],
+        facts=[FactOut("priya", f"moving to berlin in {month} for a job at SAP",
+                       "wrk", iso)],
+        edges=[EdgeOut("priya", "located_in", "berlin"),
+               EdgeOut("priya", "works_at", "SAP")])
+
+
+def _corrector(e, answer):
+    from relation_os.correct import LLMCorrector
+    model = _Corrects(answer)
+    return LLMCorrector(e, model, Synthesizer(e, None)), model
+
+
+def test_an_elliptical_correction_keeps_the_fact_with_the_new_value():
+    e = make_engine("7")
+    old_iso, old_m = _in_months(e, 2)
+    new_iso, new_m = _in_months(e, 3)
+    said = f"priya is moving to berlin in {old_m} for a job at SAP"
+    fix = f"oops, priya moves in {new_m} actually, not {old_m}"
+    restated = f"Priya is moving to Berlin in {new_m.title()} for a job at SAP"
+    e.extractor = _ByText({said: _moving(e, old_m, old_iso),
+                           restated: _moving(e, new_m, new_iso)})
+    e.ingest(said)
+    old = e.con.execute("SELECT id FROM fact").fetchone()[0]
+    corr, model = _corrector(e, json.dumps(
+        {"retract_fact_ids": [old], "wrong_person": None, "restated": restated}))
+    res = corr.apply(fix)
+    assert '"restated":null' in model.prompts[0].replace(" ", "")
+    assert e.extractor.read == [said, fix, restated]
+    assert res.retracted_facts == [old] and len(res.new_facts) == 1
+    new = e.con.execute("SELECT * FROM fact WHERE id=?",
+                        (res.new_facts[0],)).fetchone()
+    assert (new["status"], new["event_date"]) == ("active", new_iso)
+    assert e.con.execute("SELECT status FROM fact WHERE id=?",
+                         (old,)).fetchone()[0] == "stale"
+    assert new["supersedes_fact_id"] == old           # append-only history
+    assert e.con.execute("SELECT raw_transcript FROM note WHERE id=?",
+                         (new["source_note_id"],)).fetchone()[0] == fix
+    assert len(_names(e)) == 3                    # priya, berlin, SAP: no dupes
+
+
+def test_a_restated_date_the_user_never_said_is_not_stored():
+    """The restatement is model text: the boundary licenses dates against
+    the user's own words, so a date only the model wrote is dropped — the
+    fact stands without it (B5: never a guessed date in an append-only
+    graph)."""
+    e = make_engine("7")
+    iso, month = _in_months(e, 2)
+    said = f"priya is moving to pune in {month}"
+    fix = "no, it's kochi not pune"
+    restated = f"Priya is moving to Kochi in {month.title()}"
+    e.extractor = _ByText({
+        said: Extraction(entities=[EntityOut("priya")],
+                         facts=[FactOut("priya", f"moving to pune in {month}",
+                                        "evt", iso)]),
+        restated: Extraction(entities=[EntityOut("priya")],
+                             facts=[FactOut("priya", f"moving to kochi in {month}",
+                                            "evt", iso)])})
+    e.ingest(said)
+    old = e.con.execute("SELECT id FROM fact").fetchone()[0]
+    corr, _ = _corrector(e, json.dumps(
+        {"retract_fact_ids": [old], "wrong_person": None, "restated": restated}))
+    res = corr.apply(fix)
+    new = e.con.execute("SELECT text, event_date FROM fact WHERE id=?",
+                        (res.new_facts[0],)).fetchone()
+    assert tuple(new) == (f"moving to kochi in {month}", None)
+
+
+def test_a_correction_that_says_it_all_is_extracted_once():
+    """The restatement is read only when the user's own words assert
+    nothing — "she works at Zoho now, not Infosys" costs no second call,
+    whatever the model restates."""
+    e = make_engine("7")
+    said, fix = "meera works at infosys", "meera works at zoho now, not infosys"
+    e.extractor = _ByText({
+        said: Extraction(entities=[EntityOut("meera")],
+                         edges=[EdgeOut("meera", "works_at", "infosys")]),
+        fix: Extraction(entities=[EntityOut("meera")],
+                        edges=[EdgeOut("meera", "works_at", "zoho")])})
+    e.ingest(said)
+    corr, _ = _corrector(e, json.dumps(
+        {"retract_fact_ids": [], "wrong_person": None,
+         "restated": "Meera works at Zoho"}))
+    corr.apply(fix)
+    assert e.extractor.read == [said, fix]
+    assert ("meera", "works_at", "zoho") in _edges_named(e)
+    assert ("meera", "works_at", "infosys") not in _edges_named(e)
+
+
+def test_a_wrong_person_correction_restates_nothing():
+    """"That was another Sahal" moves facts and ingests nothing — a stray
+    restatement must not slip a fact in through the back door."""
+    e = make_engine("7")
+    e.ingest("person: Sahal; wrk: photographer")
+    corr, _ = _corrector(e, json.dumps(
+        {"retract_fact_ids": [], "restated": "Sahal is a different person",
+         "wrong_person": {"name": "Sahal", "moved_to": None, "other": False}}))
+    e.extractor = _ByText({})
+    res = corr.apply("that was another Sahal")
+    assert res.reattributed and "Sahal is a different person" not in e.extractor.read
+
+
+def test_the_served_correction_restates_outside_the_lock(tmp_path, monkeypatch):
+    """Through /v1/message: the classifier says correction, the corrector
+    restates, and the second extraction runs with the lock released."""
+    import relation_os.config as cfg_mod
+    import relation_os.llm as llm_mod
+    from relation_os.config import LLMConfig
+    holder: dict = {}
+    by_text = _ByText({})
+
+    class _Locked(_ByText):
+        def extract(self, transcript, note_ts, tz=None):
+            assert not holder["lock"].locked(), "extraction under the DB lock"
+            return by_text.extract(transcript, note_ts, tz)
+
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: _Locked({}))
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+        if prompt.startswith("Classify what the user wants"):
+            text = prompt.split('Message: "', 1)[1].split('"\n', 1)[0]
+            return ('{"kind":"correction","person":null,"list":null}'
+                    if "actually" in text else
+                    '{"kind":"note","person":null,"list":null}')
+        if prompt.startswith("The user is CORRECTING"):
+            fid = int(prompt.split("\nF", 1)[1].split(" ", 1)[0])
+            return json.dumps({"retract_fact_ids": [fid], "wrong_person": None,
+                               "restated": "Priya is moving to Berlin in "
+                                           f"{holder['new_m'].title()}"})
+        return "ok"
+    monkeypatch.setattr(llm_mod.LLMClient, "complete", complete)
+    app = create_app(Config(db_path=str(tmp_path / "t.db"), server=ServerConfig(),
+                            llm=LLMConfig(provider="groq", groq_api_key="x")))
+    holder["lock"] = app.state.lock
+    c = TestClient(app)
+    e = make_engine("7")
+    old_iso, old_m = _in_months(e, 2)
+    new_iso, new_m = _in_months(e, 3)
+    holder["new_m"] = new_m
+    said = f"priya is moving to berlin in {old_m}"
+    by_text.answers = {said: _moving(e, old_m, old_iso),
+                       f"Priya is moving to Berlin in {new_m.title()}":
+                           _moving(e, new_m, new_iso)}
+    assert c.post("/v1/message", json={"text": said}, headers=_H7
+                  ).json()["intent"] == "note"
+    r = c.post("/v1/message", json={
+        "text": f"oops, priya moves in {new_m} actually, not {old_m}"},
+        headers=_H7).json()
+    assert r["intent"] == "correction" and len(r["retracted_facts"]) == 1
+    assert [f["event_date"] for f in r["facts"]] == [new_iso]
+
+
+def test_a_null_relation_from_the_model_is_dropped_not_a_crash():
+    """Live (namesakes persona): the model returned an edge with
+    "relation": null and normalize_extraction — the boundary that exists for
+    sloppy output — raised AttributeError, a 500 on the user's note. B12
+    drops it like an edge with a blank end; the rest of the note stands."""
+    ext = Extraction(
+        entities=[EntityOut("Priya Nair"), EntityOut("Priya Sharma")],
+        facts=[FactOut("Priya Nair", "dinner on friday", "evt")],
+        edges=[EdgeOut("Priya Nair", None, "Priya Sharma"),
+               EdgeOut("Priya Nair", "  ", "Priya Sharma"),
+               EdgeOut("Priya Nair", "friend", "user")])
+    out = normalize_extraction(copy.deepcopy(ext), "dinner with priya nair "
+                               "on friday", dt.datetime.now().timestamp(), None)
+    assert [(x.a, x.relation, x.b) for x in out.edges] == [
+        ("Priya Nair", "friend", "user")]
+    e = make_engine("7")
+    _replay(e, ext, "dinner with priya nair on friday")
+    assert _edges_named(e) == [("Priya Nair", "friend", "me")]
+    assert [f["text"] for f in e.active_facts(_pid(e, "Priya Nair"))] == [
+        "dinner on friday"]
+
+
+# ---- the busy model, again: a provider failure is not bad output -------------
+# Live (quota exhausted mid-persona): the corrector's model call got a 429,
+# its "bad output → fall back" `except Exception` swallowed it, and the user
+# was told "corrected" while nothing changed — no retraction, no new fact. The
+# intent classifier had the same handler: a 429 became a rule-grammar guess
+# at what the message meant (invariant 9's misroute). A provider failure
+# goes to the ONE boundary — 503, nothing written, retried with the same key.
+
+def _flaky_model(monkeypatch, fail_on, answers):
+    """LLMClient.complete: raises a 429 the first time a prompt starting
+    with `fail_on` is sent, else answers by prompt prefix."""
+    import relation_os.llm as llm_mod
+    from relation_os.llm import ProviderHTTPError
+    state = {"failed": False}
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+        if prompt.startswith(fail_on) and not state["failed"]:
+            state["failed"] = True
+            raise ProviderHTTPError("https://x", 429, "quota", retry_after=12)
+        for prefix, answer in answers.items():
+            if prompt.startswith(prefix):
+                return answer(prompt) if callable(answer) else answer
+        return "ok"
+    monkeypatch.setattr(llm_mod.LLMClient, "complete", complete)
+    return state
+
+
+def _classify_as(kind):
+    return lambda prompt: json.dumps({"kind": kind, "person": None, "list": None})
+
+
+def _served(tmp_path, monkeypatch):
+    import relation_os.config as cfg_mod
+    from relation_os.config import LLMConfig
+    from relation_os.extract import RuleExtractor
+    monkeypatch.setattr(cfg_mod, "build_extractor", lambda c: RuleExtractor())
+    return TestClient(create_app(Config(
+        db_path=str(tmp_path / "t.db"), server=ServerConfig(),
+        llm=LLMConfig(provider="groq", groq_api_key="x"))),
+        raise_server_exceptions=False)
+
+
+def test_a_correction_on_a_busy_model_is_a_503_then_corrects_on_retry(
+        tmp_path, monkeypatch):
+    fix = "actually priya works at zoho now"
+    state = _flaky_model(monkeypatch, "The user is CORRECTING", {
+        "Classify what the user wants": lambda p: json.dumps(
+            {"kind": "correction" if "actually" in
+             p.split('Message: "', 1)[1].split('"\n', 1)[0] else "note",
+             "person": None, "list": None}),
+        "The user is CORRECTING": lambda p: json.dumps(
+            {"retract_fact_ids": [int(p.split("\nF", 1)[1].split(" ", 1)[0])],
+             "wrong_person": None, "restated": None})})
+    c = _served(tmp_path, monkeypatch)
+    c.post("/v1/message", json={"text": "person: priya; wrk: works at infosys"},
+           headers=_H7)
+    h = {**_H7, "Idempotency-Key": "fix-1"}
+    r = c.post("/v1/message", json={"text": f"person: priya; wrk: {fix}"},
+               headers=h)
+    assert state["failed"] and r.status_code == 503
+    assert r.headers["Retry-After"] == "12"
+    assert _facts(c) == [("works at infosys", "active")]        # nothing written
+    r = c.post("/v1/message", json={"text": f"person: priya; wrk: {fix}"},
+               headers=h)                                      # the same key
+    assert r.status_code == 200 and r.json()["intent"] == "correction"
+    assert sorted(_facts(c)) == [(fix, "active"), ("works at infosys", "stale")]
+
+
+def test_a_busy_classifier_is_a_503_never_a_grammar_guess(tmp_path, monkeypatch):
+    """"who is rashid" classified by the rule grammar while the model was
+    out would have been ingested — a question turned into junk notes."""
+    _flaky_model(monkeypatch, "Classify what the user wants",
+                 {"Classify what the user wants": _classify_as("question")})
+    c = _served(tmp_path, monkeypatch)
+    r = c.post("/v1/message", json={"text": "person: rashid; int: who is he"},
+               headers={**_H7, "Idempotency-Key": "q-1"})
+    assert r.status_code == 503 and _facts(c) == []
+    assert c.get("/v1/entities", headers=_H7).json()["total"] == 0
+
+
+def test_unusable_output_still_falls_back(tmp_path, monkeypatch):
+    """The fallback stays for what it was for: a model that answered, but
+    not with the agreed JSON."""
+    _flaky_model(monkeypatch, "never", {
+        "Classify what the user wants": "not json at all",
+        "The user is CORRECTING": "{broken"})
+    c = _served(tmp_path, monkeypatch)
+    r = c.post("/v1/message", json={"text": "person: priya; wrk: works at infosys"},
+               headers=_H7)
+    assert r.status_code == 200 and r.json()["intent"] == "note"   # rule grammar

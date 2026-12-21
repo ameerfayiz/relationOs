@@ -550,13 +550,17 @@ class Engine:
         return rows[::-1]
 
     def _extract(self, transcript: str, ts: float,
-                 extraction: Extraction | None = None):
+                 extraction: Extraction | None = None,
+                 extract_from: str | None = None):
         """Extract, then funnel through the ONE normalization boundary so every
         extractor and every write path shares the same hygiene guards (B1/B5/B7/
         B11) — the read-path twin of invariant 11's date_anchors. tz is passed to
         the extractor only when set, so 2-arg test-double extractors stay
         compatible; normalize_extraction is pure, so it is safe outside the lock
-        (invariant 16)."""
+        (invariant 16). `extract_from` is what the extractor reads when it is
+        not the user's words (an elliptical correction, restated); the
+        boundary still licenses against the transcript — the user's words —
+        so a model-written sentence never licenses a model-written date."""
         tz = self._tzinfo()
         # An extraction the caller built (a touch, an import) carries dates
         # the engine parsed from structured data: licensed by construction.
@@ -566,9 +570,9 @@ class Engine:
         if extraction is not None:      # built by the engine itself
             ext = extraction
         elif tz is not None:
-            ext = self.extractor.extract(transcript, ts, tz=tz)
+            ext = self.extractor.extract(extract_from or transcript, ts, tz=tz)
         else:
-            ext = self.extractor.extract(transcript, ts)
+            ext = self.extractor.extract(extract_from or transcript, ts)
         return normalize_extraction(ext, transcript, ts, tz,
                                     dates_licensed=licensed)
 
@@ -590,13 +594,16 @@ class Engine:
     # ---------------- ingest ----------------
     def prepare_note(self, transcript: str, ts: float | None = None,
                      extraction: Extraction | None = None,
-                     bindings: dict[str, int] | None = None) -> PreparedNote:
+                     bindings: dict[str, int] | None = None,
+                     extract_from: str | None = None) -> PreparedNote:
         """Extract + embed with NO DB access, so the network work happens OUTSIDE
         the lock (CLAUDE.md invariant). `ingest(prepared=...)` then runs entirely
         under the lock without any network I/O. An `extraction` the engine built
-        itself skips the extractor but not the normalization boundary."""
+        itself skips the extractor but not the normalization boundary;
+        `extract_from` is read instead of the transcript (see `_extract`) —
+        the note, its provenance and its vector stay the user's words."""
         ts = now() if ts is None else ts
-        ext = self._extract(transcript, ts, extraction)
+        ext = self._extract(transcript, ts, extraction, extract_from)
         vecs = [embed.to_blob(v) for v in self.embedder.embed_batch(
             [f.text for f in ext.facts])]
         note_vec = self.embedder.embed(transcript)

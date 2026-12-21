@@ -410,6 +410,8 @@ def probes(run: Run, stage: str, k: int) -> list[dict]:
         ("ask_window", lambda: run.message("Anything coming up next month?", "question")),
         ("ask_list", lambda: run.message("What's still open on my plate?", "question",
                                          listing={"open": True})),
+        ("ask_self", lambda: run.message("When is my next dentist visit?",
+                                         "question")),
         ("small_talk", lambda: run.message("hey, good morning!", "chitchat")),
         ("correction", lambda: run.message(
             f"Actually Neha Kapoor runs {org}, not Bloomline.", "correction",
