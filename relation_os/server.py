@@ -61,7 +61,7 @@ Endpoints (all under /v1):
   PUT  /entities/{id}/cadence    {"every_days": 30|null}  -> keep-in-touch rhythm
   POST /entities/{id}/snooze     {"days": 7}              -> no nudges about them for a while
   GET  /due-briefings                            -> what is due (a pure read)
-  GET  /agenda[?start=YYYY-MM-DD&days=7]         -> every occurrence in the window (week view)
+  GET  /agenda[?start=YYYY-MM-DD&days=7]         -> every occurrence in the window (week view) + prev/next starts
   GET  /routines[?days=7]                        -> each repeating to-do, day by day: done/missed
   POST /due-briefings/claim                      -> what to push now, leased
                                                      (incl. a meeting 30 min before it starts)
@@ -109,7 +109,7 @@ from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
 from .engine import (AGENDA_MAX_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key)
-from .extract import KINDS, ExtractionError, tag_transcript
+from .extract import KINDS, ExtractionError, date_label, tag_transcript
 from .llm import ProviderError
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
@@ -1485,14 +1485,25 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         routine — soonest first (`Engine.agenda`). A pure read."""
         try:
             first = None if start is None else _dt.date.fromisoformat(start)
-        except ValueError:
+            if first is not None:           # the span and both neighbours exist
+                first - _dt.timedelta(days=days), first + _dt.timedelta(days=2 * days)
+        except (ValueError, OverflowError):
             raise HTTPException(422, "start: a date as YYYY-MM-DD") from None
         with lock:
             eng = _require_tenant(caller)
-            first = first or eng.today_date()
+            today = eng.today_date()
+            first = first or today
             items = eng.agenda(days, first)
-        return {"start": first.isoformat(),
-                "end": (first + _dt.timedelta(days=days - 1)).isoformat(),
+        # Browsing is the server's arithmetic (invariant 11): `prev`/`next` are
+        # the starts of the spans either side, `label` names this one, and
+        # `today` says which day a routine's done tap would settle — a client
+        # follows them, never adds days to a date itself.
+        step = _dt.timedelta(days=days)
+        end = first + _dt.timedelta(days=days - 1)
+        return {"start": first.isoformat(), "end": end.isoformat(), "days": days,
+                "today": today.isoformat(),
+                "prev": (first - step).isoformat(), "next": (first + step).isoformat(),
+                "label": f"{date_label(first.isoformat())} – {date_label(end.isoformat())}",
                 "items": items}
 
     @api.get("/routines")
