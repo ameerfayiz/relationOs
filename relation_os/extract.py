@@ -199,11 +199,15 @@ def clean_edge_attrs(raw) -> dict[str, str]:
 # ("A parent B" = A is B's parent; "A works_at B" = A works at org B).
 RELATIONS = {
     "parent": {"father", "mother", "dad", "daddy", "mom", "mum", "mommy", "mummy",
-               "mama", "papa", "appa", "amma", "parent_of"},
+               "mama", "papa", "appa", "amma", "parent_of",
+               # what code-switching users call their parents (never a
+               # word that is also a common given name)
+               "achan", "achchan", "ammi", "abbu", "abba", "pappa", "maa"},
     "child": {"son", "daughter", "child_of", "kid", "kid_of", "son_of", "daughter_of"},
     "spouse": {"wife", "husband", "married_to", "partner", "spouse_of",
                "boyfriend", "girlfriend", "fiance", "fiancee"},
-    "sibling": {"brother", "sister", "sibling_of", "bro", "sis"},
+    "sibling": {"brother", "sister", "sibling_of", "bro", "sis",
+                "chettan", "chechi", "bhaiya", "didi", "akka", "thambi"},
     "friend": {"friend", "friend_of", "buddy", "pal", "bestie", "best_friend"},
     "flatmate": {"roommate", "housemate", "flatmate_of"},
     "colleague": {"coworker", "co_worker", "workmate", "works_with", "colleague_of"},
@@ -424,6 +428,12 @@ _PARTICIPANT = re.compile(
     re.I)
 
 _ISO_DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
+# A month with no day ("2027-03" for "shaadi March mein hai"): the extraction
+# prompt's own rule is "for a month with no day, use day 15" — applied here
+# when a model answers in the month-only shape instead (live, Gemini did, and
+# the whole date was lost).
+_MONTH_ONLY = re.compile(r"\s*(\d{4})-(\d{1,2})\s*")
+MONTH_DAY = 15
 # Anchor on non-digit/non-colon rather than \b: in "T16:00:00" a leading "T" is
 # a word char, so \b would skip "16" and match the "00:00" seconds pair instead.
 _TIME_24H = re.compile(r"(?<![\d:])(\d{1,2}):(\d{2})(?::\d{2})?(?!\d)")
@@ -441,12 +451,16 @@ def normalize_event(date_raw, time_raw=None, undated_time: bool = False,
     A time embedded in the date field ("2026-07-06 16:00") is recovered, not
     discarded. A time without a date names no moment and is dropped — unless
     `undated_time` (an extractor's raw read: "meds daily at 9" names no day,
-    and the boundary's B18 gives the routine one).
+    and the boundary's B18 gives the routine one). A month with no day
+    ("2027-03") is its 15th — the prompt's rule, kept when the shape is not.
     """
     date_s = date_raw if isinstance(date_raw, str) else ""
     time_s = time_raw if isinstance(time_raw, str) else ""
 
     date_out = None
+    mo_only = _MONTH_ONLY.fullmatch(date_s)
+    if mo_only:
+        date_s = f"{mo_only.group(1)}-{mo_only.group(2)}-{MONTH_DAY}"
     m = _ISO_DATE.search(date_s)
     if m:
         y, mo, d = (int(g) for g in m.groups())
@@ -487,7 +501,9 @@ def date_anchors(note_ts: float, tz=None) -> str:
     iso = _dt.date.isoformat
     m = _relative_day_map(today)
     lines = [f"today={iso(today)} ({_WEEKDAYS[today.weekday()]})",
-             f"yesterday={iso(m['yesterday'])}, tomorrow={iso(m['tomorrow'])}"]
+             f"yesterday={iso(m['yesterday'])}, tomorrow={iso(m['tomorrow'])}",
+             f"day before yesterday={iso(m['day before yesterday'])}, "
+             f"day after tomorrow={iso(m['day after tomorrow'])}"]
     for name in _WEEKDAYS:
         nm = name.lower()
         lines.append(f"last {name}={iso(m[f'last {nm}'])}, "
@@ -845,6 +861,9 @@ def _relative_day_map(today: _dt.date) -> dict[str, _dt.date]:
     monday = today - _dt.timedelta(days=today.weekday())
     m = {"today": today, "tonight": today,
          "tomorrow": shift(1), "yesterday": shift(-1),
+         # "parso" / "mattannaal" name these; with no listed value the model,
+         # told never to do date arithmetic, rightly answered null (live)
+         "day after tomorrow": shift(2), "day before yesterday": shift(-2),
          "last week": shift(-7), "next week": shift(7)}
     for i, name in enumerate(_WEEKDAYS):
         nm = name.lower()
@@ -975,8 +994,13 @@ def find_window(text: str, today: _dt.date) -> DateWindow | None:
     one span ("yesterday and today"). None means the when-axis is simply
     absent; it must never guess."""
     tl = (text or "").lower()
-    hits = [w for phrase, w in date_spans(today).items()
-            if re.search(r"\b" + re.escape(phrase) + r"\b", tl)]
+    found = [(m.span(), w) for phrase, w in date_spans(today).items()
+             for m in re.finditer(r"\b" + re.escape(phrase) + r"\b", tl)]
+    # A phrase inside a longer matched one is part of it, not a second time:
+    # "the day after tomorrow" names one day, not tomorrow as well.
+    hits = [w for (a, b), w in found
+            if not any(c <= a and b <= d and (c, d) != (a, b)
+                       for (c, d), _ in found)]
     if not hits:
         return None
     return DateWindow(min(w.start for w in hits), max(w.end for w in hits))
@@ -1038,10 +1062,15 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
               if rx.search(text)}
     licensed = {iso for phrase, iso in _relative_date_map(note_ts, tz).items()
                 if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
+    today = _dt.datetime.fromtimestamp(note_ts, tz).date()
+    # A day word of a language the note mixes in ("kal", "naale") is the
+    # user's word as much as "tomorrow" — the prompt maps it to the same
+    # listed day, so it licenses that day (both, for a word naming two).
+    licensed |= {(today + _dt.timedelta(days=n)).isoformat()
+                 for w in set(_words(text)) for n in _DAY_WORDS.get(w, ())}
     # "in 3 hours" said at 22:00 names tomorrow.
     licensed |= {d for phrase, (d, _) in _relative_time_map(note_ts, tz).items()
                  if re.search(r"\b" + re.escape(phrase) + r"\b", text)}
-    today = _dt.datetime.fromtimestamp(note_ts, tz).date()
     days = _relative_day_map(today)
     for name in _WEEKDAYS:
         # A bare "Friday" is one of the two readings the prompt lists ("this
@@ -1104,6 +1133,28 @@ def _in_phase(rule: str, anchor_iso: str, licensed: set) -> bool:
                for d in map(_dt.date.fromisoformat, licensed))
 
 
+# Day words of the languages a note mixes in — the ones the extraction prompt
+# tells the model to map onto the listed dates (Hindi/Urdu, Malayalam, Tamil;
+# transliterated and in their own script): word -> every day offset it can
+# name. "kal" is yesterday OR tomorrow (the verb's tense decides, the model
+# reads it); licensing accepts both, as a bare weekday licenses both its
+# readings. Without these a correct "kal Disha ka birthday hai" lost its
+# date: only English phrases licensed one. A vocabulary — a language is a row.
+_DAY_WORDS: dict[str, tuple[int, ...]] = {
+    "aaj": (0,), "kal": (-1, 1), "parso": (-2, 2), "parson": (-2, 2),
+    "आज": (0,), "कल": (-1, 1), "परसों": (-2, 2),
+    "innu": (0,), "naale": (1,), "nale": (1,), "innale": (-1,),
+    "mattannal": (2,), "mattannaal": (2,),
+    "ഇന്ന്": (0,), "നാളെ": (1,), "ഇന്നലെ": (-1,), "മറ്റന്നാൾ": (2,),
+    "indru": (0,), "naalai": (1,), "nethu": (-1,), "netru": (-1,),
+}
+
+
+def _words(text: str) -> list[str]:
+    from .er import words          # the any-script splitter (vowel signs kept)
+    return words(text)
+
+
 _BARE_WEEKDAY = {d.lower(): re.compile(
     r"(?<!last )(?<!this )(?<!next )\b%s\b" % d.lower()) for d in _WEEKDAYS}
 
@@ -1113,6 +1164,14 @@ _CLOCK = re.compile(
     r"\b\d{1,2}(?::\d{2})?\s*[ap]\.?m\b|\b\d{1,2}:\d{2}\b"
     r"|\b(?:noon|midnight|o'?clock|morning|afternoon|evening|night|tonight"
     r"|lunch(?:time)?|dinner(?:time)?|breakfast)\b", re.I)
+# The same evidence in the languages _DAY_WORDS covers: an o'clock word
+# ("5 baje", "10 manikku") or a part of the day. Matched as whole words.
+_CLOCK_WORDS = frozenset({
+    "baje", "bje", "बजे", "subah", "shaam", "raat", "dopahar",
+    "सुबह", "शाम", "रात", "दोपहर",
+    "manikku", "മണിക്ക്", "raavile", "ravile", "vaikunneram", "vaikittu",
+    "uchakku", "rathri", "raathri", "രാവിലെ", "വൈകുന്നേരം", "രാത്രി",
+    "kaalai", "maalai", "iravu"})
 
 
 def _license_future_times(ext: "Extraction", transcript: str, note_ts: float,
@@ -1121,7 +1180,7 @@ def _license_future_times(ext: "Extraction", transcript: str, note_ts: float,
     for is dropped (the date stays). A timed loop is a reminder that fires at
     that minute — an invented "17:00" is a push at the wrong time."""
     text = (transcript or "").lower()
-    if _CLOCK.search(text):
+    if _CLOCK.search(text) or not _CLOCK_WORDS.isdisjoint(_words(text)):
         return
     now = _dt.datetime.fromtimestamp(note_ts, tz)
     now_key = (now.date().isoformat(), f"{now:%H:%M}")

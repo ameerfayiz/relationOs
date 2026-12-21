@@ -1222,6 +1222,45 @@ def rememberer(u: User):
              any("bruno" in n["snippet"].lower() for n in hits), r.text[:200])
 
 
+@persona(227, "Asia/Kolkata")
+def code_switch_planner(u: User):
+    """Plans and family said in Hinglish and Manglish: future day words
+    ("kal", "parso", "naale") and their clocks ("10 baje", "5 manikku") must
+    keep the day the model read — the boundary licensed English phrases only —
+    and a parent called Achan or Ammi is the user's own parent."""
+    def fact(word):
+        fs = [f for f in u.sql(
+            "SELECT * FROM fact WHERE tenant_id=:tid AND status='active'")
+            if word in f["text"].lower()]
+        return fs[0] if fs else None
+    u.note("kal subah 10 baje Disha ke saath meeting hai")
+    f = fact("meeting") or fact("disha")
+    u.expect("date", "'kal ... meeting hai' = tomorrow at 10:00",
+             bool(f and (f["event_date"], f["event_time"]) == (u.days(1), "10:00")),
+             f and u.show([f]))
+    u.note("parso Riya ka birthday hai, gift lena hai")
+    f = fact("birthday")
+    u.expect("date", "'parso' birthday = the day after tomorrow, yearly",
+             bool(f and f["event_date"] and f["event_date"][5:] == u.days(2)[5:]
+                  and f["recurrence"] == "yearly"), f and u.show([f]))
+    u.note("naale vaikunneram 5 manikku Achante doctor appointment und")
+    f = fact("doctor") or fact("appointment")
+    u.expect("time", "'naale ... 5 manikku' = tomorrow at 17:00",
+             bool(f and (f["event_date"], f["event_time"]) == (u.days(1), "17:00")),
+             f and u.show([f]))
+    u.expect("edge", "Achan is the user's parent", u.has_edge("Achan", "parent", "me"),
+             u.edges())
+    u.note("Ammi ki dawai har roz raat 9 baje yaad dilana")
+    f = fact("dawai") or fact("medicine") or fact("ammi")
+    u.expect("time", "'har roz raat 9 baje' = daily at 21:00",
+             bool(f and (f["recurrence"], f["event_time"]) == ("daily", "21:00")),
+             f and u.show([f]))
+    u.expect("edge", "Ammi is the user's parent", u.has_edge("Ammi", "parent", "me"),
+             u.edges())
+    u.no_junk("code-switch planner")
+    u.ask("kal kya hai?", all_of=[("disha",)])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)
