@@ -2,7 +2,8 @@
 
 Working, tested implementation of the design doc's pipeline. Pure Python
 (core dependencies: `jellyfish`, `PyYAML`), single SQLite file. This is the
-engine you port to Kotlin for the Android/Wear app — every module maps 1:1.
+engine AND the server: the Telegram bot, the Mini App and the coming phone
+(Flutter) and Wear OS (Kotlin) apps are all clients of its `/v1` API.
 It installs as one package, `relation-os`, and deploys as one Docker image.
 
 ## Why not a RAG agent?
@@ -296,13 +297,18 @@ Installing `relation-os` (no extra) gives a client everything it needs.
 Everything else — schema, ER math, thresholds, RRF, ranking, merge,
 loop resolution, slice format — is the production algorithm, not a mock.
 
-## Kotlin port map
+## Apps: clients, not ports
 
-- `db.py` → Room/SQLDelight + FTS5 (bundled SQLite), vec blobs as ByteArray
-- `er.py` → same math; JW + Metaphone are ~80 lines of Kotlin or Apache Commons Text
-- `engine.py` → plain Kotlin class, WorkManager job for async ingest
-- `extract` → MediaPipe LLM Inference API (Gemma), JSON-schema constrained
-- `embed` → MediaPipe text embedder / LiteRT model
+The engine is not ported to the device. The graph, the model calls and every
+decision stay on this server; apps render its answers.
+
+- **Phone (Flutter)** — a thin `/v1` client like the Mini App: it computes no
+  date and guesses no intent, sends one `Idempotency-Key` per action, and queues
+  a note taken offline to send (exactly once) when the network returns.
+- **Wear OS (Kotlin, Compose for Wear)** — capture and glance only; talks to
+  the phone over the Wearable Data Layer, never to the server directly.
+- **Server work still to do** — app sign-in as a new identity provider, linking
+  it to an existing Telegram account, and push delivery to devices (FCM).
 
 ## Non-obvious behaviors the tests pin down
 

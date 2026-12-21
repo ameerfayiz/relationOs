@@ -302,8 +302,9 @@ current behavior exactly.
 
 - **Read-connection pool / per-tenant DB files.** After Phase 1 the lock only
   guards millisecond SQLite operations; revisit only if a hosted deployment
-  exceeds roughly 20 concurrent active users. The real multi-user product is
-  the Kotlin port.
+  exceeds roughly 20 concurrent active users. (Superseded: the multi-user
+  product is this hosted server, with the phone and Wear OS apps as `/v1`
+  clients — see CLAUDE.md Roadmap v2, not an on-device port.)
 - **Per-tenant custom ontology.** See 4.2 — Kotlin-product scope.
 - **Security & compliance items** (auth model, upload caps, rate limiting,
   GDPR/erasure/export-as-right, PII in logs) — excluded from this plan by
