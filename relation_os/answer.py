@@ -617,7 +617,7 @@ class Synthesizer:
         when it carries a word of the question that no fact line above does
         (`_novel`): a note the facts already answer for costs nothing, one
         holding the detail the extractor dropped ("drives a blue Tesla") is
-        the fallback. ~35 tokens a line."""
+        the fallback. ~45 tokens a line."""
         rows = [r for r in self.eng.search_notes(
                     question, NOTE_TOP_K * NOTE_SCAN_FACTOR, current=True)
                 if _novel(question, r["snippet"], facts)][:NOTE_TOP_K]

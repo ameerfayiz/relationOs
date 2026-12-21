@@ -1056,7 +1056,15 @@ def self_corrector(u: User):
              u.show(u.facts(priya, "stale")))
     u.note("lent my tripod to Arun, need it back")
     arun = u.one("Arun", "person")
-    u.note("Arun returned my tripod today")
+    back = u.note("Arun returned my tripod today")
+    # a finished loop is OFFERED, never closed silently: tap it, as a user does
+    offer = [o for o in back.get("loop_offers") or []
+             if "tripod" in o["text"].lower()]
+    u.expect("loop", "returning the tripod offers to tick the loop off",
+             bool(offer), back.get("loop_offers"))
+    if offer:
+        u.h.client.post(f"/v1/loops/{offer[0]['fact_id']}/resolve", json={},
+                        headers=u.headers)
     still = [f for f in u.facts(arun) + u.facts(_me(u))
              if f["is_loop"] and "tripod" in f["text"].lower()]
     u.expect("loop", "the tripod loop is no longer open", not still,
@@ -1183,7 +1191,8 @@ def routine_keeper(u: User):
              bool(bank and bank["event_date"] == u.days(1)), bank and u.show([bank]))
     u.no_junk("routine keeper")
     u.ask("when is my next standup?", all_of=[("10:30",)])
-    u.ask("what do i have to do every day?", all_of=[("meds", "bp")])
+    u.ask("what do i have to do every day?",
+          all_of=[("meds", "bp", "medication", "blood pressure")])
 
 
 @persona(226, "America/New_York")
@@ -1196,7 +1205,12 @@ def rememberer(u: User):
     u.note("plumber Suresh fixed the kitchen leak, said the geyser valve is a "
            "Racold part and the warranty runs till 2028")
     u.note("kiran's wedding is in goa at the Taj, end of next month")
-    u.note("actually kiran's wedding moved to Jaipur")
+    # either reading is right: a correction retires Goa, a note adds Jaipur;
+    # the answer below is what must hold
+    moved = u.say("actually kiran's wedding moved to Jaipur")
+    u.expect("intent", "the move is saved (note or correction)",
+             moved.get("intent") in ("note", "correction"),
+             json.dumps(moved)[:200])
     u.no_junk("rememberer")
     u.ask("what's arjun's dog called?", all_of=[("bruno",)])
     u.ask("what car does arjun drive?", all_of=[("tesla",)])

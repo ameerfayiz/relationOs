@@ -61,6 +61,8 @@ Endpoints (all under /v1):
   PUT  /entities/{id}/cadence    {"every_days": 30|null}  -> keep-in-touch rhythm
   POST /entities/{id}/snooze     {"days": 7}              -> no nudges about them for a while
   GET  /due-briefings                            -> what is due (a pure read)
+  GET  /agenda[?start=YYYY-MM-DD&days=7]         -> every occurrence in the window (week view)
+  GET  /routines[?days=7]                        -> each repeating to-do, day by day: done/missed
   POST /due-briefings/claim                      -> what to push now, leased
                                                      (incl. a meeting 30 min before it starts)
   POST /notifications/ack        {"ids": [...]}  -> those pushes were delivered
@@ -79,6 +81,7 @@ The Mini App page itself is served at /app/ (unversioned, like /health).
 from __future__ import annotations
 
 import contextlib
+import datetime as _dt
 import functools
 import hmac
 import json
@@ -91,7 +94,7 @@ import zoneinfo
 from typing import Annotated, Literal
 
 from fastapi import (APIRouter, Depends, FastAPI, File, Form, Header,
-                     HTTPException, UploadFile)
+                     HTTPException, Query, UploadFile)
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -104,8 +107,8 @@ from . import intent as intent_mod
 from . import miniapp
 from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
-from .engine import (ClientRequest, Engine, IdempotencyConflict,
-                     check_client_key)
+from .engine import (AGENDA_MAX_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
+                     IdempotencyConflict, check_client_key)
 from .extract import KINDS, ExtractionError, tag_transcript
 from .llm import ProviderError
 
@@ -1470,6 +1473,39 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(caller)
             return {"due": [i.as_dict() for i in eng.due_items(
                 within_days=cfg.briefing.within_days)]}
+
+    @api.get("/agenda")
+    def agenda(
+            start: str | None = None,
+            days: Annotated[int, Query(ge=1, le=AGENDA_MAX_DAYS)] = 7,
+            caller: db.Identity = CALLER,
+    ):
+        """The calendar from `start` (default: today in the tenant's clock) for
+        `days` days: every occurrence — dates, birthdays, each day of a
+        routine — soonest first (`Engine.agenda`). A pure read."""
+        try:
+            first = None if start is None else _dt.date.fromisoformat(start)
+        except ValueError:
+            raise HTTPException(422, "start: a date as YYYY-MM-DD") from None
+        with lock:
+            eng = _require_tenant(caller)
+            first = first or eng.today_date()
+            items = eng.agenda(days, first)
+        return {"start": first.isoformat(),
+                "end": (first + _dt.timedelta(days=days - 1)).isoformat(),
+                "items": items}
+
+    @api.get("/routines")
+    def routines(
+            days: Annotated[int, Query(ge=1, le=AGENDA_MAX_DAYS)] = ROUTINE_DAYS,
+            caller: db.Identity = CALLER,
+    ):
+        """Each repeating to-do with its last `days` days, ending today: what
+        was ticked off, missed, moved or is still open (`Engine.routines`).
+        Only the user's taps count as done. A pure read."""
+        with lock:
+            eng = _require_tenant(caller)
+            return {"routines": eng.routines(days)}
 
     @api.post("/due-briefings/claim")
     def claim_due_briefings(
