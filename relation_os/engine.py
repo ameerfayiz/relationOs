@@ -29,7 +29,10 @@ from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TE
 
 RRF_K = 60
 NOTE_TOP_K = 2          # raw-note snippets a synthesis context carries
-NOTE_SNIPPET_TOKENS = 24  # words around the match in one snippet (FTS5 max 64)
+NOTE_SNIPPET_TOKENS = 32  # words around the match in one snippet (FTS5 max 64):
+#   FTS5 centres the matched words, and the detail a question asks for usually
+#   comes right after them ("his dog is called Bruno") — at 24, a question
+#   whose words spanned the window cut the answer off (live: "called…")
 SEM_TOP_K = 20          # cosine retriever depth fed to RRF
 # The shape of `Engine.export()` — the portable backup/restore format, which
 # outlives any one release. Bump it when the dump changes shape; a restore

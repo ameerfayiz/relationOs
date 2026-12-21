@@ -1057,9 +1057,17 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
     today_iso = today.isoformat()
     dated = [(f, normalize_event(f.event_date, f.event_time)[0])
              for f in ext.facts]
+    # A series' anchor is no recollection: every future occurrence is
+    # computed from it, so a past one faces licensing too — it stands when an
+    # occurrence lands on a day the user named (rent anchored on this month's
+    # 1st, "on the 1st" naming next month's). Live: "every other friday"
+    # stored a Thursday a year back, and the reminder would have fired on
+    # every other Thursday.
     unlicensed = [(f, d) for f, d in dated
-                  if d and d > today_iso and d not in licensed
-                  and d[4:8] not in months]
+                  if d and d not in licensed and d[4:8] not in months
+                  and (d > today_iso
+                       or (f.recurrence and not _in_phase(f.recurrence, d,
+                                                          licensed)))]
     # The transcript names exactly ONE future day that no fact carries, and
     # the facts carry exactly ONE future day it never names: the model misread
     # the phrase ("next Friday" -> this week's Friday, despite the listed
@@ -1073,11 +1081,27 @@ def _license_future_dates(ext: "Extraction", transcript: str, note_ts: float,
         for f, _ in unlicensed:
             f.event_date = day
         return
+    # A routine starts at the next day the user named for it: when every day
+    # the transcript names is one weekday ("every other friday" licenses this
+    # Friday and next), the series starts at the soonest — the user's word,
+    # read as "from now on"; anything else is not one routine's day to pick.
+    start = (min(unclaimed) if unclaimed and len(
+        {_dt.date.fromisoformat(d).weekday() for d in unclaimed}) == 1
+        else None)
     for f, _ in unlicensed:
-        if f.recurrence in _EVERY_DAY:
+        if f.recurrence and f.recurrence not in _EVERY_DAY and start:
+            f.event_date = start
+        elif f.recurrence in _EVERY_DAY:
             f.event_date = None     # B18 anchors a routine; its time stands trial
         else:
             f.event_date = f.event_time = f.recurrence = None
+
+
+def _in_phase(rule: str, anchor_iso: str, licensed: set) -> bool:
+    """Whether a series anchored on `anchor_iso` occurs on a licensed day."""
+    anchor = _dt.date.fromisoformat(anchor_iso)
+    return any(occurrence_from(anchor, rule, d) == d
+               for d in map(_dt.date.fromisoformat, licensed))
 
 
 _BARE_WEEKDAY = {d.lower(): re.compile(

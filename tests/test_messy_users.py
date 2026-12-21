@@ -5768,3 +5768,54 @@ def test_the_bot_searches_and_a_bare_search_shows_its_usage(tmp_path, monkeypatc
               headers=tenant_headers(7)).json()
     assert len(r["notes"]) == 1 and r["more"] is False
     assert set(r["notes"][0]) == {"id", "saved", "ago", "snippet"}
+
+
+# ---- a series' anchor faces licensing even when it lies in the past ------
+# Live (Gemini, 2026-12-21, a Monday): "sprint review every other friday at
+# 4pm" came back fortnightly from 2025-12-25 — a Thursday a year back. B5 kept
+# it as an inert past date, but every future occurrence is computed from a
+# series' anchor: the review would have been pushed every other Thursday.
+
+_MON = dict(y=2026, m=12, d=21)                   # a Monday
+
+
+@pytest.mark.parametrize("said, rule, anchor, kept", [
+    # the live answer, replayed: re-anchored on the Friday the user named
+    ("sprint review every other friday at 4pm", "fortnightly", "2025-12-25",
+     ("2026-12-25", "fortnightly")),
+    # a past anchor in phase with a named day stands (rent on this month's 1st)
+    ("rent is due on the 1st of every month", "monthly", "2026-12-01",
+     ("2026-12-01", "monthly")),
+    ("call amma every sunday at 7pm", "weekly", "2026-12-20",
+     ("2026-12-20", "weekly")),
+    # a weekday the user never named is the model's guess: no routine to push
+    ("gym every week at 7pm", "weekly", "2026-12-15", (None, None)),
+    # a daily routine's anchor says nothing: it starts the day it was told
+    ("meds every day at 9am", "daily", "2025-06-02", ("2026-12-21", "daily")),
+])
+def test_a_series_anchor_must_fall_in_phase_with_a_day_the_user_named(
+        said, rule, anchor, kept):
+    ts = _ts(_MON["y"], _MON["m"], _MON["d"], 9, 30)
+    ext = Extraction(facts=[FactOut("user", said, "evt", anchor, is_loop=True,
+                                    event_time="16:00", recurrence=rule)])
+    normalize_extraction(ext, said, ts, UTC)
+    assert (ext.facts[0].event_date, ext.facts[0].recurrence) == kept
+
+
+def test_a_one_shot_past_date_is_still_an_inert_recollection():
+    ts = _ts(2026, 12, 21, 9, 30)
+    ext = Extraction(facts=[FactOut("Arjun", "met at a conference", "evt",
+                                    "2025-03-04")])
+    normalize_extraction(ext, "met Arjun at a conference once", ts, UTC)
+    assert ext.facts[0].event_date == "2025-03-04"
+
+
+def test_a_note_snippet_keeps_the_detail_after_the_question_words():
+    # Live: "what's arjun's dog called?" got a snippet ending "…is called…":
+    # the question's words spanned the 24-word window and FTS5 cut the one
+    # word that answered it.
+    e = make_engine("snip")
+    e.ingest("met Arjun at the lake today, he's big into photography. random "
+             "but he drives a blue Tesla now and his dog is called Bruno")
+    [hit] = e.search_notes("what's arjun's dog called?", 1)
+    assert "Bruno" in hit["snippet"]
