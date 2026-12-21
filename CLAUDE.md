@@ -8,8 +8,10 @@ and proactively surfaces briefings (top-3 facts + open loops) before the
 user meets that person again. The graph is traversable: "whom do I know
 from Zoho" (org neighborhood) and "how do I connect with X" (BFS chain
 from the reserved SELF node) are answered by deterministic traversal,
-with the LLM only phrasing the result. This repo is the **core engine** — a reference implementation to be
-ported to Kotlin (Android + Wear OS). The full design doc lives in
+with the LLM only phrasing the result. This repo is the **core engine and the
+server** — the one place the graph lives and the model is called. Every app is a
+CLIENT of its `/v1` API (the Telegram bot and Mini App today; the phone and Wear OS
+apps next — see Roadmap v2), never a second engine. The full design doc lives in
 `relation_os-mvp-design.md` (§ numbers below refer to it).
 
 ## Commands
@@ -432,8 +434,8 @@ keeping the JSON schema identical or updating `extract()` parsing + tests
 together.
 
 ## How to change this code (applies to EVERY edit, no exceptions)
-Production-ready means the change would survive a Kotlin port and a 10k-entity
-graph unchanged. Not "the test passes now".
+Production-ready means the change would hold unchanged for every client of `/v1`
+(bot, Mini App, phone, watch) and a 10k-entity graph. Not "the test passes now".
 
 - **Fix the root cause, never the symptom.** Before writing a line, state what
   the actual defect is — which function holds the wrong assumption, and why the
@@ -553,7 +555,28 @@ graph unchanged. Not "the test passes now".
   export → the days you talked. Not built: a CLI `import-calendar`/`import-chat`
   (the server and bot are the import surfaces), .ics RRULE expansion (a weekly calendar
   meeting is still skipped at import; a routine said in a note repeats — invariant 13).
-- v2: Kotlin port (Room/SQLDelight + MediaPipe LLM/embedder + WorkManager;
-  watch = dumb capture terminal, briefings pre-pushed via Data Layer),
-  multi-hop graph queries, stale-fact review screen
+- v2: **the phone and Wear OS apps are clients of this server, not a port of the
+  engine** (decided: an on-device engine would mean porting the engine and its suite
+  and swapping the hosted model for a phone-sized one that reads messy multilingual
+  notes far worse, and the bot and Mini App could no longer share the graph — sync is
+  excluded). The engine, the model calls and the graph stay here; nothing about them
+  moves to a device.
+  - **Phone: Flutter**, a thin client of `/v1` exactly like the Mini App: it decides
+    nothing (intent, identity, timing, dates and every label are the server's — it
+    renders what the answers carry and follows links like `/agenda`'s `prev`/`next`),
+    one `Idempotency-Key` per user action, and **offline capture** = the note is queued
+    on the device with its key and sent when the network returns (the server writes it
+    once — the retry contract the bot already relies on). Flutter keeps iOS open as a
+    later choice; this repo still excludes it.
+  - **Watch: native Kotlin** (Compose for Wear OS — tiles, complications, the crown,
+    voice capture, ambient), a capture terminal and glance surface that talks only to
+    the phone over the Wearable Data Layer; the phone relays to `/v1` and pre-pushes
+    the day's briefings. The watch holds no graph and no credential.
+  - **Server work it needs (not built)**: an app sign-in that becomes an `Identity`
+    (a new `tenant_identity` provider row, e.g. OIDC — no schema change), the linking
+    flow that attaches it to an existing Telegram tenant (one tenant, several
+    identities — `db.py` row), and push delivery to devices (a device-token registry +
+    FCM as a permitted egress — invariant 5 must name it first; the claim/ack ledger is
+    unchanged, the phone acks what it showed).
+  - Also v2: multi-hop graph queries, stale-fact review screen.
 - Deliberately excluded from this repo: sync, sharing, photos, iOS
