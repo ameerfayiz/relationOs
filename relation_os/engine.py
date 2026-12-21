@@ -24,8 +24,8 @@ from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TE
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
                       is_self_mention, normalize_event, normalize_extraction,
                       nearest_occurrence, normalize_interaction, normalize_relation,
-                      occurrence_from, occurrences, role_relation, role_walk,
-                      synthetic_extraction)
+                      date_label, occurrence_before, occurrence_from, occurrences,
+                      repeat_label, role_relation, role_walk, synthetic_extraction)
 
 RRF_K = 60
 NOTE_TOP_K = 2          # raw-note snippets a synthesis context carries
@@ -73,6 +73,17 @@ DUE_SCAN_CAP = 200             # dated facts one look-ahead reads
 MAX_CADENCE_DAYS = 3650
 SNOOZES = ("1h", "tomorrow")
 MEETING_LEAD_S = 30 * 60       # a pre-meeting briefing this long before the event
+# The calendar reads (Engine.agenda / Engine.routines): every occurrence of a
+# window, a daily routine once per day — so the window is bounded, and so is
+# what one answer holds.
+AGENDA_MAX_DAYS = 31
+AGENDA_CAP = 300
+ROUTINE_DAYS = 7               # the history strip a routine shows by default
+ROUTINES_CAP = 100
+# What settles one occurrence of a series in the ledger (its reminder is not
+# pushed): it was pushed, the user ticked it off, or a snooze moved it. Only
+# `done` is the user's own word that it happened — the history counts nothing else.
+SETTLED_BY = ("reminder", "done", "moved")
 IMPORT_HISTORY_DAYS = 365      # how far back an imported history reaches
 CALENDAR_AHEAD_DAYS = 90
 # The People list's views (list_entities): by name; people you talked to in
@@ -177,6 +188,29 @@ def _series_next(row, day: _dt.date) -> _dt.date | None:
     except (TypeError, ValueError):
         return None
     return occurrence_from(anchor, row["recurrence"], day)
+
+
+def _series_days(row, lo: _dt.date, hi: _dt.date, tz) -> list[_dt.date]:
+    """A series row's occurrences in [lo, hi] (extract.occurrences). A LOOP
+    series begins when it was told: a to-do cannot have been due before it
+    existed, so "meds every day" said on Thursday has no missed Wednesday, and
+    "every day at 9" said at 10 starts tomorrow (the push rule, `_timed`). A
+    series that is not a loop (a birthday, a weekly standup) is a fact about
+    the world and occurs from its anchor. [] for an unparseable anchor."""
+    try:
+        anchor = _dt.date.fromisoformat(row["event_date"])
+    except (TypeError, ValueError):
+        return []
+    if row["is_loop"]:
+        first = _dt.datetime.fromtimestamp(row["created_at"], tz).date()
+        try:
+            at = _dt.datetime.combine(first, _dt.time.fromisoformat(row["event_time"]), tz)
+            if at.timestamp() <= row["created_at"]:
+                first += _dt.timedelta(days=1)
+        except (TypeError, ValueError):
+            pass                                        # untimed: the told day counts
+        lo = max(lo, first)
+    return occurrences(anchor, row["recurrence"], lo, hi) if lo <= hi else []
 
 
 def fts_query(text: str) -> str:
@@ -2823,15 +2857,18 @@ class Engine:
 
         A repeating loop is done ONE OCCURRENCE at a time: the occurrence
         nearest today (extract.nearest_occurrence — the briefing's own) is
-        settled in the ledger when it has not passed, so its reminder is never
-        pushed ("paid the rent" on the 28th settles the 1st; tapped on Tuesday,
-        Monday's done is history and next Monday still comes); the series
+        recorded `done` in the ledger, so its reminder is never pushed ("paid
+        the rent" on the 28th settles the 1st; tapped on Tuesday, Monday's is
+        done late and next Monday still comes) and the routine's history
+        shows it (`routines`) — unless it fell before the routine was told,
+        which never happened; the series
         stands, and the answer names its `next` occurrence. `series=True`
         ends the routine itself — the same status flip as a one-shot."""
         now = time.time() if now is None else now
         row = self.con.execute(
-            "SELECT event_date, recurrence FROM fact WHERE id=? AND tenant_id=? "
-            "AND status='active'", (fact_id, self.tenant_id)).fetchone()
+            "SELECT event_date, event_time, recurrence, is_loop, created_at FROM fact "
+            "WHERE id=? AND tenant_id=? AND status='active'",
+            (fact_id, self.tenant_id)).fetchone()
         if row is None or not row["recurrence"] or series:
             self.con.execute(
                 "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=? "
@@ -2841,21 +2878,21 @@ class Engine:
         today, rule = self.today_date(now), row["recurrence"]
         anchor = _dt.date.fromisoformat(row["event_date"])
         occ = nearest_occurrence(anchor, rule, today)
-        if occ >= today:
-            self._settle(fact_id, occ.isoformat(), now)
+        if _series_days(row, occ, occ, self._tzinfo()):    # not before it was told
+            self._settle(fact_id, occ.isoformat(), now, "done")
         nxt = occurrence_from(anchor, rule, max(occ, today - _dt.timedelta(days=1))
                               + _dt.timedelta(days=1))
         self.con.commit()
         return {"resolved": fact_id, "repeats": rule,
                 "next": nxt.isoformat() if nxt else None}
 
-    def _settle(self, fact_id: int, day: str, now: float) -> None:
-        """One occurrence of a series needs no reminder: its ledger row,
-        delivered (a row leased for a push in flight is acknowledged)."""
-        lid = self._lease("reminder", day, fact_id=fact_id, now=now, delivered=True)
-        if lid is not None:
-            self.con.execute("UPDATE notification_log SET delivered_at="
-                             "coalesce(delivered_at, ?) WHERE id=?", (now, lid))
+    def _settle(self, fact_id: int, day: str, now: float, how: str) -> None:
+        """One occurrence of a series needs no reminder, and says why: `done`
+        (the user ticked it off) or `moved` (a snooze put a copy elsewhere) —
+        a delivered ledger row of that reason (SETTLED_BY), once per day. A
+        push already in flight for it keeps its own `reminder` row: a done is
+        never mistaken for a delivery, nor a delivery for a done."""
+        self._lease(how, day, fact_id=fact_id, now=now, delivered=True)
 
     # ---------------- retrieval (§6) ----------------
     def ask(self, query: str, person: str | None = None, top: int = 5,
@@ -3279,49 +3316,168 @@ class Engine:
         (extract.occurrences); both on fact_dated. A series never occurs
         before it was told: "every day at 9", said at 10, starts tomorrow."""
         tz = self._tzinfo()
-        sel = ("SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
-               "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
-               "AND f.event_date IS NOT NULL AND f.is_loop=? "
-               f"AND f.event_time IS NOT NULL {where} ")
-        head = (self.tenant_id, int(is_loop), *args)
-        rows = [(r, [r["event_date"]]) for r in self.con.execute(
-            sel + "AND f.recurrence IS NULL AND f.event_date BETWEEN ? AND ?",
-            (*head, lo.isoformat(), hi.isoformat()))]
-        for r in self.con.execute(
-                sel + f"AND f.recurrence IN ({','.join('?' * len(RECURRENCES))}) "
-                "AND f.event_date <= ?", (*head, *RECURRENCES, hi.isoformat())):
+        out = []
+        for r, day in self._occurring(
+                lo, hi, f"AND f.is_loop=? AND f.event_time IS NOT NULL {where}",
+                (int(is_loop), *args)):
             try:
-                anchor = _dt.date.fromisoformat(r["event_date"])
+                at = _dt.datetime.combine(day, _dt.time.fromisoformat(r["event_time"]), tz)
             except ValueError:
                 continue
-            rows.append((r, [d.isoformat() for d in
-                             occurrences(anchor, r["recurrence"], lo, hi)]))
-        out = []
-        for r, days in rows:
-            for day in days:
-                try:
-                    at = _dt.datetime.combine(_dt.date.fromisoformat(day),
-                                              _dt.time.fromisoformat(r["event_time"]), tz)
-                except ValueError:
-                    continue
-                if r["recurrence"] is None or at.timestamp() > r["created_at"]:
-                    out.append((r, at))
+            if r["recurrence"] is None or at.timestamp() > r["created_at"]:
+                out.append((r, at))
         out.sort(key=lambda ra: (ra[1], ra[0]["id"]))
         return out
 
-    def _settled(self, fact_ids) -> set[tuple[int, str]]:
-        """(fact, day) occurrences of reminders already delivered or ticked
-        off ahead ("paid the rent" on the 28th settles the 1st's reminder): a
-        series' done is a settled occurrence, never a resolved series. One seek
-        of notification_once per batch, by its own expressions."""
-        ids, out = list(dict.fromkeys(fact_ids)), set()
+    def _occurring(self, lo: _dt.date, hi: _dt.date, where: str = "",
+                   args: tuple = ()) -> list[tuple[sqlite3.Row, _dt.date]]:
+        """Active dated facts occurring in [lo, hi] as (row, day), one pair per
+        occurrence — THE occurrence read, under `_timed` (pushes) and `agenda`
+        (the calendar): one-shots by their date, series by `_series_days`, both
+        seeks on fact_dated. `where` narrows by fact (f) or entity (p) columns."""
+        sel = ("SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+               "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
+               f"AND f.event_date IS NOT NULL {where} ")
+        head = (self.tenant_id, *args)
+        out = []
+        for r in self.con.execute(
+                sel + "AND f.recurrence IS NULL AND f.event_date BETWEEN ? AND ?",
+                (*head, lo.isoformat(), hi.isoformat())):
+            try:
+                out.append((r, _dt.date.fromisoformat(r["event_date"])))
+            except ValueError:
+                continue
+        tz = self._tzinfo()
+        for r in self.con.execute(
+                sel + f"AND f.recurrence IN ({','.join('?' * len(RECURRENCES))}) "
+                "AND f.event_date <= ?", (*head, *RECURRENCES, hi.isoformat())):
+            out.extend((r, d) for d in _series_days(r, lo, hi, tz))
+        return out
+
+    def _settled(self, fact_ids, lo: _dt.date, hi: _dt.date) -> set[tuple[int, str]]:
+        """(fact, day) occurrences in [lo, hi] whose reminder is not to be
+        pushed: delivered, ticked off ahead ("paid the rent" on the 28th
+        settles the 1st) or moved by a snooze — a series' done is a settled
+        occurrence, never a resolved series."""
+        return set(self._marks(fact_ids, lo, hi))
+
+    def _marks(self, fact_ids, lo: _dt.date, hi: _dt.date) -> dict[tuple[int, str], str]:
+        """{(fact, day): how} for the settled occurrences of `fact_ids` in
+        [lo, hi] — `how` in SETTLED_BY, the user's own (done, then moved) over a
+        delivery when a day holds several. One seek of notification_once per
+        batch of 400, bounded by day: a daily routine's years of rows are never
+        read for one week."""
+        ids, out = list(dict.fromkeys(fact_ids)), {}
+        rank = {how: i for i, how in enumerate(SETTLED_BY)}
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]
-            out.update((r[0], r[1]) for r in self.con.execute(
-                "SELECT coalesce(fact_id, 0), sent_date FROM notification_log "
-                "WHERE tenant_id=? AND reason='reminder' AND coalesce(fact_id, 0) "
-                f"IN ({','.join('?' * len(chunk))}) AND delivered_at IS NOT NULL",
-                (self.tenant_id, *chunk)))
+            for fid, day, how in self.con.execute(
+                    "SELECT coalesce(fact_id, 0), sent_date, reason "
+                    "FROM notification_log WHERE tenant_id=? AND reason IN "
+                    f"({','.join('?' * len(SETTLED_BY))}) AND coalesce(fact_id, 0) "
+                    f"IN ({','.join('?' * len(chunk))}) AND coalesce(entity_id, 0)=0 "
+                    "AND sent_date BETWEEN ? AND ? AND delivered_at IS NOT NULL",
+                    (self.tenant_id, *SETTLED_BY, *chunk,
+                     lo.isoformat(), hi.isoformat())):
+                if rank[how] > rank.get(out.get((fid, day)), -1):
+                    out[(fid, day)] = how
+        return out
+
+    # ---------------- the calendar: what occurs when, and what was done ------
+    def agenda(self, days: int = 7, start: _dt.date | None = None,
+               now: float | None = None) -> list[dict]:
+        """Every occurrence in [start, start+days) — the week view: one-shot
+        dates, birthdays and routines on each day they occur (a daily routine
+        once per day), soonest first, ≤AGENDA_CAP. A touch is not on the
+        calendar (it is dated the day it happened); an occurrence a snooze
+        moved is not either — its copy stands on the new day. Each entry
+        carries its precomputed `label`, `repeat` and `when` (invariant 11)
+        and, for a loop, `done` (a series occurrence ticked off; an active
+        one-shot is open by definition)."""
+        if not 1 <= days <= AGENDA_MAX_DAYS:
+            raise ValueError(f"days must be 1..{AGENDA_MAX_DAYS}")
+        today = self.today_date(now)
+        start = today if start is None else start
+        end = start + _dt.timedelta(days=days - 1)
+        occ = self._occurring(start, end, "AND f.interaction IS NULL")
+        marks = self._marks([r["id"] for r, _ in occ if r["recurrence"]], start, end)
+        out = []
+        for r, day in occ:
+            how = marks.get((r["id"], day.isoformat()))
+            if how != "moved":
+                out.append(self._occurrence(r, day, today, how == "done"))
+        out.sort(key=lambda o: (o["date"], o["time"] or "99:99", o["fact_id"]))
+        return out[:AGENDA_CAP]
+
+    def _occurrence(self, r, day: _dt.date, today: _dt.date, done: bool) -> dict:
+        iso = day.isoformat()
+        return {"fact_id": r["id"], "entity_id": r["entity_id"],
+                "entity": r["canonical_name"], "text": r["text"],
+                "category": r["category"], "date": iso, "label": date_label(iso),
+                "time": r["event_time"], "when": self.day_delta_phrase(iso, today),
+                "is_loop": bool(r["is_loop"]), "recurrence": r["recurrence"],
+                "repeat": repeat_label(r["recurrence"], r["event_date"]) or None,
+                "done": done if r["is_loop"] else None}
+
+    def routines(self, days: int = ROUTINE_DAYS, now: float | None = None) -> list[dict]:
+        """Every open repeating to-do with its last `days` days — the history
+        strip, ending today: one cell per day, `state` = done (the user ticked
+        that occurrence off), moved (a snooze put it elsewhere), missed (it
+        passed with no tap), open (today's, still to do) or None (no
+        occurrence that day). Only the user's taps count: a delivered reminder
+        is not a done. Also the latest occurrence on or before today (`last`,
+        reaching before the strip — the rent paid on the 1st) and the next one
+        after today (`next`). Counts are computed (`done` of `due`). The
+        routines are the active loop series (fact_dated), ≤ROUTINES_CAP, by time
+        of day; the marks are one bounded ledger read."""
+        if not 1 <= days <= AGENDA_MAX_DAYS:
+            raise ValueError(f"days must be 1..{AGENDA_MAX_DAYS}")
+        today, tz = self.today_date(now), self._tzinfo()
+        lo = today - _dt.timedelta(days=days - 1)
+        rows = self.con.execute(
+            "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+            "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
+            f"AND f.recurrence IN ({','.join('?' * len(RECURRENCES))}) "
+            "AND f.event_date IS NOT NULL AND +f.is_loop=1 "
+            "ORDER BY coalesce(f.event_time, '99:99'), f.id LIMIT ?",
+            (self.tenant_id, *RECURRENCES, ROUTINES_CAP)).fetchall()
+        plans = []
+        for r in rows:
+            strip = set(_series_days(r, lo, today, tz))
+            before = occurrence_before(_dt.date.fromisoformat(r["event_date"]),
+                                       r["recurrence"], today)
+            last = before if before and _series_days(r, before, before, tz) else None
+            plans.append((r, strip, last))
+        first = min([lo, *(last for _, _, last in plans if last)])
+        marks = self._marks([r["id"] for r, _, _ in plans], first, today)
+        out = []
+        for r, strip, last in plans:
+            cells = []
+            for i in range(days):
+                day = lo + _dt.timedelta(days=i)
+                how = marks.get((r["id"], day.isoformat()))
+                state = (None if day not in strip else "done" if how == "done"
+                         else "moved" if how == "moved"
+                         else "open" if day == today else "missed")
+                cells.append({"date": day.isoformat(), "label": date_label(day.isoformat()),
+                              "state": state})
+            nxt = occurrence_from(_dt.date.fromisoformat(r["event_date"]),
+                                  r["recurrence"], today + _dt.timedelta(days=1))
+            out.append({
+                "fact_id": r["id"], "entity_id": r["entity_id"],
+                "entity": r["canonical_name"], "text": r["text"],
+                "time": r["event_time"], "recurrence": r["recurrence"],
+                "repeat": repeat_label(r["recurrence"], r["event_date"]),
+                "days": cells,
+                "done": sum(c["state"] == "done" for c in cells),
+                "due": sum(c["state"] in ("done", "missed", "open") for c in cells),
+                "last": last and {
+                    "date": last.isoformat(), "label": date_label(last.isoformat()),
+                    "when": self.day_delta_phrase(last.isoformat(), today),
+                    "done": marks.get((r["id"], last.isoformat())) == "done"},
+                "next": nxt and {
+                    "date": nxt.isoformat(), "label": date_label(nxt.isoformat()),
+                    "when": self.day_delta_phrase(nxt.isoformat(), today)}})
         return out
 
     def _due_dated(self, today: _dt.date, within_days: int) -> list["DueItem"]:
@@ -3339,7 +3495,8 @@ class Engine:
                     today.isoformat(), end.isoformat(), cap=DUE_SCAN_CAP, told_cap=0)
                 if f["interaction"] is None and not (
                     f["recurrence"] and f["is_loop"] and f["event_time"])]
-        settled = self._settled(f["id"] for f, _ in rows if f["recurrence"])
+        settled = self._settled((f["id"] for f, _ in rows if f["recurrence"]),
+                                today, end)
         groups: dict[int, list] = {}
         for f, wd in rows:
             if (f["id"], wd) in settled:
@@ -3364,7 +3521,9 @@ class Engine:
                      self.today_date(now - REMINDER_GRACE_S),
                      self.today_date(now), True)
                  if now - REMINDER_GRACE_S < at.timestamp() <= now]
-        settled = self._settled(f["id"] for f, _ in timed)
+        settled = self._settled((f["id"] for f, _ in timed),
+                                self.today_date(now - REMINDER_GRACE_S),
+                                self.today_date(now))
         return [DueItem("reminder", f["entity_id"], f["canonical_name"],
                         f["text"], [self._due_fact(f, 0, at.date().isoformat())])
                 for f, at in timed
@@ -3999,10 +4158,10 @@ class Engine:
             anchor, rule = _dt.date.fromisoformat(old["event_date"]), old["recurrence"]
             occ = nearest_occurrence(anchor, rule, local.date())
             if occ >= local.date():
-                self._settle(fact_id, occ.isoformat(), now)
+                self._settle(fact_id, occ.isoformat(), now, "moved")
             moved = _dt.date.fromisoformat(date)       # "tomorrow" on a daily one:
             if occurrence_from(anchor, rule, moved) == moved:   # the copy stands in
-                self._settle(fact_id, date, now)
+                self._settle(fact_id, date, now, "moved")
         nid = self._supersede_copy(old, retire=not series, event_date=date,
                                    event_time=time_, recurrence=None)
         self.con.commit()
@@ -4071,6 +4230,12 @@ class Engine:
             "media": self._dump(
                 "SELECT id, entity_id, kind, local_path, tg_file_id, caption, "
                 "created_at FROM media WHERE tenant_id=? ORDER BY id"),
+            # The one ledger row that is history, not dedup state: the user
+            # ticked this occurrence of a routine off (Engine.routines).
+            "done": self._dump(
+                "SELECT fact_id, sent_date AS date, delivered_at AS created_at "
+                "FROM notification_log WHERE tenant_id=? AND reason='done' "
+                "AND fact_id IS NOT NULL ORDER BY fact_id, sent_date"),
         }
 
     # Wipe order: children before parents. Every one of these tables is
@@ -4216,7 +4381,8 @@ class Engine:
         tenants, so a dump's ids belong to the store that produced it. Stale facts
         and retracted edges come back as they were — history is the product.
         er_log and the notification log are NOT in the dump and do not survive:
-        they index rows that no longer exist.
+        they index rows that no longer exist — except a routine's `done` rows,
+        which are the user's history and round-trip with their facts.
         """
         payload, vecs = prepared.payload, prepared.fact_vecs
         if len(vecs) != len(payload["facts"]):
@@ -4433,6 +4599,15 @@ class Engine:
                  _choice(g, "status", GIFT_STATUSES, "gift", "active"),
                  _ref(notes, g.get("source_note_id"), "note"),
                  _stamp(g)))
+
+        for d in payload.get("done", []):
+            # A done occurrence of a restored routine — its day a real date, its
+            # fact one the dump holds; written as ticking it off writes it.
+            day = normalize_event(d.get("date"))[0]
+            if day is None:
+                raise ValueError(f"export has a done without a date: {d.get('date')!r}")
+            self._lease("done", day, fact_id=_ref(facts, d.get("fact_id"), "fact"),
+                        now=_stamp(d), delivered=True)
 
         for m in payload.get("media", []):
             # Metadata only, exactly as exported: blobs live on disk and are not in

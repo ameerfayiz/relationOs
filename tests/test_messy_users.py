@@ -5819,3 +5819,220 @@ def test_a_note_snippet_keeps_the_detail_after_the_question_words():
              "but he drives a blue Tesla now and his dog is called Bruno")
     [hit] = e.search_notes("what's arjun's dog called?", 1)
     assert "Bruno" in hit["snippet"]
+
+
+# ============ the calendar keeper: the week ahead, and what was really done ====
+# A routine's history must say what the USER did: a delivered reminder is not a
+# done, a snooze is a move, a day before the routine was told never existed.
+# The week view lists every occurrence (a daily one each day, a birthday on its
+# day), never a touch, never a moved occurrence twice. Both read one occurrence
+# arithmetic and one bounded ledger read.
+
+from relation_os.engine import AGENDA_MAX_DAYS, SETTLED_BY  # noqa: E402
+
+
+def _first_due(told, clock):
+    """The day a timed routine is first due: told after its minute = tomorrow."""
+    hh, mm = map(int, clock.split(":"))
+    at = dt.datetime.combine(told.date(), dt.time(hh, mm), told.tzinfo)
+    return told.date() + dt.timedelta(days=1 if at <= told else 0)
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("kind", sorted(_ROUTINES))
+def test_a_routines_history_counts_the_users_taps_and_nothing_else(kind, seed):
+    e, _, fid, anchor, told, rule, clock, _ = _routine(kind, seed)
+    rng = random.Random(f"history:{kind}:{seed}")
+    zone, span = told.tzinfo, 21
+    first = _first_due(told, clock)
+    _poll(e, told, 72)                         # pushes delivered and acked: no done
+    end = told.date() + dt.timedelta(days=span)
+    tapped = set()
+    d = told.date()
+    while d < end:
+        if _occurs(rule, anchor, d) and d >= first and rng.random() < 0.5:
+            at = dt.datetime.combine(d, dt.time(rng.randint(10, 20), 5), zone)
+            e.resolve_loop(fid, now=at.timestamp())
+            e.resolve_loop(fid, now=at.timestamp() + 60)          # a double tap
+            tapped.add(d)
+        d += dt.timedelta(days=1)
+    now = dt.datetime.combine(end, dt.time(8, 0), zone).timestamp()
+    [r] = [x for x in e.routines(AGENDA_MAX_DAYS, now=now) if x["fact_id"] == fid]
+    for cell in r["days"]:
+        day = dt.date.fromisoformat(cell["date"])
+        due = _occurs(rule, anchor, day) and day >= first
+        want = (None if not due else "done" if day in tapped
+                else "open" if day == end else "missed")
+        assert cell["state"] == want, (cell, kind, seed)
+    assert r["done"] == sum(c["state"] == "done" for c in r["days"])
+    assert r["due"] == sum(c["state"] is not None for c in r["days"])
+    assert r["repeat"] and r["days"][-1]["date"] == end.isoformat()
+    nxt = end + dt.timedelta(days=1)
+    while not _occurs(rule, anchor, nxt):
+        nxt += dt.timedelta(days=1)
+    assert r["next"]["date"] == nxt.isoformat()
+
+
+def test_paid_late_counts_for_the_first_and_paid_early_settles_it():
+    e, _, fid, anchor, told, rule, clock, _ = _routine("tenant", 0)
+    zone = told.tzinfo
+    due = anchor if anchor >= _first_due(told, clock) else _first_of_month(
+        anchor + dt.timedelta(days=1))
+    late = dt.datetime.combine(due + dt.timedelta(days=2), dt.time(19), zone)
+    e.resolve_loop(fid, now=late.timestamp())
+    [r] = e.routines(7, now=late.timestamp())
+    assert r["last"] == {"date": due.isoformat(), "label": r["last"]["label"],
+                         "when": "2d ago", "done": True}
+    # early for next month: settled, so never pushed — and done, not "moved"
+    nxt = _first_of_month(due + dt.timedelta(days=1))
+    early = dt.datetime.combine(nxt - dt.timedelta(days=3), dt.time(19), zone)
+    e.resolve_loop(fid, now=early.timestamp())
+    pushed, _ = _poll(e, early, 24 * 4)
+    assert (fid, nxt.isoformat()) not in [(f, d) for f, d, _ in pushed]
+    on = dt.datetime.combine(nxt, dt.time(12), zone).timestamp()
+    [r] = e.routines(7, now=on)
+    assert r["days"][-1]["state"] == "done"
+
+
+def test_a_done_tap_for_a_day_before_the_routine_was_told_records_nothing():
+    e, _, fid, anchor, told, rule, clock, _ = _routine("tenant", 1)
+    before = told + dt.timedelta(minutes=5)     # nearest 1st may precede the telling
+    e.resolve_loop(fid, now=before.timestamp())
+    rows = e.con.execute("SELECT sent_date FROM notification_log WHERE "
+                         "reason='done'").fetchall()
+    first = _first_due(told, clock)
+    assert all(r[0] >= first.isoformat() for r in rows)
+
+
+def test_a_snoozed_occurrence_is_moved_in_the_history_and_once_in_the_week():
+    e, _, fid, anchor, told, rule, clock, _ = _routine("pill_taker", 2)
+    zone = told.tzinfo
+    day = _first_due(told, clock) + dt.timedelta(days=1)
+    at = dt.datetime.combine(day, dt.time(9, 5), zone)
+    moved = e.snooze_fact(fid, "tomorrow", now=at.timestamp())
+    week = e.agenda(3, day, now=at.timestamp())
+    mine = [(o["fact_id"], o["date"]) for o in week if "BP" in o["text"]]
+    nxt = (day + dt.timedelta(days=1)).isoformat()
+    assert mine == [(moved["fact_id"], nxt),
+                    (fid, (day + dt.timedelta(days=2)).isoformat())]
+    later = dt.datetime.combine(day + dt.timedelta(days=2), dt.time(12), zone)
+    [r] = e.routines(3, now=later.timestamp())
+    assert [c["state"] for c in r["days"]] == ["moved", "moved", "open"]
+
+
+def test_the_week_lists_every_occurrence_and_nothing_that_is_not_ahead():
+    e = make_engine()
+    e.tz_name = "Asia/Kolkata"
+    zone = zoneinfo.ZoneInfo("Asia/Kolkata")
+    told = dt.datetime(2027, 3, 8, 7, 0, tzinfo=zone)          # a Monday
+    for text in [
+        "person: user; loop: take BP meds @2027-03-08 09:00 !daily",
+        "person: Leena; fam: birthday @1997-03-12 !yearly",
+        "person: Amma; loop: call Amma @2027-03-14 19:00 !weekly",
+        "person: Mom; hea: dentist @2027-03-12 16:00",
+        "person: user; loop: return tripod @2027-03-20",            # past the week
+        "person: user; loop: book cab @2027-03-10",
+        "person: Arjun; met: coffee @2027-03-08",                   # a touch
+    ]:
+        e.defer_or_ingest(text, prepared=e.prepare_note(text, told.timestamp()))
+    cab = e.con.execute("SELECT id FROM fact WHERE text='book cab'").fetchone()[0]
+    e.resolve_loop(cab, now=told.timestamp())                    # done: gone
+    other = make_engine("stranger")
+    z = "person: Zed; loop: zed thing @2027-03-09"
+    other.defer_or_ingest(z, prepared=other.prepare_note(z, told.timestamp()))
+    week = e.agenda(7, now=told.timestamp())
+    got = [(o["date"], o["text"]) for o in week]
+    meds = [("2027-03-%02d" % d, "take BP meds") for d in range(8, 15)]
+    want = sorted(meds + [("2027-03-12", "birthday"), ("2027-03-12", "dentist"),
+                          ("2027-03-14", "call Amma")])
+    assert sorted(got) == want
+    assert [o["date"] for o in week] == sorted(o["date"] for o in week)
+    bday = next(o for o in week if o["text"] == "birthday")
+    assert (bday["label"], bday["repeat"], bday["when"], bday["done"]) == (
+        "Fri 12 Mar", "yearly on 12 Mar", "in 4d", None)
+    first = week[0]
+    assert (first["time"], first["repeat"], first["done"], first["when"]) == (
+        "09:00", "daily", False, "today")
+    with pytest.raises(ValueError):
+        e.agenda(AGENDA_MAX_DAYS + 1)
+
+
+def test_done_history_survives_a_restore_and_a_wipe_takes_it():
+    e, _, fid, anchor, told, rule, clock, _ = _routine("pill_taker", 0)
+    zone = told.tzinfo
+    first = _first_due(told, clock)
+    for i in (0, 2):
+        at = dt.datetime.combine(first + dt.timedelta(days=i), dt.time(10), zone)
+        e.resolve_loop(fid, now=at.timestamp())
+    now = dt.datetime.combine(first + dt.timedelta(days=3), dt.time(8), zone)
+    before = [c["state"] for c in e.routines(4, now=now.timestamp())[0]["days"]]
+    assert before == ["done", "missed", "done", "open"]
+    dump = e.export()
+    assert len(dump["done"]) == 2
+    e2 = make_engine("restorer")
+    e2.tz_name = e.tz_name
+    e2.import_graph(e2.prepare_import(copy.deepcopy(dump)))
+    after = [c["state"] for c in e2.routines(4, now=now.timestamp())[0]["days"]]
+    assert after == before
+    bad = copy.deepcopy(dump)
+    bad["done"][0]["date"] = "someday"
+    with pytest.raises(ValueError, match="done"):
+        e2.import_graph(e2.prepare_import(bad))
+    bad["done"][0] = {"fact_id": 999999, "date": first.isoformat()}
+    with pytest.raises(ValueError, match="fact id"):
+        e2.import_graph(e2.prepare_import(bad))
+    e2.clear()
+    assert e2.routines(4, now=now.timestamp()) == []
+    assert e2.export()["done"] == []
+
+
+def test_the_calendar_reads_seek_their_indexes():
+    """The marks are one seek of notification_once bounded by day (a daily
+    routine's years of rows are never read for one week); the routines and
+    the week read dated facts on fact_dated, never the tenant's facts."""
+    e = make_engine()
+    e.ingest("person: user; loop: take BP meds @2027-03-08 09:00 !daily")
+    for i in range(30):
+        e.ingest(f"person: P{i}; int: likes thing {i}")
+    sql: list[str] = []
+    e.con.set_trace_callback(sql.append)
+    try:
+        e.routines(7)
+        e.agenda(7)
+    finally:
+        e.con.set_trace_callback(None)
+    plans = {s: " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + s))
+             for s in sql if s.lstrip().upper().startswith("SELECT")}
+    marks = [p for s, p in plans.items() if "notification_log" in s]
+    assert marks and all("notification_once" in p and "sent_date>" in p
+                         for p in marks), marks
+    facts = [p for s, p in plans.items() if "FROM fact f" in s]
+    assert facts and all("fact_dated" in p for p in facts), facts
+    assert set(SETTLED_BY) == {"reminder", "done", "moved"}
+
+
+def test_the_calendar_routes_are_reads_scoped_to_the_caller(tmp_path):
+    c = _client(tmp_path)
+    h, other = tenant_headers(31), tenant_headers(32)
+    today = c.get("/v1/routines", headers=h).json()
+    assert today == {"routines": []}
+    r = c.post("/v1/notes", headers=h,
+               json={"text": "person: user; loop: water plants !daily"})
+    assert r.status_code == 200
+    r = c.post("/v1/notes", headers=h,
+               json={"text": "person: user; loop: send report @2099-01-01"})
+    week = c.get("/v1/agenda", headers=h).json()
+    assert week["end"] > week["start"] and week["items"]
+    assert all(o["text"] == "water plants" for o in week["items"])
+    assert len(week["items"]) == 7                  # a daily routine, each day
+    fid = week["items"][0]["fact_id"]
+    assert c.post(f"/v1/loops/{fid}/resolve", headers=h, json={}).status_code == 200
+    [r] = c.get("/v1/routines?days=3", headers=h).json()["routines"]
+    assert [x["state"] for x in r["days"]][-1] == "done"
+    assert c.get("/v1/routines", headers=other).json() == {"routines": []}
+    assert c.get("/v1/agenda", headers=other).json()["items"] == []
+    far = c.get("/v1/agenda?start=2098-12-29&days=7", headers=h).json()
+    assert "send report" in [o["text"] for o in far["items"]]
+    assert c.get("/v1/agenda?start=soon", headers=h).status_code == 422
+    assert c.get(f"/v1/agenda?days={AGENDA_MAX_DAYS + 1}", headers=h).status_code == 422
+    assert c.get("/v1/routines?days=0", headers=h).status_code == 422
