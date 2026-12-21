@@ -1,0 +1,66 @@
+{
+  "aliases": [],
+  "contacts": [
+    {
+      "canonical_name": "Arjun Rao",
+      "channel": "phone",
+      "value": "+91 98450 00000"
+    }
+  ],
+  "edges": [
+    {
+      "a_name": "me",
+      "b_name": "Arjun Rao",
+      "relation": "friend"
+    }
+  ],
+  "facts": [
+    {
+      "canonical_name": "Arjun Rao",
+      "category": "fam",
+      "event_date": null,
+      "event_time": null,
+      "id": 1,
+      "interaction": null,
+      "is_loop": 0,
+      "text": "daughter got into med school"
+    },
+    {
+      "canonical_name": "Arjun Rao",
+      "category": "hea",
+      "event_date": "2026-12-23",
+      "event_time": null,
+      "id": 2,
+      "interaction": null,
+      "is_loop": 0,
+      "text": "knee surgery"
+    },
+    {
+      "canonical_name": "Arjun Rao",
+      "category": "evt",
+      "event_date": null,
+      "event_time": null,
+      "id": 3,
+      "interaction": null,
+      "is_loop": 1,
+      "text": "return his tripod"
+    }
+  ],
+  "gifts": [
+    {
+      "canonical_name": "Arjun Rao",
+      "direction": "given",
+      "event_date": null,
+      "id": 1,
+      "item": "Deep Work",
+      "occasion": null
+    }
+  ],
+  "intent": "note",
+  "loop_offers": [],
+  "note_id": 1,
+  "pending_confirms": [],
+  "pending_references": [],
+  "replayed": false,
+  "revises_note_id": null
+}

@@ -1,0 +1,72 @@
+{
+  "due": [
+    {
+      "briefing": [
+        {
+          "days_until": 0,
+          "event_date": "2026-12-21",
+          "event_time": "15:51",
+          "fact_id": 5,
+          "is_loop": true,
+          "recurrence": null,
+          "text": "call the plumber"
+        }
+      ],
+      "entity": "me",
+      "entity_id": 0,
+      "lead": "me — coming up",
+      "reason": "date"
+    },
+    {
+      "briefing": [
+        {
+          "days_until": 2,
+          "event_date": "2026-12-23",
+          "event_time": null,
+          "fact_id": 2,
+          "is_loop": false,
+          "recurrence": null,
+          "text": "knee surgery"
+        }
+      ],
+      "entity": "Arjun Rao",
+      "entity_id": 1,
+      "lead": "Arjun Rao — coming up",
+      "reason": "date"
+    },
+    {
+      "briefing": [
+        {
+          "days_until": 0,
+          "event_date": "2026-12-21",
+          "event_time": "15:51",
+          "fact_id": 5,
+          "is_loop": true,
+          "recurrence": null,
+          "text": "call the plumber"
+        }
+      ],
+      "entity": "me",
+      "entity_id": 0,
+      "lead": "call the plumber",
+      "reason": "reminder"
+    },
+    {
+      "briefing": [
+        {
+          "days_until": 0,
+          "event_date": "2026-10-22",
+          "event_time": null,
+          "fact_id": 4,
+          "is_loop": false,
+          "recurrence": null,
+          "text": "called"
+        }
+      ],
+      "entity": "Meera",
+      "entity_id": 2,
+      "lead": "60 days since you called Meera (you aim for monthly)",
+      "reason": "overdue"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "entities": [
+    {
+      "canonical_name": "Meera",
+      "facts": 1,
+      "id": 2,
+      "kind": "person",
+      "last_touch": {
+        "ago": "9w ago",
+        "channel": "call",
+        "date": "2026-10-22"
+      },
+      "open_loops": 0,
+      "overdue_days": 30
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 1
+}

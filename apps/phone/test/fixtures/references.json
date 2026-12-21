@@ -1,0 +1,42 @@
+{
+  "references": [
+    {
+      "allow_new": true,
+      "candidates": [
+        {
+          "hint": "your friend",
+          "id": 1,
+          "kind": "person",
+          "name": "Arjun Rao"
+        }
+      ],
+      "conflict": null,
+      "id": 2,
+      "kind": "person",
+      "note_id": 7,
+      "pronoun": false,
+      "reference": "Arjun",
+      "suspected_new": false,
+      "transcript": "person: another Arjun; wrk: works at Zoho"
+    },
+    {
+      "allow_new": true,
+      "candidates": [
+        {
+          "hint": "your friend",
+          "id": 1,
+          "kind": "person",
+          "name": "Arjun Rao"
+        }
+      ],
+      "conflict": null,
+      "id": 1,
+      "kind": "person",
+      "note_id": 6,
+      "pronoun": false,
+      "reference": "Arjun",
+      "suspected_new": false,
+      "transcript": "person: Arjun; int: chess"
+    }
+  ]
+}

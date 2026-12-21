@@ -1,0 +1,24 @@
+{
+  "aliases": [],
+  "contacts": [],
+  "edges": [],
+  "facts": [
+    {
+      "canonical_name": "Arjun Rao",
+      "category": "wrk",
+      "event_date": null,
+      "event_time": null,
+      "id": 8,
+      "interaction": null,
+      "is_loop": 0,
+      "text": "works at Zoho"
+    }
+  ],
+  "gifts": [],
+  "loop_offers": [],
+  "note_id": 7,
+  "pending_confirms": [],
+  "pending_references": [],
+  "replayed": false,
+  "revises_note_id": null
+}

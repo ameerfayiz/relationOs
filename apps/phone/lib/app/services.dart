@@ -1,0 +1,44 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../core/api/relation_api.dart';
+import '../core/auth/account.dart';
+import '../core/changes.dart';
+import '../core/outbox/outbox.dart';
+import '../features/talk/recorder.dart';
+
+/// Everything a screen may use, built once by the composition root
+/// (`main.dart`) and found with [Services.of]. Screens depend on these
+/// objects, never construct them — a test hands in fakes the same way.
+class Services extends InheritedWidget {
+  const Services({
+    super.key,
+    required this.api,
+    required this.account,
+    required this.outbox,
+    required this.changes,
+    required this.recorder,
+    this.telegramBot,
+    required super.child,
+  });
+
+  final RelationApi api;
+  final Account account;
+  final Outbox outbox;
+  final Changes changes;
+  final VoiceRecorder recorder;
+
+  /// The Telegram bot's username, for the account-linking deep link
+  /// (`t.me/<bot>?start=link_<code>`); null hides "Link Telegram".
+  final String? telegramBot;
+
+  static Services of(BuildContext context) {
+    final s = context.dependOnInheritedWidgetOfExactType<Services>();
+    assert(s != null, 'no Services above this widget');
+    return s!;
+  }
+
+  @override
+  bool updateShouldNotify(Services old) =>
+      api != old.api || account != old.account || outbox != old.outbox ||
+      changes != old.changes || recorder != old.recorder;
+}

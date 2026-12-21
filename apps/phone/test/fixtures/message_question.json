@@ -1,0 +1,18 @@
+{
+  "answer": "Arjun Rao's daughter got into med school, and his knee surgery is in 2d.",
+  "intent": "question",
+  "people": [
+    "Arjun Rao"
+  ],
+  "scope": {
+    "entities": [
+      [
+        1,
+        "Arjun Rao"
+      ]
+    ],
+    "inherited": false,
+    "listing": null,
+    "window": null
+  }
+}

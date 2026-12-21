@@ -1,0 +1,97 @@
+# relationOs apps
+
+Clients of the server's `/v1` API — never a second engine. The graph, the
+model calls and every decision (intent, identity, timing, dates, labels) stay
+on the server; the apps render what its answers carry.
+
+| Folder | What | Built with |
+|---|---|---|
+| `phone/` | The Android phone app: Today, Talk, People, Ask, You, Week, Routines, Review | Flutter |
+| `wear/` | The Wear OS app: talk, today, one-tap actions, a tile | Kotlin, Compose for Wear OS |
+| `protocol/` | The watch ↔ phone contract (example messages both sides test against) | JSON |
+
+```
+watch ──Wearable Data Layer──▶ phone ──HTTPS /v1 (Bearer session)──▶ server
+          (apps/protocol)        │  one outbox, one session
+                                 └── WearRelayService wakes the app's one
+                                     Flutter engine when the watch asks
+```
+
+## Phone (`phone/`)
+
+```bash
+cd apps/phone
+flutter pub get
+flutter analyze && flutter test
+flutter run \
+  --dart-define=RELATION_SERVER=https://relationos.example.com \
+  --dart-define=GOOGLE_SERVER_CLIENT_ID=1234-abc.apps.googleusercontent.com \
+  --dart-define=TELEGRAM_BOT=your_bot
+```
+
+| Define | |
+|---|---|
+| `RELATION_SERVER` | Required; https in a release build. |
+| `GOOGLE_SERVER_CLIENT_ID` | The OAuth **web** client id your server lists in `auth.oidc_clients.google` (the ID token is minted for it). |
+| `TELEGRAM_BOT` | Your bot's username: the You tab's "Link Telegram" opens `t.me/<bot>?start=link_<code>`. |
+| `RELATION_DEV_USER` | Debug builds only: skip sign-in and send `X-User-Id` (works only against a loopback server with `allow_unauthenticated`). |
+
+How it is put together (`lib/`):
+
+- `core/api` — `ApiClient` (one `/v1` client: credential headers, one renew on
+  a 401, errors mapped to `Offline`/`ServerBusy`/`Conflict`/`SignedOut`/`Refused`),
+  `models.dart` (extension types over the server's JSON — no copying),
+  `RelationApi` (one method per route).
+- `core/auth` — `SessionCredential` (access token renewed before it lapses,
+  one refresh at a time, the rotated refresh token stored in the platform
+  keystore), `Account` (sign in with Google, sign out, the device's timezone
+  sent once).
+- `core/outbox` — every capture (typed or spoken) is saved on the device with
+  its `Idempotency-Key` FIRST, then sent in order; offline, it waits and goes
+  out by itself; a lost reply is resent under the same key and the server
+  saves it once.
+- `features/*` — one folder per screen; every read is a `Loader`, every
+  one-tap write `act()`, and a write bumps `Changes` so open screens reload.
+- `wear/` — `WearRelay` (a watch request → the same API calls the screens
+  make) and `WearBridge` (the channel to the Kotlin side).
+
+The app computes no dates (pinned by a test that scans `lib/`): weekday labels,
+distances ("in 2d"), the week's previous/next links all come from the server.
+
+**The contract with the server** is pinned from both ends: `test/fixtures/*.json`
+are real answers written by the server's own suite —
+
+```bash
+python -m tests.test_app_contract      # regenerate after a deliberate API change
+python -m pytest tests/test_app_contract.py   # fails when an answer's shape drifts
+```
+
+— and the Dart tests read every getter of every fixture.
+
+## Watch (`wear/`)
+
+```bash
+cd apps/wear
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+./gradlew :protocol:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
+
+- `protocol/` — a pure-JVM module: the messages (`Messages.kt`), their one
+  JSON spelling (`Wire`), and the `Courier` — the watch's outbox: anything
+  said is kept on the watch first and handed to the phone in the order it was
+  said; a one-tap action is never kept (it acts on what the wrist showed a
+  moment ago). Tested against `apps/protocol/v1`.
+- `app/` — `PhoneLink` (the Data Layer: a request to the node with the
+  `relationos_phone` capability, the reply matched by id), `TodayStore` (the
+  last today, so the screen and the tile show it with the phone away),
+  `PhoneListenerService` (replies, today and the phone coming back in reach —
+  even with the app closed), `WatchModel`, the screens (`ui/`) and `TodayTile`.
+
+The watch holds no graph and no credential, and has no INTERNET permission.
+The phone and the watch share the applicationId `app.relationos` and must be
+signed with the same key — the Data Layer connects nothing else.
+
+## Not built
+
+Push delivery to devices (FCM — invariant 5 must name it first), a complication,
+iOS, a standalone (LTE) watch.

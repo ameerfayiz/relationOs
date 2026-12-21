@@ -1,0 +1,74 @@
+package app.relationos.wear.ui
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.wear.compose.material3.AppScaffold
+import androidx.wear.compose.navigation.SwipeDismissableNavHost
+import androidx.wear.compose.navigation.composable
+import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
+import app.relationos.wear.WatchModel
+
+/** Routes. Items and questions are addressed by their place in today. */
+private object Route {
+    const val HOME = "home"
+    const val ITEM = "item/{at}"
+    const val WHICH = "which/{at}"
+    const val RESULT = "result"
+    fun item(at: Int) = "item/$at"
+    fun which(at: Int) = "which/$at"
+}
+
+@Composable
+fun WatchApp(model: WatchModel) {
+    val nav = rememberSwipeDismissableNavController()
+    val today by model.today.collectAsStateWithLifecycle()
+    val pending by model.pending.collectAsStateWithLifecycle()
+    val outcome by model.outcome.collectAsStateWithLifecycle()
+
+    // Every action lands on the result screen, replacing the screen it came from.
+    fun showResult() = nav.navigate(Route.RESULT) {
+        popUpTo(Route.HOME)
+    }
+
+    RelationTheme {
+        AppScaffold {
+            SwipeDismissableNavHost(navController = nav, startDestination = Route.HOME) {
+                composable(Route.HOME) {
+                    HomeScreen(
+                        today = today,
+                        kept = pending.size,
+                        onTalk = { model.say(it); showResult() },
+                        onItem = { nav.navigate(Route.item(it)) },
+                        onQuestion = { nav.navigate(Route.which(it)) },
+                    )
+                }
+                composable(Route.ITEM) { entry ->
+                    val item = entry.arguments?.getString("at")?.toIntOrNull()
+                        ?.let { today?.items?.getOrNull(it) }
+                    if (item == null) {
+                        nav.popBackStack()
+                    } else {
+                        ItemScreen(item) { make -> model.act(make); showResult() }
+                    }
+                }
+                composable(Route.WHICH) { entry ->
+                    val question = entry.arguments?.getString("at")?.toIntOrNull()
+                        ?.let { today?.questions?.getOrNull(it) }
+                    if (question == null) {
+                        nav.popBackStack()
+                    } else {
+                        WhichScreen(question) { make -> model.act(make); showResult() }
+                    }
+                }
+                composable(Route.RESULT) {
+                    ResultScreen(
+                        outcome = outcome,
+                        onAct = { make -> model.act(make) },
+                        onClose = { nav.popBackStack(Route.HOME, inclusive = false) },
+                    )
+                }
+            }
+        }
+    }
+}

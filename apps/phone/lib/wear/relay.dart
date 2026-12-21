@@ -1,0 +1,233 @@
+import 'dart:async';
+
+import '../core/api/api_client.dart';
+import '../core/api/errors.dart';
+import '../core/api/models.dart';
+import '../core/api/relation_api.dart';
+import '../core/outbox/outbox.dart';
+import '../core/today.dart';
+
+/// Builds one reply (`reply_*.json`) for the request being answered.
+typedef Reply = Json Function(
+  String status, {
+  String? message,
+  List<String> lines,
+  List<Json> offers,
+  Json? question,
+  String? answer,
+});
+
+/// The phone's half of the watch protocol (`apps/protocol`): a request from
+/// the watch becomes the same call the phone's own screens make — through
+/// the same [RelationApi] and the same [Outbox] — and its answer becomes a
+/// reply the watch renders as is. The watch decides nothing and holds no
+/// credential; this class adds no behaviour of its own beyond translating.
+class WearRelay {
+  WearRelay({required this.api, required this.outbox});
+
+  final RelationApi api;
+  final Outbox outbox;
+
+  static const protocol = 1;
+
+  /// One request in, one reply out (never throws: every failure is a status).
+  Future<Json> handle(Json request) async {
+    final id = request['id'] as String? ?? '';
+    Json reply(
+      String status, {
+      String? message,
+      List<String> lines = const [],
+      List<Json> offers = const [],
+      Json? question,
+      String? answer,
+    }) => {
+      'id': id,
+      'status': status,
+      'message': message,
+      'lines': lines,
+      'offers': offers,
+      'question': question,
+      'answer': answer,
+    };
+    try {
+      switch (request['op']) {
+        case 'say':
+          final text = (request['text'] as String? ?? '').trim();
+          if (text.isEmpty) {
+            return reply('refused', message: 'I did not catch that.');
+          }
+          return switch (await outbox.submit(Capture.text(text, key: id))) {
+            Delivered(:final answer) => _result(MessageResult(answer), reply),
+            Waiting() => reply(
+              'kept',
+              message:
+                  'Kept on your phone — it goes out when you are back online.',
+            ),
+            Undeliverable(:final message) => reply('refused', message: message),
+          };
+        case 'select':
+          final note = await api.selectReference(
+            _int(request, 'reference_id'),
+            (request['candidate_id'] as num?)?.toInt(),
+          );
+          return _note(note, reply);
+        case 'touch':
+          return _note(
+            await api.touch(
+              _int(request, 'entity_id'),
+              request['channel'] as String,
+              key: id,
+            ),
+            reply,
+          );
+        case 'done':
+          await api.resolveLoop(
+            _int(request, 'fact_id'),
+            series: request['series'] == true,
+          );
+          return reply(
+            'done',
+            message: request['series'] == true ? 'Stopped repeating' : 'Done!',
+          );
+        case 'snooze':
+          await api.snoozeFact(
+            _int(request, 'fact_id'),
+            request['by'] as String,
+          );
+          return reply(
+            'done',
+            message: request['by'] == '1h' ? 'In an hour' : 'Tomorrow',
+          );
+        case 'quiet':
+          await api.quiet(_int(request, 'entity_id'), _int(request, 'days'));
+          return reply('done', message: 'Not this week');
+        case 'refresh':
+          return reply('done');
+        default:
+          return reply(
+            'refused',
+            message: 'This phone app is older than the watch app.',
+          );
+      }
+    } on SignedOut {
+      return reply(
+        'signed_out',
+        message: 'Open relationOs on your phone to sign in.',
+      );
+    } on ApiException catch (e) {
+      return e.transient
+          ? reply(
+              'offline',
+              message: "I can't reach your server right now — try again in a moment.",
+            )
+          : reply('refused', message: e.message);
+    }
+  }
+
+  /// Today, cut to the wrist (`today.json`).
+  Future<Json> today({required bool signedIn}) async {
+    if (!signedIn) {
+      return {
+        'version': protocol,
+        'signed_in': false,
+        'waiting': outbox.waiting.length,
+        'questions': <Json>[],
+        'items': <Json>[],
+      };
+    }
+    final DuePage due;
+    final ReferencePage refs;
+    try {
+      (due, refs) = await (api.due(), api.references()).wait;
+    } on ParallelWaitError<
+      (DuePage?, ReferencePage?),
+      (AsyncError?, AsyncError?)
+    > catch (e) {
+      // both reads ran at once; the caller sees the failure as itself
+      final error = e.errors.$1 ?? e.errors.$2!;
+      Error.throwWithStackTrace(error.error, error.stackTrace);
+    }
+    final d = TodayDigest(due.due);
+    Json item(String kind, DueItem i, {bool withFact = false}) {
+      final first = i.briefing.firstOrNull;
+      return {
+        'kind': kind,
+        'entity_id': i.entityId,
+        'entity': i.entity,
+        'lead': i.lead,
+        'lines': [for (final f in i.briefing) f.text],
+        'fact_id': withFact ? first?.factId : null,
+        'repeats': withFact && first?.recurrence != null,
+      };
+    }
+
+    return {
+      'version': protocol,
+      'signed_in': true,
+      'waiting': outbox.waiting.length,
+      'questions': [for (final r in refs.references.take(3)) _question(r)],
+      'items': [
+        for (final i in d.meetings) item('meeting', i),
+        for (final i in d.reminders) item('reminder', i, withFact: true),
+        for (final i in d.reach) item('reach', i),
+        for (final i in d.dated) item('date', i),
+        for (final i in d.ideas) item('suggest', i),
+      ],
+    };
+  }
+
+  static int _int(Json j, String k) => (j[k] as num).toInt();
+
+  static Json _question(Reference r) => {
+    'reference_id': r.id,
+    'reference': r.reference,
+    'transcript': r.transcript,
+    'allow_new': r.allowNew,
+    'candidates': [
+      for (final c in r.candidates)
+        {'id': c.id, 'name': c.name, 'hint': c.hint},
+    ],
+  };
+
+  Json _result(MessageResult m, Reply reply) {
+    if (m.isQuestion) return reply('done', answer: m.answer);
+    if (m.isChitchat) return reply('done', answer: m.reply);
+    if (m.isCorrection) {
+      final c = m.correction;
+      return reply(
+        'done',
+        message: c.hint ?? 'Fixed!',
+        lines: [for (final f in c.facts) '${f.name} · ${f.text}'],
+      );
+    }
+    return _note(m.note, reply);
+  }
+
+  Json _note(NoteResult n, Reply reply) {
+    if (n.parked) {
+      final r = n.pendingReferences.first;
+      return reply(
+        'ask',
+        message: 'Which ${r.reference} did you mean?',
+        question: _question(r),
+      );
+    }
+    if (n.wroteNothing) {
+      return reply('done', message: 'Nothing worth saving from that.');
+    }
+    return reply(
+      'done',
+      message: n.replayed ? 'Already saved' : 'Saved!',
+      lines: [
+        for (final f in n.facts) '${f.name} · ${f.text}',
+        for (final g in n.gifts) '${g.name} · ${g.direction} ${g.item}',
+        for (final e in n.edges) '${e.a} ${e.relation} ${e.b}',
+        for (final c in n.contacts) '${c.name} · ${c.channel} ${c.value}',
+      ],
+      offers: [
+        for (final o in n.loopOffers)
+          {'fact_id': o.factId, 'text': '${o.text} · ${o.name}'},
+      ],
+    );
+  }
+}

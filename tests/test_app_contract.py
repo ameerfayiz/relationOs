@@ -1,0 +1,248 @@
+"""The phone app's contract with /v1, pinned from the server's side.
+
+The Flutter client (`apps/phone`) parses real server answers in its own tests:
+`apps/phone/test/fixtures/*.json`, one per route the app reads. Those files are
+written FROM the live server by this module (`python -m tests.test_app_contract`
+rewrites them), signed in the way the app signs in — an app session's Bearer
+token, never the bot's credential — and this test fails when an answer's SHAPE
+(its keys, the types of their values, recursively) drifts from the committed
+fixture. A server change that renames or drops a field the app reads therefore
+fails HERE, in the server's own suite, not on a user's phone; a deliberate
+change regenerates the fixtures and the Dart tests then say what the app must
+follow. Values are not compared: ids, dates and distances move every day.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import pathlib
+import sys
+
+from fastapi.testclient import TestClient
+
+from relation_os import config as cfg_mod
+from relation_os import db
+from relation_os.config import BriefingConfig, Config, ServerConfig
+from relation_os.server import create_app
+
+FIXTURES = (pathlib.Path(__file__).resolve().parent.parent
+            / "apps" / "phone" / "test" / "fixtures")
+APP_USER = db.Identity("google", "contract-user")
+
+
+class _Phrasing:
+    """The model, as far as the app can tell: prose for a question. Its words
+    are not the contract; the answer's shape is."""
+
+    def complete(self, prompt, max_tokens=1000, temperature=0.2, json_mode=False):
+        if "Question:" in prompt:
+            return "Arjun Rao's daughter got into med school, and his knee surgery is in 2d."
+        return "Hi! Good to hear from you."
+
+
+def _scenario(tmp: pathlib.Path) -> dict[str, object]:
+    """One app user's day, through the routes the app calls, in the order a
+    person would: notes (one parks on a namesake and is answered), a timed
+    reminder due now, a plan in two days, a routine, a rhythm someone is past,
+    a question, the screens' reads, the one-tap writes, the sign-in reads."""
+    build_llm = cfg_mod.build_llm
+    cfg_mod.build_llm = lambda cfg: _Phrasing()
+    try:
+        c = TestClient(create_app(Config(
+            db_path=str(tmp / "contract.db"), server=ServerConfig(),
+            briefing=BriefingConfig(hour=0, quiet_start=0, quiet_end=0))),
+            raise_server_exceptions=True)
+    finally:
+        cfg_mod.build_llm = build_llm
+    c.app.state.make_engine(str(APP_USER))          # what sign-in provisions
+    tokens = c.app.state.sessions.create(APP_USER, "Pixel 8")
+    h = {"Authorization": f"Bearer {tokens.access_token}"}
+    out: dict[str, object] = {"sign_in": {**tokens.public(), "providers": ["google"]}}
+    key = iter(range(1, 10_000))
+
+    def call(method, path, body=None, keyed=False, **params):
+        headers = dict(h)
+        if keyed:
+            headers["Idempotency-Key"] = f"app:contract-{next(key)}"
+        r = c.request(method, "/v1" + path, json=body, params=params or None,
+                      headers=headers)
+        assert r.status_code == 200, (path, r.status_code, r.text)
+        return r.json()
+
+    call("POST", "/tenant/tz", {"tz": "UTC"})
+    now = dt.datetime.now(dt.timezone.utc)
+    due = now - dt.timedelta(minutes=5)
+    soon = (now + dt.timedelta(days=2)).date().isoformat()
+    long_ago = (now - dt.timedelta(days=60)).date().isoformat()
+    out["message_note"] = call("POST", "/message", {
+        "text": "person: Arjun Rao; fam: daughter got into med school; "
+                f"hea: knee surgery @{soon}; contact: phone +91 98450 00000; "
+                "gift: Deep Work; loop: return his tripod; edge: me friend Arjun Rao"},
+        keyed=True)
+    call("POST", "/message", {"text": f"person: Meera; call: @{long_ago}"}, keyed=True)
+    call("POST", "/message", {"text": f"person: me; loop: call the plumber "
+                                      f"@{due.date().isoformat()} {due:%H:%M}"},
+         keyed=True)
+    call("POST", "/message", {"text": f"person: me; loop: pay rent @{soon} 09:00 !monthly"},
+         keyed=True)
+    call("POST", "/message", {"text": f"person: me; loop: take BP meds "
+                                      f"@{now.date().isoformat()} 23:59 !daily"},
+         keyed=True)
+    call("POST", "/message", {"text": "person: Arjun; int: chess"}, keyed=True)
+    parked = call("POST", "/message",
+                  {"text": "person: another Arjun; wrk: works at Zoho"}, keyed=True)
+    out["message_parked"] = parked
+    out["references"] = call("GET", "/references")
+    ref = parked["pending_references"][0]
+    out["select_reference"] = call(
+        "POST", f"/references/{ref['id']}/select",
+        {"candidate_id": ref["candidates"][0]["id"]})
+    out["message_done"] = call("POST", "/message", {
+        "text": "person: Arjun Rao; done: returned his tripod"}, keyed=True)
+    out["message_question"] = call("POST", "/message",
+                                   {"text": "what do I know about Arjun Rao?"}, keyed=True)
+    out["message_chitchat"] = call("POST", "/message", {"text": "hi"}, keyed=True)
+    people = call("GET", "/entities", view="name", limit=50)
+    arjun = next(e["id"] for e in people["entities"]
+                 if e["canonical_name"] == "Arjun Rao")
+    meera = next(e["id"] for e in people["entities"]
+                 if e["canonical_name"] == "Meera")
+    call("PUT", f"/entities/{meera}/cadence", {"every_days": 30})
+    out["due_briefings"] = call("GET", "/due-briefings")
+    out["entities"] = call("GET", "/entities", view="name", limit=50)
+    out["entities_overdue"] = call("GET", "/entities", view="overdue", limit=50)
+    out["card"] = call("GET", "/facts", entity_id=arjun, limit=20)
+    out["card_me"] = call("GET", "/facts", person="me", limit=20)
+    out["graph"] = call("GET", "/graph", entity_id=arjun)
+    out["agenda"] = call("GET", "/agenda", days=7)
+    out["routines"] = call("GET", "/routines")
+    out["notes_search"] = call("GET", "/notes", q="tripod")
+    out["touch"] = call("POST", f"/entities/{arjun}/touch", {"channel": "call"}, keyed=True)
+    out["cadence"] = call("PUT", f"/entities/{arjun}/cadence", {"every_days": 14})
+    out["quiet"] = call("POST", f"/entities/{meera}/snooze", {"days": 7})
+    plumber = next(i for i in out["due_briefings"]["due"] if i["reason"] == "reminder")
+    out["snooze"] = call("POST", f"/facts/{plumber['briefing'][0]['fact_id']}/snooze",
+                         {"by": "1h"})
+    loop = next(f for f in out["card"]["facts"] if f["is_loop"])
+    out["resolve"] = call("POST", f"/loops/{loop['fact_id']}/resolve")
+    out["auth_sessions"] = call("GET", "/auth/sessions")
+    out["auth_link"] = call("POST", "/auth/link")
+    return out
+
+
+def _shape(value):
+    """What a client can rely on: dict keys (recursively), the kind of every
+    value, a list by the union of its elements' shapes. None is 'nullable',
+    compatible with any kind (a field that is sometimes null)."""
+    if isinstance(value, dict):
+        return {k: _shape(v) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        merged: object = None
+        for v in value:
+            merged = _merge(merged, _shape(v))
+        return [merged]
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    return type(value).__name__
+
+
+def _merge(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {k: _merge(a.get(k), b.get(k)) for k in sorted({*a, *b})}
+    if isinstance(a, list) and isinstance(b, list):
+        return [_merge(a[0], b[0])]
+    return a
+
+
+def _compatible(want, got, path="$") -> list[str]:
+    """Where `got` (the live answer) breaks what `want` (the committed
+    fixture) promised: a missing key, a changed kind. Keys the server adds
+    are fine; an empty list or a null on either side promises nothing."""
+    if want is None or got is None:
+        return []
+    if isinstance(want, dict):
+        if not isinstance(got, dict):
+            return [f"{path}: was an object"]
+        out = []
+        for k, v in want.items():
+            if k not in got:
+                out.append(f"{path}.{k}: missing")
+            else:
+                out += _compatible(v, got[k], f"{path}.{k}")
+        return out
+    if isinstance(want, list):
+        if not isinstance(got, list):
+            return [f"{path}: was a list"]
+        return _compatible(want[0], got[0], f"{path}[]")
+    return [] if want == got else [f"{path}: was {want}, now {got}"]
+
+
+def test_the_server_still_answers_what_the_phone_app_reads(tmp_path):
+    live = _scenario(tmp_path)
+    assert sorted(p.stem for p in FIXTURES.glob("*.json")) == sorted(live), (
+        "fixtures and scenario disagree: run `python -m tests.test_app_contract`")
+    broken = {}
+    for name, answer in live.items():
+        fixture = json.loads((FIXTURES / f"{name}.json").read_text())
+        problems = _compatible(_shape(fixture), _shape(answer))
+        if problems:
+            broken[name] = problems
+    assert not broken, (
+        "the server's answers no longer match what apps/phone parses "
+        "(regenerate with `python -m tests.test_app_contract` and update the "
+        f"app): {json.dumps(broken, indent=1)}")
+
+
+def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
+    """A fixture that never shows a reminder, a parked question or an offered
+    loop would pin nothing about them."""
+    live = _scenario(tmp_path)
+    reasons = {i["reason"] for i in live["due_briefings"]["due"]}
+    assert {"reminder", "date", "overdue"} <= reasons
+    assert live["message_parked"]["pending_references"]
+    assert live["message_done"]["loop_offers"]
+    assert live["message_question"]["intent"] == "question"
+    assert live["message_chitchat"]["intent"] == "chitchat"
+    assert live["card"]["contacts"] and live["card"]["gifts"]
+    assert live["agenda"]["items"] and live["routines"]["routines"]
+    assert live["notes_search"]["notes"]
+
+
+def _placeholders(value):
+    """A committed fixture carries no token-shaped string: a secret scanner
+    cannot tell a dead test token from a live one, and nobody should have to."""
+    if isinstance(value, dict):
+        return {k: ("<" + k + ">" if k in _SECRETS else _placeholders(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_placeholders(v) for v in value]
+    return value
+
+
+_SECRETS = {"access_token", "refresh_token", "code"}
+
+
+def main() -> None:
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        live = _scenario(pathlib.Path(tmp))
+    FIXTURES.mkdir(parents=True, exist_ok=True)
+    for old in FIXTURES.glob("*.json"):
+        old.unlink()
+    for name, answer in live.items():
+        answer = _placeholders(answer)
+        (FIXTURES / f"{name}.json").write_text(
+            json.dumps(answer, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+    print(f"wrote {len(live)} fixtures to {FIXTURES}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,32 @@
+{
+  "aliases": [],
+  "contacts": [],
+  "edges": [],
+  "facts": [],
+  "gifts": [],
+  "intent": "note",
+  "loop_offers": [],
+  "note_id": 7,
+  "pending_confirms": [],
+  "pending_references": [
+    {
+      "allow_new": true,
+      "candidates": [
+        {
+          "hint": "your friend",
+          "id": 1,
+          "kind": "person",
+          "name": "Arjun Rao"
+        }
+      ],
+      "conflict": null,
+      "id": 2,
+      "kind": "person",
+      "pronoun": false,
+      "reference": "Arjun",
+      "suspected_new": true
+    }
+  ],
+  "replayed": false,
+  "revises_note_id": null
+}

@@ -1,0 +1,11 @@
+{
+  "access_token": "<access_token>",
+  "expires_in": 900,
+  "providers": [
+    "google"
+  ],
+  "refresh_expires_in": 5184000,
+  "refresh_token": "<refresh_token>",
+  "session_id": 1,
+  "token_type": "Bearer"
+}

@@ -1,0 +1,27 @@
+{
+  "entities": [
+    {
+      "canonical_name": "Arjun Rao",
+      "facts": 5,
+      "id": 1,
+      "kind": "person",
+      "last_touch": null,
+      "open_loops": 1
+    },
+    {
+      "canonical_name": "Meera",
+      "facts": 1,
+      "id": 2,
+      "kind": "person",
+      "last_touch": {
+        "ago": "9w ago",
+        "channel": "call",
+        "date": "2026-10-22"
+      },
+      "open_loops": 0
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 2
+}

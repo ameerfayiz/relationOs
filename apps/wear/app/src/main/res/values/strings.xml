@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">relationOs</string>
+    <string name="tile_label">relationOs today</string>
+
+    <string name="talk">Talk to Pip</string>
+    <string name="listening_prompt">Tell me about someone</string>
+    <string name="nothing_today">All clear today</string>
+    <plurals name="things_today">
+        <item quantity="one">One thing for today</item>
+        <item quantity="other">%1$d things for today</item>
+    </plurals>
+    <plurals name="kept_on_watch">
+        <item quantity="one">One note kept on your watch</item>
+        <item quantity="other">%1$d notes kept on your watch</item>
+    </plurals>
+    <plurals name="waiting_on_phone">
+        <item quantity="one">One note waiting on your phone</item>
+        <item quantity="other">%1$d notes waiting on your phone</item>
+    </plurals>
+    <string name="signed_out">Open relationOs on your phone to sign in.</string>
+    <string name="no_today">Open relationOs on your phone once — today shows up here.</string>
+    <string name="which">Which %1$s?</string>
+    <string name="someone_new">Someone new</string>
+    <string name="questions">Waiting on you</string>
+    <string name="today">Today</string>
+
+    <string name="done">Done</string>
+    <string name="in_an_hour">In 1 hour</string>
+    <string name="tomorrow">Tomorrow</string>
+    <string name="stop_repeating">Stop repeating</string>
+    <string name="called">Called</string>
+    <string name="messaged">Messaged</string>
+    <string name="not_this_week">Not this week</string>
+    <string name="finish_this">Does that finish this?</string>
+    <string name="yes_done">Yes, done</string>
+    <string name="ok">OK</string>
+
+    <string name="status_done">Got it!</string>
+    <string name="status_kept">Kept on your watch — it goes to your phone when it is near.</string>
+    <string name="status_offline">Your phone is not near — try again in a moment.</string>
+    <string name="status_refused">I did not catch that.</string>
+    <string name="status_signed_out">Open relationOs on your phone to sign in.</string>
+    <string name="thinking">Thinking…</string>
+</resources>

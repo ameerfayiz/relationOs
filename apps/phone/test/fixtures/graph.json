@@ -1,0 +1,27 @@
+{
+  "edges": [
+    {
+      "a": 0,
+      "a_name": "me",
+      "attrs": null,
+      "b": 1,
+      "b_name": "Arjun Rao",
+      "edge_id": 1,
+      "relation": "friend"
+    }
+  ],
+  "nodes": [
+    {
+      "id": 0,
+      "importance": 1.0,
+      "kind": "self",
+      "name": "me"
+    },
+    {
+      "id": 1,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Arjun Rao"
+    }
+  ]
+}

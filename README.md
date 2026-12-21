@@ -302,12 +302,15 @@ loop resolution, slice format — is the production algorithm, not a mock.
 The engine is not ported to the device. The graph, the model calls and every
 decision stay on this server; apps render its answers.
 
-- **Phone (Flutter)** — a thin `/v1` client like the Mini App: it computes no
-  date and guesses no intent, sends one `Idempotency-Key` per action, and queues
-  a note taken offline to send (exactly once) when the network returns.
-- **Wear OS (Kotlin, Compose for Wear)** — capture and glance only; talks to
-  the phone over the Wearable Data Layer, never to the server directly.
+- **Phone (Flutter, `apps/phone`)** — a thin `/v1` client like the Mini App: it
+  computes no date and guesses no intent, sends one `Idempotency-Key` per action,
+  and queues a note taken offline to send (exactly once) when the network returns.
+- **Wear OS (Kotlin, Compose for Wear, `apps/wear`)** — talk, today, one-tap
+  actions and a tile; talks to the phone over the Wearable Data Layer
+  (`apps/protocol`), never to the server directly.
 - **Server work still to do** — push delivery to devices (FCM).
+
+Build and run them: [`apps/README.md`](apps/README.md).
 
 ### Signing in from an app
 

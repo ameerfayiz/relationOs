@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "signed_in": true,
+  "waiting": 0,
+  "questions": [
+    {
+      "reference_id": 2,
+      "reference": "Arjun",
+      "transcript": "person: another Arjun; wrk: works at Zoho",
+      "allow_new": true,
+      "candidates": [
+        {
+          "id": 1,
+          "name": "Arjun Rao",
+          "hint": "works at Zoho"
+        }
+      ]
+    }
+  ],
+  "items": [
+    {
+      "kind": "reminder",
+      "entity_id": 0,
+      "entity": "me",
+      "lead": "call the plumber",
+      "lines": [
+        "call the plumber"
+      ],
+      "fact_id": 5,
+      "repeats": false
+    },
+    {
+      "kind": "reach",
+      "entity_id": 2,
+      "entity": "Meera",
+      "lead": "60 days since you called Meera (you aim for monthly)",
+      "lines": [
+        "called"
+      ],
+      "fact_id": null,
+      "repeats": false
+    }
+  ]
+}

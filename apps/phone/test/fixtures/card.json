@@ -1,0 +1,76 @@
+{
+  "briefing": [
+    3,
+    2,
+    9
+  ],
+  "contacts": [
+    {
+      "channel": "phone",
+      "value": "+91 98450 00000"
+    }
+  ],
+  "entity_id": 1,
+  "every_days": null,
+  "facts": [
+    {
+      "category": "evt",
+      "entity": "Arjun Rao",
+      "event_date": null,
+      "event_time": null,
+      "fact_id": 9,
+      "is_loop": false,
+      "text": "returned his tripod"
+    },
+    {
+      "category": "wrk",
+      "entity": "Arjun Rao",
+      "event_date": null,
+      "event_time": null,
+      "fact_id": 8,
+      "is_loop": false,
+      "text": "works at Zoho"
+    },
+    {
+      "category": "evt",
+      "entity": "Arjun Rao",
+      "event_date": null,
+      "event_time": null,
+      "fact_id": 3,
+      "is_loop": true,
+      "text": "return his tripod"
+    },
+    {
+      "category": "hea",
+      "entity": "Arjun Rao",
+      "event_date": "2026-12-23",
+      "event_time": null,
+      "fact_id": 2,
+      "is_loop": false,
+      "text": "knee surgery"
+    },
+    {
+      "category": "fam",
+      "entity": "Arjun Rao",
+      "event_date": null,
+      "event_time": null,
+      "fact_id": 1,
+      "is_loop": false,
+      "text": "daughter got into med school"
+    }
+  ],
+  "gifts": [
+    {
+      "direction": "given",
+      "event_date": null,
+      "item": "Deep Work",
+      "occasion": null
+    }
+  ],
+  "kind": "person",
+  "last_touch": null,
+  "name": "Arjun Rao",
+  "next_before": null,
+  "rhythm": null,
+  "touchable": true
+}

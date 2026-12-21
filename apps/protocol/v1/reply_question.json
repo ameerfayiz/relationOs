@@ -1,0 +1,21 @@
+{
+  "id": "wear:0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "status": "ask",
+  "message": "Which Arjun did you mean?",
+  "lines": [],
+  "offers": [],
+  "question": {
+    "reference_id": 2,
+    "reference": "Arjun",
+    "transcript": null,
+    "allow_new": true,
+    "candidates": [
+      {
+        "id": 1,
+        "name": "Arjun Rao",
+        "hint": "works at Zoho"
+      }
+    ]
+  },
+  "answer": null
+}
