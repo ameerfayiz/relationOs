@@ -11,30 +11,21 @@ import '../api/errors.dart';
 /// when it is captured and never changes: a retry of a capture the server
 /// already saved replays that answer instead of saving it twice.
 final class Capture {
-  Capture.text(this.text, {required this.key, this.revises, DateTime? at})
-      : audioPath = null,
-        at = at ?? DateTime.now();
+  Capture(this.text, {required this.key, this.revises, DateTime? at})
+      : at = at ?? DateTime.now();
 
-  Capture.audio(String path, {required this.key, DateTime? at})
-      : audioPath = path,
-        text = null,
-        revises = null,
-        at = at ?? DateTime.now();
-
-  Capture._(this.key, this.text, this.audioPath, this.revises, this.at, this.failure);
+  Capture._(this.key, this.text, this.revises, this.at, this.failure);
 
   factory Capture.fromJson(Json j) => Capture._(
         j['key'] as String,
-        j['text'] as String?,
-        j['audio'] as String?,
+        j['text'] as String,
         j['revises'] as String?,
         DateTime.fromMillisecondsSinceEpoch((j['at'] as num).toInt()),
         j['failure'] as String?,
       );
 
   final String key;
-  final String? text;
-  final String? audioPath;
+  final String text;
 
   /// The key of the capture this one edits (an edited note replaces it).
   final String? revises;
@@ -44,12 +35,9 @@ final class Capture {
   /// decides (edit and resend, or let it go) — never silently dropped.
   String? failure;
 
-  bool get isAudio => audioPath != null;
-
   Json toJson() => {
         'key': key,
         'text': text,
-        'audio': audioPath,
         'revises': revises,
         'at': at.millisecondsSinceEpoch,
         'failure': failure,
@@ -96,7 +84,11 @@ final class FileOutboxStore implements OutboxStore {
     if (!await file.exists()) return [];
     try {
       final list = jsonDecode(await file.readAsString()) as List<Object?>;
-      return [for (final j in list) Capture.fromJson(j as Json)];
+      return [
+        for (final j in list.cast<Json>())
+          // An early build queued recordings, which have no words to send.
+          if (j['text'] is String) Capture.fromJson(j),
+      ];
     } on FormatException {
       return [];
     }
@@ -194,7 +186,6 @@ class Outbox extends ChangeNotifier {
   Future<void> discard(Capture capture) async {
     _queue.remove(capture);
     await _store.save(_queue);
-    await _deleteAudio(capture);
     notifyListeners();
   }
 
@@ -234,7 +225,6 @@ class Outbox extends ChangeNotifier {
       _attempt = 0;
       _queue.remove(capture);
       await _store.save(_queue);
-      await _deleteAudio(capture);
       _lastError.remove(capture.key);
       onDelivered?.call(capture, answer);
       _finish(capture, Delivered(answer));
@@ -257,16 +247,6 @@ class Outbox extends ChangeNotifier {
   void _schedule(Duration? hint) {
     final wait = backoff(_attempt++);
     _retry = Timer(hint != null && hint > wait ? hint : wait, () => unawaited(drain()));
-  }
-
-  Future<void> _deleteAudio(Capture capture) async {
-    final path = capture.audioPath;
-    if (path == null) return;
-    try {
-      await File(path).delete();
-    } on FileSystemException {
-      // already gone
-    }
   }
 
   static Duration _backoff(int attempt) =>

@@ -17,12 +17,6 @@ class RelationApi {
       MessageResult(await client.post('/message',
           body: {'text': text, 'revises': ?revises}, key: key));
 
-  /// A voice note: transcribed by the server, always saved as a note.
-  Future<NoteResult> audioNote(List<int> bytes, String filename,
-          {required String key}) async =>
-      NoteResult(await client.upload('/notes/audio',
-          field: 'file', bytes: bytes, filename: filename, key: key));
-
   Future<ReferencePage> references() async =>
       ReferencePage(await client.get('/references'));
 

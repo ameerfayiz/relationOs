@@ -56,7 +56,7 @@ class WearRelay {
           if (text.isEmpty) {
             return reply('refused', message: 'I did not catch that.');
           }
-          return switch (await outbox.submit(Capture.text(text, key: id))) {
+          return switch (await outbox.submit(Capture(text, key: id))) {
             Delivered(:final answer) => _result(MessageResult(answer), reply),
             Waiting() => reply(
               'kept',

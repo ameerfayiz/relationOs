@@ -295,7 +295,7 @@ class _Failed extends StatelessWidget {
     return Bubble(
       tone: Palette.coral,
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(capture.text ?? 'A voice note', style: Txt.strong, maxLines: 2,
+        Text(capture.text, style: Txt.strong, maxLines: 2,
             overflow: TextOverflow.ellipsis),
         Text(capture.failure ?? '', style: Txt.small),
         const SizedBox(height: 8),

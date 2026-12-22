@@ -113,7 +113,7 @@ void main() {
     await tester.pumpWidget(MediaQuery(
       data: const MediaQueryData(disableAnimations: true),
       child: Services(api: api, account: account, outbox: outbox, changes: changes,
-          recorder: NoRecorder(), child: const RelationApp()),
+          dictation: FakeDictation(), child: const RelationApp()),
     ));
     await account.start();
     Future<void> settle() async {           // Pip never stops moving

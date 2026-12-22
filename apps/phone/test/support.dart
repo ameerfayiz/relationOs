@@ -13,7 +13,7 @@ import 'package:relationos/core/auth/account.dart';
 import 'package:relationos/core/changes.dart';
 import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
-import 'package:relationos/features/talk/recorder.dart';
+import 'package:relationos/features/talk/dictation.dart';
 
 /// A real server answer, written by `python -m tests.test_app_contract`.
 Json fixture(String name) =>
@@ -93,17 +93,24 @@ class FakeServer {
           client: client);
 }
 
-class NoRecorder implements VoiceRecorder {
+/// A recognizer that hears [takes] in turn (null = the user backed out),
+/// then nothing; [installed] false is a phone without one.
+class FakeDictation implements Dictation {
+  FakeDictation([this.takes = const [], this.installed = true]);
+  final List<String?> takes;
+  final bool installed;
+  int heard = 0;
+
   @override
-  Future<bool> start(String key) async => false;
-  @override
-  Future<String?> stop() async => null;
-  @override
-  Future<void> cancel() async {}
+  Future<String?> listen() async {
+    if (!installed) throw const DictationUnavailable();
+    return heard < takes.length ? takes[heard++] : null;
+  }
 }
 
 /// The app's services over a [FakeServer], as `main.dart` wires them.
-Services services(FakeServer server, {required Widget child, Outbox? outbox}) {
+Services services(FakeServer server, {required Widget child, Outbox? outbox,
+    Dictation? dictation}) {
   final client = server.api();
   final api = RelationApi(client);
   final changes = Changes();
@@ -116,7 +123,7 @@ Services services(FakeServer server, {required Widget child, Outbox? outbox}) {
     account: Account(api: api, anonymous: server.api(credential: const NoCredential())),
     outbox: box,
     changes: changes,
-    recorder: NoRecorder(),
+    dictation: dictation ?? FakeDictation(),
     telegramBot: 'relationos_bot',
     child: child,
   );

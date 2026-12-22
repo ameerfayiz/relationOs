@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../features/ask/ask_screen.dart';
+import '../features/chat/chat_screen.dart';
 import '../features/people/people_screen.dart';
 import '../features/talk/conversation.dart';
 import '../features/today/today_screen.dart';
@@ -10,7 +10,8 @@ import '../features/you/you_screen.dart';
 import '../ui/theme.dart';
 import 'services.dart';
 
-/// The four tabs and Pip's talk button in the middle. Coming back to the
+/// The four tabs and Pip's talk button in the middle: it opens Chat and
+/// listens, from any tab. Coming back to the
 /// app sends what the outbox holds and refreshes every screen (the bot may
 /// have written meanwhile).
 class Shell extends StatefulWidget {
@@ -23,7 +24,10 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
   int _tab = 0;
 
-  static const _tabs = [TodayScreen(), PeopleScreen(), AskScreen(), YouScreen()];
+  static const _chat = 2;
+  final _conversation = GlobalKey<ConversationState>();
+  late final _tabs = [const TodayScreen(), const PeopleScreen(),
+    ChatScreen(conversation: _conversation), const YouScreen()];
 
   @override
   void initState() {
@@ -45,13 +49,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     services.changes.bump();
   }
 
-  void _talk() => Navigator.of(context).push(MaterialPageRoute<void>(
-        fullscreenDialog: true,
-        builder: (_) => Scaffold(
-          appBar: AppBar(title: const Text('New note')),
-          body: const Conversation(voiceFirst: true, hint: 'Or type it…'),
-        ),
-      ));
+  void _talk() {
+    setState(() => _tab = _chat);
+    unawaited(_conversation.currentState!.talk());     // IndexedStack keeps every tab alive
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -96,7 +97,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                 ),
               ),
             ),
-            item(2, Icons.chat_rounded, 'Ask'),
+            item(_chat, Icons.chat_rounded, 'Chat'),
             item(3, Icons.face_rounded, 'You'),
           ]),
         ),
