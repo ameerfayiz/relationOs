@@ -357,8 +357,10 @@ def test_compose_layout_matches_the_docker_config():
     host, port = o["server_url"].removeprefix("http://").split(":")
     assert host == "server" and int(port) == cfg_mod.ServerConfig().port
     assert f":{port}/health" in " ".join(services["server"]["healthcheck"]["test"])
-    # Not published by default: the bot reaches it on the compose network.
-    assert "ports" not in services["server"]
+    # Published on the config's port, so the phone app reaches it; the bot,
+    # which serves nothing, publishes nothing.
+    assert services["server"]["ports"] == [f"{port}:{port}"]
+    assert "ports" not in services["bot"]
 
 
 def test_build_context_is_an_allow_list_and_covers_every_copy():

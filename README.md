@@ -137,8 +137,8 @@ backups taken before, so rotate them.
 
 One image runs every program: `serve` (default) and `bot`, plus any CLI
 command. `compose.yaml` runs the server and the bot from it; the server keeps
-the database and photos in the `data` volume and is not published — the bot
-reaches it on the compose network.
+the database and photos in the `data` volume and is published on port 8321, so
+the phone app reaches it on your network; the bot uses the compose network.
 
 ```bash
 docker compose build
@@ -157,9 +157,10 @@ rebuild; uid 0 is refused — the service never runs as root).
   SQLite file: never `--scale server=2`, never a second `serve` on the same file.
 - **Keep the volume on local disk.** SQLite locking is unreliable on network
   filesystems (NFS, SMB, most cloud file shares).
-- **Exposing the API** (a web UI, a reverse proxy on the host): uncomment
-  `ports: ["127.0.0.1:8321:8321"]` and terminate TLS in the proxy — the
-  internal token must never cross a network in plain HTTP.
+- **On a host the internet can reach**, change the server's `ports` to
+  `["127.0.0.1:8321:8321"]` and terminate TLS in a reverse proxy — the default
+  is plain HTTP on every interface, for a network you trust, and Docker's
+  published ports bypass `ufw`.
 - **Backups** while it runs, into the volume, then off the host:
   `docker compose exec server relation-os --config /config/config.yaml backup`
   and `docker compose cp server:/data/backups ./backups` (photos: `server:/data/media`).

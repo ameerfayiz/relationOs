@@ -44,7 +44,7 @@ flutter build apk --debug          # no defines
 
 On the laptop, in `config.yaml`: `server.host: 0.0.0.0` and a
 `server.internal_token` (`relation-os init-config` writes one), then
-`relation-os serve`. The app's first screen asks for the laptop's address
+`relation-os serve` (or `docker compose up -d`, which publishes port 8321). The app's first screen asks for the laptop's address
 (`192.168.1.5`, port 8321 unless you type one), that token, and whose memories
 to open (`dev:me`, or `telegram:<id>` to share them with the bot). It connects
 only once the server has answered, remembers it, and "Change" on the You tab
