@@ -166,6 +166,10 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
     out["same_person_answer"] = call(
         "POST", f"/same-person/{out['same_person']['questions'][0]['id']}", {"same": True})
     out["recap"] = call("GET", "/recap")
+    zoho = next(n["id"] for n in out["graph_me"]["nodes"] if n["name"] == "Zoho")
+    out["archive"] = call("PUT", f"/entities/{zoho}/archived", {"archived": True})
+    out["entities_archived"] = call("GET", "/entities", view="archived")
+    out["forget_entity"] = call("POST", f"/forget-entity/{zoho}", keyed=True)
     out["push_app"] = call("PUT", "/notifications/app", {"on": True})
     out["claim"] = call("POST", "/due-briefings/claim")
     out["ack"] = call("POST", "/notifications/ack",
@@ -266,6 +270,8 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert live["agenda"]["items"] and live["routines"]["routines"]
     assert live["notes_search"]["notes"]
     assert [n["name"] for n in live["message_correction"]["retired_names"]] == ["Meeru"]
+    assert live["archive"]["archived"] and live["forget_entity"]["forgotten"]
+    assert [e["archived"] for e in live["entities_archived"]["entities"]] == [True]
     assert live["graph_me"]["edges"] and live["graph_me"]["path"] is None
     assert len(live["graph_far"]["path"]) == 2      # you -> Meera -> Zoho
     assert live["todos"]["total"] == len(live["todos"]["facts"]) > 0

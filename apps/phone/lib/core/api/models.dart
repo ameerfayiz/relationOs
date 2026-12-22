@@ -60,6 +60,9 @@ extension type const EntityRow(Json raw) {
   /// What tells them apart ("your friend", "works at Zoho").
   String? get hint => _strOr(raw, 'hint');
 
+  /// Put away: only on the archived shelf, or found by typing its name.
+  bool get archived => _bool(raw, 'archived');
+
   /// Only in the `overdue` view: days past the rhythm.
   int? get overdueDays => _intOr(raw, 'overdue_days');
 }
@@ -533,6 +536,17 @@ extension type const RenameResult(Json raw) {
       [for (final c in _list(raw, 'candidates')) Candidate(c)];
 }
 
+/// `PUT /entities/{id}/archived`.
+extension type const ArchiveResult(Json raw) {
+  String get name => _str(raw, 'name');
+  bool get archived => _bool(raw, 'archived');
+}
+
+/// `POST /forget-entity/{id}`.
+extension type const ForgetResult(Json raw) {
+  String get name => _str(raw, 'name');
+}
+
 extension type const PersonCard(Json raw) {
   Json? get ambiguous => _obj(raw, 'ambiguous');
   List<Candidate> get ambiguousCandidates => [
@@ -542,6 +556,7 @@ extension type const PersonCard(Json raw) {
   int get entityId => _int(raw, 'entity_id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+  bool get archived => _bool(raw, 'archived');
 
   /// Who they are in a few words ("works at Zoho"); null for you.
   String? get hint => _strOr(raw, 'hint');

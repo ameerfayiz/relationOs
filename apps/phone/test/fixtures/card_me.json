@@ -1,5 +1,6 @@
 {
   "also": [],
+  "archived": false,
   "briefing": [
     7,
     5,
@@ -40,10 +41,10 @@
       "entity": "me",
       "entity_id": 0,
       "event_date": "2026-12-22",
-      "event_time": "05:59",
+      "event_time": "06:40",
       "fact_id": 5,
       "is_loop": true,
-      "label": "Tue 22 Dec, 05:59",
+      "label": "Tue 22 Dec, 06:40",
       "said": "22 Dec",
       "text": "call the plumber",
       "title": "Call the plumber"

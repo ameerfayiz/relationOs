@@ -27,6 +27,9 @@ FACT_STATUSES = ("active", "resolved", "stale")
 EDGE_STATUSES = ("active", "stale")
 # Gifts and contacts retire like edges (migration 5): believed, or not any more.
 GIFT_STATUSES = CONTACT_STATUSES = ALIAS_STATUSES = EDGE_STATUSES
+# Where an entity stands (migration 21): current, put away by the user (in no
+# list, never brought up, still known by name), or forgotten.
+ENTITY_STATUSES = ("active", "archived", "stale")
 # Why an import asked whether two people are one, strongest sign first, and
 # where the question stands (same_person, migration 19; a "yes" is a merge).
 SAME_PERSON_REASONS = ("identifier", "name")
@@ -921,6 +924,21 @@ def _v20_recap_indexes(con: sqlite3.Connection) -> None:
                 "WHERE created_at IS NOT NULL")
 
 
+def _v21_entity_status(con: sqlite3.Connection) -> None:
+    """People, places and things are put away or forgotten (`entity.status`,
+    ENTITY_STATUSES) — by status, like every other row (invariant 1). The
+    archived shelf reads `entity_archived`: partial, so only a read that asks
+    for it can use it. Bringing someone back can make their reminder due now,
+    so a status change wakes the pusher like the writes of migration 16."""
+    con.execute("ALTER TABLE entity ADD COLUMN status TEXT NOT NULL "
+                "DEFAULT 'active'")
+    con.execute("CREATE INDEX entity_archived ON entity(tenant_id) "
+                "WHERE status='archived'")
+    con.execute("CREATE TRIGGER entity_push_status AFTER UPDATE OF status "
+                "ON entity BEGIN UPDATE tenant SET push_at=0 "
+                "WHERE id=NEW.tenant_id AND push_at<>0; END")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -949,6 +967,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(18, "an app takes its user's pushes first", _v18_push_app),
     Migration(19, "same-person questions an import leaves", _v19_same_person),
     Migration(20, "recap: notes and entities by when", _v20_recap_indexes),
+    Migration(21, "entities are archived or forgotten", _v21_entity_status),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

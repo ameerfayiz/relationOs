@@ -60,7 +60,7 @@ class RelationApi {
       client.post('/facts/$factId/snooze', body: {'by': by});
 
   // ---- people --------------------------------------------------------------
-  /// [view]: name | recent | overdue.
+  /// [view]: name | recent | overdue | archived.
   Future<EntityPage> entities(
           {String? q, String view = 'name', String? kind, int? circle,
           int limit = 50, int offset = 0}) async =>
@@ -90,6 +90,15 @@ class RelationApi {
   /// Why a fact is believed: every version, with the words it came from.
   Future<FactHistory> factHistory(int factId) async =>
       FactHistory(await client.get('/facts/$factId'));
+
+  /// Forget someone or something and everything known about it.
+  Future<ForgetResult> forgetEntity(int entityId, {required String key}) async =>
+      ForgetResult(await client.post('/forget-entity/$entityId', key: key));
+
+  /// Put away — in no list, never brought up, still remembered — or back.
+  Future<ArchiveResult> archive(int entityId, {required bool archived}) async =>
+      ArchiveResult(await client.put('/entities/$entityId/archived',
+          body: {'archived': archived}));
 
   /// Take a fact back (it stays in history, marked stale).
   Future<Json> forget(int factId) => client.post('/forget/$factId');

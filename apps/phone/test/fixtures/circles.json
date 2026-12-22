@@ -1,6 +1,7 @@
 {
   "entities": [
     {
+      "archived": false,
       "canonical_name": "Book club",
       "facts": 0,
       "hint": "Arjun Rao member of",

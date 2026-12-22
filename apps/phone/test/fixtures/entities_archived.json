@@ -1,0 +1,17 @@
+{
+  "entities": [
+    {
+      "archived": true,
+      "canonical_name": "Zoho Corp",
+      "facts": 0,
+      "hint": "Meera works there",
+      "id": 3,
+      "kind": "org",
+      "last_touch": null,
+      "open_loops": 0
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 1
+}

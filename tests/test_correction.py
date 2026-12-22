@@ -98,7 +98,7 @@ def test_functional_edge_retracted_on_conflict():
     assert [r[0] for r in live] == ["voicestack"]
     # the wrong edge is retracted, not deleted — still auditable
     dead = e.con.execute(
-        "SELECT status, retracted_note_id FROM edge e JOIN entity p ON p.id=e.entity_b "
+        "SELECT e.status, retracted_note_id FROM edge e JOIN entity p ON p.id=e.entity_b "
         "WHERE p.canonical_name='voicetech'").fetchone()
     assert dead["status"] == "stale" and dead["retracted_note_id"] is not None
 

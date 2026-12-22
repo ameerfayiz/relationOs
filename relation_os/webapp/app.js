@@ -253,7 +253,7 @@ const people = { q: "", view: "name", offset: 0 };
 async function peopleView() {
   const input = h("input", { type: "search", placeholder: "Search names…", value: people.q });
   const pick = h("select", { onchange: () => { people.view = pick.value; people.offset = 0; load(); } },
-    [["name", "A–Z"], ["recent", "Talked recently"], ["overdue", "Overdue"]].map(
+    [["name", "A–Z"], ["recent", "Talked recently"], ["overdue", "Overdue"], ["archived", "Archived"]].map(
       ([v, label]) => h("option", { value: v, selected: v === people.view }, label)));
   const list = h("div");
   let timer;
@@ -269,7 +269,8 @@ async function peopleView() {
     if (!r.entities.length)
       list.append(h("p", { class: "muted" }, people.view === "name"
         ? "No one matches." : people.view === "recent"
-          ? "No conversations logged this year." : "No one is past their rhythm."));
+          ? "No conversations logged this year." : people.view === "archived"
+            ? "Nothing archived." : "No one is past their rhythm."));
     const nav = h("div", { class: "chips" });
     if (people.offset > 0) nav.append(h("button", { onclick: () => { people.offset -= 50; load(); } }, "‹ previous"));
     if (people.offset + r.entities.length < r.total)
@@ -280,6 +281,27 @@ async function peopleView() {
   show(h("div", { class: "bar" }, input, pick), list);
   await load();
 }
+// Put away or bring back, and delete: beside rename on every page but yours.
+// A delete is asked about first, in place: the second tap is the answer.
+function shelfChips(card) {
+  const sure = h("div", { class: "card", hidden: true },
+    h("p", null, `Forget everything you told me about ${card.name}? This cannot be undone. The messages you typed stay in your own search.`),
+    h("div", { class: "chips" },
+      h("button", { class: "chip", onclick: guard(async () => {
+        await api("POST", `/forget-entity/${card.entity_id}`, {}, newKey());
+        toast(`${card.name} is deleted`);
+        location.hash = "#people";
+      }) }, "yes, delete"),
+      h("button", { class: "chip", onclick: () => { sure.hidden = true; } }, "keep")));
+  return [h("div", { class: "chips" },
+    h("button", { class: "chip", onclick: guard(async () => {
+      await api("PUT", `/entities/${card.entity_id}/archived`, { archived: !card.archived });
+      toast(card.archived ? `✓ ${card.name} is back` : `${card.name} is archived`);
+      await person(card.entity_id);
+    }) }, card.archived ? "📤 bring back" : "🗄 archive"),
+    h("button", { class: "chip", onclick: () => { sure.hidden = false; } }, "🗑 delete")), sure];
+}
+
 // Rename: the server decides whether the name is somebody else's already.
 function renameForm(card) {
   const name = h("input", { type: "text", value: card.name });
@@ -343,6 +365,9 @@ async function person(id) {
       editor.hidden = !editor.hidden;
       if (!editor.hidden) editor.replaceChildren(...renameForm(card));
     } }, "✏️ rename")), editor);
+  if (card.archived) nodes.push(h("div", { class: "small muted" },
+    "archived — out of your lists, no reminders"));
+  if (card.kind !== "self") nodes.push(...shelfChips(card));
   if (card.also.length) nodes.push(h("div", { class: "small muted" }, "also: " + card.also.join(", ")));
   if (card.rhythmic) nodes.push(h("div", { class: "small muted" },
     card.touchable ? `${touchLine(card.last_touch)} · ${rhythm}` : rhythm));

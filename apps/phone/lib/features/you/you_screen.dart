@@ -8,6 +8,7 @@ import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../chat/search_screen.dart';
+import '../people/manage.dart';
 import '../people/person_screen.dart';
 import '../people/why_screen.dart';
 import 'recap_screen.dart';
@@ -134,7 +135,8 @@ class _You extends StatelessWidget {
           Wrap(spacing: 8, runSpacing: 8, children: [
             for (final r in profile.relationships)
               TieChip(r.name, relation: r.hint,
-                  onTap: () => _open(context, r.entityId, r.name)),
+                  onTap: () => _open(context, r.entityId, r.name),
+                  onLongPress: () => manage(context, r.entityId, r.name)),
           ]),
         ],
         if (pattern != null && pattern.touches > 0) ...[
@@ -152,6 +154,7 @@ class _You extends StatelessWidget {
                   Expanded(child: InkWell(
                     borderRadius: BorderRadius.circular(16),
                     onTap: () => _open(context, t.entityId, t.name),
+                    onLongPress: () => manage(context, t.entityId, t.name),
                     child: Column(children: [
                       Avatar(t.name),
                       const SizedBox(height: 4),
@@ -174,6 +177,7 @@ class _You extends StatelessWidget {
                 title: s.name,
                 detail: '${s.days} days · you said ${s.phrase}',
                 onTap: () => _open(context, s.entityId, s.name),
+                onLongPress: () => manage(context, s.entityId, s.name),
               ),
           ]),
         ],

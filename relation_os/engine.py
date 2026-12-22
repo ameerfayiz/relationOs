@@ -14,7 +14,8 @@ from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from . import embed, er
-from .db import (ALIAS_STATUSES, CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
+from .db import (ALIAS_STATUSES, CONTACT_STATUSES, EDGE_STATUSES, ENTITY_STATUSES,
+                 FACT_STATUSES, GIFT_STATUSES,
                  SAME_PERSON_REASONS, SAME_PERSON_STATUSES,
                  delete_tenant, move_identities, now, set_push_at,
                  tenant_generation, tenant_self_id,
@@ -102,8 +103,9 @@ SETTLED_BY = ("reminder", "done", "moved")
 IMPORT_HISTORY_DAYS = 365      # how far back an imported history reaches
 CALENDAR_AHEAD_DAYS = 90
 # The People list's views (list_entities): by name; people you talked to in
-# the last RECENT_DAYS, latest first; people past their rhythm, furthest first.
-ENTITY_VIEWS = ("name", "recent", "overdue")
+# the last RECENT_DAYS, latest first; people past their rhythm, furthest first;
+# what the user put away.
+ENTITY_VIEWS = ("name", "recent", "overdue", "archived")
 GRAPH_EDGES = 20       # ties one map shows (a screen, not the graph)
 HISTORY_CAP = 20       # versions of one fact its history reads back
 LIST_TOP_K = 20        # rows a list question's listing block shows (the total is counted)
@@ -699,14 +701,19 @@ class Engine:
         return normalize_extraction(ext, transcript, ts, tz,
                                     dates_licensed=licensed)
 
-    def _owns_entity(self, pid: int) -> bool:
+    def entity(self, entity_id: int) -> sqlite3.Row | None:
+        """The row of an entity this tenant holds — THE read by id. None for
+        an unknown one, another tenant's, or one the user forgot: an id a
+        client still carries names nobody then."""
         return self.con.execute(
-            "SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
-            (pid, self.tenant_id)).fetchone() is not None
+            "SELECT * FROM entity WHERE id=? AND tenant_id=? AND status<>'stale'",
+            (entity_id, self.tenant_id)).fetchone()
+
+    def _owns_entity(self, pid: int) -> bool:
+        return self.entity(pid) is not None
 
     def _kind_of(self, entity_id: int) -> str | None:
-        row = self.con.execute("SELECT kind FROM entity WHERE id=? AND tenant_id=?",
-                               (entity_id, self.tenant_id)).fetchone()
+        row = self.entity(entity_id)
         return None if row is None else row["kind"]
 
     def _owns_fact(self, fact_id: int) -> bool:
@@ -737,9 +744,7 @@ class Engine:
         """The name a one-tap touch is filed under: an entity of this tenant,
         never SELF (the note-taker does not interact with themselves). Read
         under the lock, before prepare_touch runs outside it."""
-        row = self.con.execute(
-            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
-            (entity_id, self.tenant_id)).fetchone()
+        row = self.entity(entity_id)
         if row is None or row["kind"] == "self":
             raise ValueError(f"unknown entity: {entity_id}")
         if row["kind"] not in TOUCHABLE_KINDS:
@@ -957,7 +962,8 @@ class Engine:
         list). Not recoverable: the render-only suspected_new/conflict."""
         pronoun = is_pronoun_mention(ref["reference"])
         return PendingReference(
-            ref["id"], note_id, ref["reference"], json.loads(ref["candidate_ids"]),
+            ref["id"], note_id, ref["reference"],
+            [i for i in json.loads(ref["candidate_ids"]) if self._owns_entity(i)],
             ref["kind"], pronoun=pronoun,
             # the same rule the ask was built with: a role phrase or a
             # pronoun can only mean someone the graph already holds
@@ -969,13 +975,16 @@ class Engine:
         with its transcript — the Review screen. A chip that scrolled away in
         a chat is still answerable here, through the same select path. One
         seek on pending_reference_tenant, at most `limit` rows."""
-        return [(self._parked(r, r["note_id"]), r["raw_transcript"])
-                for r in self.con.execute(
+        asked = [(self._parked(r, r["note_id"]), r["raw_transcript"])
+                 for r in self.con.execute(
                     "SELECT r.id, r.note_id, r.reference, r.kind, r.candidate_ids, "
                     "n.raw_transcript FROM pending_reference r "
                     "JOIN note n ON n.id=r.note_id WHERE r.tenant_id=? "
                     "AND r.status='pending' ORDER BY r.id DESC LIMIT ?",
                     (self.tenant_id, max(1, min(int(limit), OPEN_QUESTIONS_CAP))))]
+        # "She" whose every candidate was merged away or forgotten since has
+        # no answer left to tap.
+        return [(ref, text) for ref, text in asked if ref.candidate_ids or ref.allow_new]
 
     # ---------------- "are these two the same person?" ------------------------
     def _ask_same_person(self, a: int, b: int, reason: str, ts: float,
@@ -1011,13 +1020,16 @@ class Engine:
         def side(eid: int) -> dict:
             return {**self.describe_entity(eid),
                     "contacts": [c["value"] for c in self.contacts(eid, 2)]}
+        # A pair with someone put away or forgotten is no question any more.
+        pairs = ("FROM same_person s JOIN entity a ON a.id=s.entity_a "
+                 "JOIN entity b ON b.id=s.entity_b WHERE s.tenant_id=? "
+                 "AND s.status='open' AND a.status='active' AND b.status='active'")
         rows = self.con.execute(
-            "SELECT id, entity_a, entity_b, reason FROM same_person "
-            "WHERE tenant_id=? AND status='open' ORDER BY id LIMIT ?",
+            f"SELECT s.id, s.entity_a, s.entity_b, s.reason {pairs} "
+            "ORDER BY s.id LIMIT ?",
             (self.tenant_id, max(1, min(int(limit), OPEN_QUESTIONS_CAP)))).fetchall()
         total = self.con.execute(
-            "SELECT count(*) FROM same_person WHERE tenant_id=? AND status='open'",
-            (self.tenant_id,)).fetchone()[0]
+            f"SELECT count(*) {pairs}", (self.tenant_id,)).fetchone()[0]
         return [{"id": r["id"], "reason": r["reason"], "a": side(r["entity_a"]),
                  "b": side(r["entity_b"])} for r in rows], total
 
@@ -1309,6 +1321,7 @@ class Engine:
                  g.direction if g.direction in ("given", "received") else "given",
                  g.occasion, date, note_id, ts))
 
+        self._bring_back((*pid_of.values(), *bindings.values()))
         if about is not None:
             about += dict.fromkeys(pid for pid in pid_of.values() if pid != self.self_id)
         self._stamp_er_log(note_id, er_since)
@@ -1371,6 +1384,7 @@ class Engine:
         r = er.resolve(self.con, mention, ctx, kind, self.tenant_id,
                        embedder=self.embedder, note_vec=note_vec)
         if r.entity_id is not None and r.decision in ("match", "confirm"):
+            self._bring_back([r.entity_id])
             return r.entity_id
         return er.create_entity(self.con, mention, kind, self.tenant_id)
 
@@ -1625,7 +1639,7 @@ class Engine:
         if (noun := own_noun(alias)) is not None:
             if names_many(noun):
                 return
-            alias = own_spelling(noun, self._entity_kind(entity_id) or "person")
+            alias = own_spelling(noun, self._kind_of(entity_id) or "person")
         existed = self.con.execute(
             "SELECT 1 FROM alias WHERE tenant_id=? AND entity_id=? "
             "AND lower(name)=lower(?) AND status='active'",
@@ -1750,7 +1764,7 @@ class Engine:
                     continue
                 kind = kinds.get(self._reference_key(name), "person")
                 held = [h for h in self._walk_related(owner, rel, walk)
-                        if self._unnamed(h) and self._entity_kind(h) == kind]
+                        if self._unnamed(h) and self._kind_of(h) == kind]
                 if held and rel not in SOLE_ROLES:
                     said = [n for n in ext.aliases.get(name, ()) if own_role(n)]
                     held = self._by_sense(held, said[0])[0] if (
@@ -1970,12 +1984,6 @@ class Engine:
 
         return not any(map(fits, self.alias_names(pid)))
 
-    def _entity_kind(self, pid: int) -> str | None:
-        row = self.con.execute(
-            "SELECT kind FROM entity WHERE id=? AND tenant_id=?",
-            (pid, self.tenant_id)).fetchone()
-        return row["kind"] if row else None
-
     def _slot_holders(self, eid: int, relation: str) -> list[int]:
         """Current active target(s) of a one-value relation for this entity.
         spouse is symmetric (stored in either direction); the rest read
@@ -2068,14 +2076,14 @@ class Engine:
                 if not holders:
                     continue
                 if (self._reference_key(owner_m) in fresh
-                        and self._entity_kind(own) == "person"):
+                        and self._kind_of(own) == "person"):
                     return owner_m, [own], {
                         "relation": rel, "existing_id": holders[0],
                         "claimed": other_m}
                 if (self._reference_key(other_m) in fresh
-                        and self._entity_kind(oth) == "person"):
+                        and self._kind_of(oth) == "person"):
                     person_holders = [h for h in holders
-                                      if self._entity_kind(h) == "person"]
+                                      if self._kind_of(h) == "person"]
                     return other_m, _ordered_union(person_holders, [oth]), {
                         "relation": rel, "existing_id": holders[0],
                         "claimed": None}
@@ -2116,7 +2124,8 @@ class Engine:
             "SELECT DISTINCT eid FROM people WHERE nid=("
             "  SELECT MAX(nid) FROM people) ORDER BY eid",
             (self.tenant_id, self.self_id, self.tenant_id, self.self_id)).fetchall()
-        return [r["eid"] for r in rows]
+        # A participant row outlives the person it names (it has no status).
+        return [r["eid"] for r in rows if self._owns_entity(r["eid"])]
 
     def _resolve_pronoun(self, bindings: dict[str, int],
                          pid_of: dict[str, int] | None = None
@@ -2139,7 +2148,7 @@ class Engine:
         for src in ((pid_of or {}).values(), bindings.values()):
             for pid in src:
                 if (pid != self.self_id and pid not in this_pass
-                        and self._entity_kind(pid) == "person"):
+                        and self._kind_of(pid) == "person"):
                     this_pass.append(pid)
         pool = this_pass or self._last_note_people()
         if len(pool) == 1:
@@ -2461,7 +2470,10 @@ class Engine:
             raise ValueError("unknown or already resolved reference")
         if prepared is None:
             prepared = self.prepare_note(*self.parked_note(reference_id))
-        bindings = json.loads(row["bindings"])
+        # Someone settled before this question who was merged away or forgotten
+        # while it waited is a name to resolve again.
+        bindings = {k: i for k, i in json.loads(row["bindings"]).items()
+                    if self._owns_entity(i)}
         if candidate_id is None:
             candidate_id = self._create_for_reference(row)
         else:
@@ -2804,13 +2816,14 @@ class Engine:
         return found
 
     def edges_within(self, roots: list[int], depth: int = 2,
-                     cap: int = 20) -> list[sqlite3.Row]:
+                     cap: int = 20, current: bool = False) -> list[sqlite3.Row]:
         """Every edge reachable within `depth` hops of any root — the
         neighborhood that answers 'whom do I know from <org>' (person->org is
         hop 1, that person's family/friends are hop 2). Rows carry `id`
         (edge.rowid, the same id GET /graph and /delete-edge use) so a
         person-scoped graph view can reference an edge, not just phrase it.
-        Past `cap`, the roots' own edges stay, newest first."""
+        Past `cap`, the roots' own edges stay, newest first. `current` leaves
+        out whoever was put away, but for the roots themselves."""
         adj: dict[int, list[tuple[int, str, bool]]] = {}
         reach = set(roots)
         frontier = set(roots)
@@ -2822,30 +2835,36 @@ class Engine:
             return []
         ph = ",".join("?" * len(reach))
         rph = ",".join("?" * len(roots))
+        shown = (f"AND (pa.status='active' OR pa.id IN ({rph})) "
+                 f"AND (pb.status='active' OR pb.id IN ({rph})) " if current else "")
         return self.con.execute(
             f"SELECT e.rowid AS id, e.*, pa.canonical_name na, pa.kind ka, "
             f"pb.canonical_name nb, pb.kind kb FROM edge e "
             f"JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
             f"WHERE e.tenant_id=? AND e.status='active' "
-            f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) "
+            f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) {shown}"
             f"ORDER BY (e.entity_a IN ({rph}) OR e.entity_b IN ({rph})) DESC, "
             f"e.rowid DESC LIMIT {int(cap)}",
-            (self.tenant_id, *reach, *reach, *roots, *roots)).fetchall()
+            (self.tenant_id, *reach, *reach, *(roots * 2 if current else ()),
+             *roots, *roots)).fetchall()
 
     def neighborhood(self, entity_id: int, depth: int = 1) -> dict:
         """The map around one entity: its ties and those among whoever it is
         tied to (`edges_within`, 1 hop, ≤GRAPH_EDGES; `more` when some are not
         shown) — with `depth` 2, whatever room is left goes to those people's
-        own ties, never to an edge that hangs off nothing on the map. Each node with the hint a "which X?" chip would carry, and
+        own ties, never to an edge that hangs off nothing on the map, and nothing
+        put away is on it. Each node with the hint a "which X?" chip would carry, and
         `path` — the shortest chain from the note-taker, each step with what it
         is to the one before (`relation_label`); None when nothing connects you
         within `paths`' depth. Bounded whatever the graph's size."""
-        edges = self.edges_within([entity_id], depth=1, cap=GRAPH_EDGES + 1)
+        edges = self.edges_within([entity_id], depth=1, cap=GRAPH_EDGES + 1,
+                                  current=True)
         if depth > 1 and edges and len(edges) <= GRAPH_EDGES:
             shown = {e["id"] for e in edges}
             ring = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
             edges += [e for e in self.edges_within(sorted(ring), depth=1,
-                                                   cap=2 * GRAPH_EDGES + 1)
+                                                   cap=2 * GRAPH_EDGES + 1,
+                                                   current=True)
                       if e["id"] not in shown and ring & {e["entity_a"], e["entity_b"]}]
         more, edges = len(edges) > GRAPH_EDGES, edges[:GRAPH_EDGES]
         near = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
@@ -2863,9 +2882,7 @@ class Engine:
         return {"nodes": nodes, "edges": edges, "path": path, "more": more}
 
     def _node(self, entity_id: int) -> dict:
-        r = self.con.execute(
-            "SELECT id, canonical_name, kind, importance FROM entity "
-            "WHERE id=? AND tenant_id=?", (entity_id, self.tenant_id)).fetchone()
+        r = self.entity(entity_id)
         return {"id": r["id"], "name": r["canonical_name"], "kind": r["kind"],
                 "importance": r["importance"]}
 
@@ -2987,9 +3004,7 @@ class Engine:
         """Identify an entity well enough for a human to recognise it in a
         confirm chip: kind + the one fact that most distinguishes it.
         '/confirm 7 4' is unanswerable; 'the Zoho where Doshak works' is not."""
-        p = self.con.execute(
-            "SELECT id, canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
-            (pid, self.tenant_id)).fetchone()
+        p = self.entity(pid)
         if p is None:
             return {"id": pid, "name": "?", "kind": "person", "hint": None}
         # Candidate choices should first explain the person's relation to the
@@ -3141,6 +3156,8 @@ class Engine:
         c.execute("DELETE FROM notification_log WHERE entity_id=? AND tenant_id=?",
                   (dup_id, tid))
         self._repoint_same_person(dup_id, target_id)
+        if self.entity(dup_id)["status"] == "active":    # one of them is current
+            self._bring_back([target_id])
         c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
 
     def _supersede_copy(self, old: sqlite3.Row,
@@ -3217,17 +3234,15 @@ class Engine:
         wrong, note_id = f["entity_id"], f["source_note_id"]
         if wrong == self.self_id:
             raise ValueError("cannot split facts off the reserved SELF entity")
-        ent = self.con.execute(
-            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
-            (wrong, self.tenant_id)).fetchone()
+        ent = self.entity(wrong)
+        if ent is None:
+            raise ValueError(f"unknown fact: {fact_id}")
         if target_id is not None:
             if target_id == wrong:
                 raise ValueError("that is the person the facts are already on")
             if target_id == self.self_id:
                 raise ValueError("cannot move facts onto the reserved SELF entity")
-            tgt = self.con.execute(
-                "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
-                (target_id, self.tenant_id)).fetchone()
+            tgt = self.entity(target_id)
             if tgt is None:
                 raise ValueError(f"unknown entity: {target_id}")
             if tgt["kind"] != ent["kind"]:
@@ -3246,6 +3261,7 @@ class Engine:
         # scored — nothing to label).
         same = [target_id] if target_id is not None else []
         self._record_er_outcome([note_id], same, candidates=[wrong, *same])
+        self._bring_back(same)
 
         moved_facts = 0
         for old in c.execute(          # fetchall: the loop inserts into `fact`
@@ -3307,6 +3323,86 @@ class Engine:
                 "moved_facts": moved_facts, "moved_edges": moved_edges,
                 "target_existed": target_id is not None}
 
+    def _others(self, entity_id: int) -> sqlite3.Row:
+        """The row of an entity the user may rename, put away or forget:
+        anyone and anything but themselves. LookupError otherwise."""
+        row = self.entity(entity_id)
+        if row is None or row["kind"] == "self":
+            raise LookupError(f"unknown entity: #{entity_id}")
+        return row
+
+    def archive_entity(self, entity_id: int, archived: bool) -> dict:
+        """Put someone or something away, or take it back out — a setting on
+        the entity like its rhythm, whatever its kind; nothing it holds
+        changes. Archived, it is in no list and never brought up (Today, the
+        week, a push); a name typed, a question asked or its own page still
+        finds it, and telling something new about it brings it back
+        (`_bring_back`): a reminder set today must not be a silent one.
+        LookupError: unknown, another tenant's, or the note-taker."""
+        name = self._others(entity_id)["canonical_name"]
+        self.con.execute(
+            "UPDATE entity SET status=? WHERE id=? AND tenant_id=?",
+            ("archived" if archived else "active", entity_id, self.tenant_id))
+        self.con.commit()
+        return {"entity_id": entity_id, "name": name, "archived": archived}
+
+    def _bring_back(self, entity_ids) -> None:
+        """Whoever of these was put away is current again. No commit."""
+        ids = sorted(set(entity_ids))
+        self.con.execute(
+            "UPDATE entity SET status='active' WHERE tenant_id=? AND status='archived' "
+            f"AND id IN ({','.join('?' * len(ids))})", (self.tenant_id, *ids))
+
+    def forget_entity(self, entity_id: int,
+                      request: ClientRequest | None = None) -> dict:
+        """Forget one person, place or thing and everything believed about it
+        — `/forget/{fact_id}` for a whole entity. Append-only like that one
+        (invariant 1): rows flip stale, none is deleted; the note that says so
+        is what its ties and names name as the reason. A later mention of the
+        name is somebody new. Somebody else's memory that merely mentions
+        them stays: it is about the other one.
+
+        LookupError: unknown, another tenant's, or the note-taker."""
+        row = self._others(entity_id)
+        # No name in it: the words of a note are searchable, and the entity it
+        # is about is on every row it retires.
+        note_id = self._new_note("(deleted)", now(), request)
+        gone = self._retire_entity(entity_id, note_id)
+        # Not graph: a phrasing of the profile and the last few answers, both
+        # of which may still name them.
+        for table in ("profile_summary", "conversation_turn"):
+            self.con.execute(f"DELETE FROM {table} WHERE tenant_id=?",
+                             (self.tenant_id,))
+        answer = {"forgotten": entity_id, "name": row["canonical_name"],
+                  "kind": row["kind"], **gone}
+        self.record_receipt(note_id, answer)
+        self.con.commit()
+        return answer
+
+    def _retire_entity(self, entity_id: int, note_id: int | None) -> dict:
+        """Everything an entity holds, retired with it: its facts, both ends
+        of its ties, gifts, contact details, names (so no lookup finds it) and
+        rhythm. How many facts and ties that was. Index seeks. No commit."""
+        con, key = self.con, (self.tenant_id, entity_id)
+        facts = con.execute(
+            "UPDATE fact SET status='stale' WHERE tenant_id=? AND entity_id=? "
+            "AND status<>'stale'", key).rowcount
+        # Each end on its own index (see `_expand`).
+        ties = sum(con.execute(
+            "UPDATE edge SET status='stale', retracted_note_id=? "
+            f"WHERE {tenant}=? AND {end}=? AND +status='active'",
+            (note_id, *key)).rowcount
+            for tenant, end in (("+tenant_id", "entity_a"), ("tenant_id", "entity_b")))
+        for table in ("gift", "contact"):
+            con.execute(f"UPDATE {table} SET status='stale' WHERE tenant_id=? "
+                        "AND entity_id=? AND status='active'", key)
+        for name in self.alias_names(entity_id):
+            er.retire_alias(con, entity_id, name, note_id)
+        con.execute(
+            "UPDATE entity SET status='stale', touch_every_days=NULL, "
+            "touch_every_since=NULL WHERE tenant_id=? AND id=?", key)
+        return {"facts": facts, "ties": ties}
+
     def rename_entity(self, entity_id: int, name: str, keep_old: bool = True,
                       distinct: bool = False,
                       request: ClientRequest | None = None) -> dict:
@@ -3327,11 +3423,7 @@ class Engine:
         if (not er.tokens(name) or is_self_mention(name) or is_pronoun_mention(name)
                 or is_role_phrase(name)):
             raise ValueError(f"{name!r} is not a name")
-        row = self.con.execute(
-            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
-            (entity_id, self.tenant_id)).fetchone()
-        if row is None or row["kind"] == "self":
-            raise LookupError(f"unknown entity: #{entity_id}")
+        row = self._others(entity_id)
         old = row["canonical_name"]
         if name == old:
             return {"renamed": True, "note_id": None, "was": old, "candidates": [],
@@ -3425,19 +3517,29 @@ class Engine:
         extraction kept is still in its note. `current=True` (what synthesis
         reads) keeps only words the user still stands by: not a note an edit
         replaced (`revises_note_id`), nor one whose every fact was retired —
-        "moving in March" after "april actually" says nothing true any more;
-        a search the user runs sees everything they said but the replaced.
-        BM25 over
-        `note_fts` (the porter-stemmed index of migration 14), tenant-filtered
-        like fact retrieval; the filters are index seeks (note_revises,
-        fact_source_note) on the matches only."""
+        "moving in March" after "april actually" says nothing true any more —
+        nor one that wrote anything about somebody forgotten since: its words
+        would say it all again. A search the user runs sees everything they
+        said but the replaced. BM25 over `note_fts` (the
+        porter-stemmed index of migration 14), tenant-filtered like fact
+        retrieval; the filters are index seeks (note_revises, each table's
+        *_source_note) on the matches only."""
         q = fts_query(query)
         if not q or limit <= 0:
             return []
+        by_note = "x.tenant_id=n.tenant_id AND x.source_note_id=n.id"
+        about = " UNION ALL ".join(
+            [f"SELECT x.{col} FROM {table} x WHERE {by_note}" for table, col in (
+                ("fact", "entity_id"), ("edge", "entity_a"), ("edge", "entity_b"),
+                ("gift", "entity_id"), ("contact", "entity_id"), ("alias", "entity_id"))]
+            + ["SELECT fp.entity_id FROM fact x JOIN fact_participant fp "
+               f"ON fp.fact_id=x.id WHERE {by_note}"])
         retired = ("AND NOT (EXISTS(SELECT 1 FROM fact f WHERE f.tenant_id=n.tenant_id "
                    "AND f.source_note_id=n.id) AND NOT EXISTS(SELECT 1 FROM fact f "
                    "WHERE f.tenant_id=n.tenant_id AND f.source_note_id=n.id "
-                   "AND +f.status!='stale')) " if current else "")
+                   "AND +f.status!='stale')) "
+                   f"AND NOT EXISTS(SELECT 1 FROM ({about}) a JOIN entity p "
+                   "ON p.id=a.entity_id WHERE p.status='stale') " if current else "")
         return self.con.execute(
             "SELECT n.id, n.created_at, snippet(note_fts, 0, '', '', '…', ?) "
             "AS snippet FROM note_fts JOIN note n ON n.id=note_fts.rowid "
@@ -3597,6 +3699,8 @@ class Engine:
             held, hargs = self.facts_held(entity_ids)
             where.append(held)
             args.extend(hargs)
+        else:                               # a list of everything current
+            where.append("p.status='active'")
         cond = " AND ".join(where)
         join = "JOIN entity p ON p.id=f.entity_id"
         total = self.con.execute(
@@ -3608,8 +3712,8 @@ class Engine:
 
     def facts_in_window(self, start: str, end: str,
                         entity_ids: list[int] | None = None,
-                        cap: int = 12, told_cap: int | None = None
-                        ) -> list[tuple[sqlite3.Row, str | None]]:
+                        cap: int = 12, told_cap: int | None = None,
+                        current: bool = False) -> list[tuple[sqlite3.Row, str | None]]:
         """Active facts a date window selects — the read instrument for
         "anything coming up next month?" (extract.find_window resolves the
         phrase; this resolves the facts). Content retrieval cannot answer a
@@ -3641,9 +3745,12 @@ class Engine:
         model copies "in 3w", it never subtracts dates); a series' row is its
         next occurrence in the window. None for told-only
         rows, whose _fact_line already carries the saved age. Event rows come
-        soonest-first, told-only rows newest-first."""
+        soonest-first, told-only rows newest-first. `current` (what brings
+        things up unasked) skips whoever was put away; a question does not."""
         held, pargs = self.facts_held(entity_ids) if entity_ids else ("", ())
         pfilter = f"AND {held}" if held else ""
+        if current:
+            pfilter += " AND p.status='active'"
         base = (f"SELECT f.*, p.canonical_name FROM fact f "
                 f"JOIN entity p ON p.id=f.entity_id "
                 f"WHERE f.tenant_id=? AND f.status='active' {pfilter} ")
@@ -3935,10 +4042,11 @@ class Engine:
         """Active dated facts occurring in [lo, hi] as (row, day), one pair per
         occurrence — THE occurrence read, under `_timed` (pushes) and `agenda`
         (the calendar): one-shots by their date, series by `_series_days`, both
-        seeks on fact_dated. `where` narrows by fact (f) or entity (p) columns."""
+        seeks on fact_dated. Nothing of someone put away occurs here. `where`
+        narrows by fact (f) or entity (p) columns."""
         sel = ("SELECT f.*, p.canonical_name, p.kind FROM fact f JOIN entity p "
                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
-               f"AND f.event_date IS NOT NULL {where} ")
+               f"AND f.event_date IS NOT NULL AND p.status='active' {where} ")
         head = (self.tenant_id, *args)
         out = []
         for r in self.con.execute(
@@ -4067,7 +4175,7 @@ class Engine:
             "SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
             "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
             f"AND f.recurrence IN ({','.join('?' * len(RECURRENCES))}) "
-            "AND f.event_date IS NOT NULL AND +f.is_loop=1 "
+            "AND f.event_date IS NOT NULL AND +f.is_loop=1 AND p.status='active' "
             "ORDER BY coalesce(f.event_time, '99:99'), f.id LIMIT ?",
             (self.tenant_id, *RECURRENCES, ROUTINES_CAP)).fetchall()
         plans = []
@@ -4136,7 +4244,7 @@ class Engine:
         new = [dict(r) for r in self.con.execute(
             "SELECT id AS entity_id, canonical_name AS name FROM entity "
             "WHERE tenant_id=? AND created_at>=? AND created_at<? "
-            "AND +kind='person' ORDER BY created_at DESC, id DESC",
+            "AND +kind='person' AND status='active' ORDER BY created_at DESC, id DESC",
             (tid, lo, hi))]
         names = [dict(r) for r in self.con.execute(
             "SELECT a.entity_id, p.canonical_name AS name, a.name AS alias "
@@ -4153,7 +4261,7 @@ class Engine:
             "start": first.isoformat(), "end": today.isoformat(), "days": days,
             "label": f"{date_label(first.isoformat())} – {date_label(today.isoformat())}",
             "people": one("SELECT count(*) FROM entity WHERE tenant_id=? "
-                          "AND kind='person'", tid),
+                          "AND kind='person' AND status<>'stale'", tid),
             "facts": one("SELECT count(*) FROM fact WHERE tenant_id=? "
                          "AND status='active'", tid),
             "new_facts": one(
@@ -4183,7 +4291,8 @@ class Engine:
         morning news) or that occurrence was already settled."""
         end = today + _dt.timedelta(days=within_days)
         rows = [(f, wd) for f, wd in self.facts_in_window(
-                    today.isoformat(), end.isoformat(), cap=DUE_SCAN_CAP, told_cap=0)
+                    today.isoformat(), end.isoformat(), cap=DUE_SCAN_CAP,
+                    told_cap=0, current=True)
                 if f["interaction"] is None and not (
                     f["recurrence"] and f["is_loop"] and f["event_time"])]
         settled = self._settled((f["id"] for f, _ in rows if f["recurrence"]),
@@ -4281,7 +4390,8 @@ class Engine:
             others = [r[0] for r in self.con.execute(
                 "SELECT p.canonical_name FROM fact_participant fp JOIN entity p "
                 "ON p.id=fp.entity_id WHERE fp.fact_id=? AND fp.tenant_id=? "
-                "AND fp.entity_id NOT IN (?, ?) ORDER BY p.canonical_name",
+                "AND fp.entity_id NOT IN (?, ?) AND p.status<>'stale' "
+                "ORDER BY p.canonical_name",
                 (f["id"], self.tenant_id, f["entity_id"], self.self_id))]
             mins = max(1, round((at - now) / 60))
             name = f["canonical_name"]
@@ -4315,7 +4425,8 @@ class Engine:
             "AND f.status='active' AND f.recurrence IS NULL "
             "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
             f"AND f.is_loop=0 AND f.interaction IS NULL AND f.category IN ({cats}) "
-            "AND p.kind='person' ORDER BY f.event_date DESC, f.id LIMIT ?",
+            "AND p.kind='person' AND p.status='active' "
+            "ORDER BY f.event_date DESC, f.id LIMIT ?",
             (self.tenant_id, lo, hi, *FOLLOWUP_CATEGORIES, DUE_SCAN_CAP)).fetchall()
         if not rows:
             return []
@@ -4365,7 +4476,8 @@ class Engine:
         people = self.con.execute(
             "SELECT id, canonical_name, importance FROM entity WHERE tenant_id=? "
             f"AND id IN ({','.join('?' * len(eids))}) AND kind='person' "
-            "AND touch_every_days IS NULL", (self.tenant_id, *eids)).fetchall()
+            "AND touch_every_days IS NULL AND status='active'",
+            (self.tenant_id, *eids)).fetchall()
         skip = self._delivered("suggest", [p["id"] for p in people]) \
             | set(self._rhythms())           # a circle's rhythm already covers them
         people = [p for p in people if p["id"] not in skip]
@@ -4456,14 +4568,14 @@ class Engine:
         return out
 
     def _people(self, ids) -> dict[int, sqlite3.Row]:
-        """{id: (id, canonical_name, kind, importance)} — primary-key reads in
-        batches."""
+        """{id: (id, canonical_name, kind, importance, status)} of those the
+        tenant still holds — primary-key reads in batches."""
         ids, out = list(ids), {}
         for i in range(0, len(ids), 400):
             chunk = ids[i:i + 400]
             out.update((r["id"], r) for r in self.con.execute(
-                "SELECT id, canonical_name, kind, importance FROM entity WHERE "
-                f"tenant_id=? AND id IN ({','.join('?' * len(chunk))})",
+                "SELECT id, canonical_name, kind, importance, status FROM entity "
+                f"WHERE tenant_id=? AND status<>'stale' AND id IN ({','.join('?' * len(chunk))})",
                 (self.tenant_id, *chunk)))
         return out
 
@@ -4473,14 +4585,16 @@ class Engine:
         their circles' ("college friends every 2 months" is one setting). A
         member is counted from the later of the circle's rhythm and the day
         they joined it, so tagging someone never makes them overdue on the
-        spot. Opt-in only: no rhythm anywhere, no entry. Reads the
+        spot. Opt-in only: no rhythm anywhere, no entry; one put away, person
+        or circle, keeps its rhythm for when it is back. Reads the
         entity_cadence partial index and the circles' members on edge_target."""
         out: dict[int, tuple[int, str | None, str | None]] = {}
         circles = {}
         for r in self.con.execute(
                 "SELECT id, kind, canonical_name, touch_every_days, "
                 "touch_every_since FROM entity WHERE tenant_id=? "
-                "AND touch_every_days IS NOT NULL", (self.tenant_id,)):
+                "AND touch_every_days IS NOT NULL AND status='active'",
+                (self.tenant_id,)):
             if r["kind"] == "person":
                 out[r["id"]] = (r["touch_every_days"], r["touch_every_since"], None)
             elif r["kind"] == "group":
@@ -4493,7 +4607,8 @@ class Engine:
                     "JOIN entity p ON p.id=e.entity_a WHERE e.tenant_id=? "
                     f"AND e.entity_b IN ({','.join('?' * len(chunk))}) "
                     "AND e.relation='member_of' AND e.status='active' "
-                    "AND p.kind='person'", (self.tenant_id, *chunk)):
+                    "AND p.kind='person' AND p.status='active'",
+                    (self.tenant_id, *chunk)):
                 c = circles[m["entity_b"]]
                 joined = (self.today_date(m["created_at"]).isoformat()
                           if m["created_at"] else None)
@@ -4616,6 +4731,7 @@ class Engine:
                 "AND f.interaction IS NOT NULL "
                 "UNION ALL SELECT fp.entity_id, f.id, f.event_date, f.interaction "
                 "FROM fact f JOIN fact_participant fp ON fp.fact_id=f.id "
+                "JOIN entity p ON p.id=fp.entity_id AND p.status<>'stale' "
                 "WHERE f.tenant_id=? AND f.status='active' AND f.recurrence IS NULL "
                 "AND f.event_date IS NOT NULL AND f.event_date BETWEEN ? AND ? "
                 "AND f.interaction IS NOT NULL",
@@ -4636,6 +4752,9 @@ class Engine:
         RECENT_DAYS, latest first) or `overdue` (only people past their rhythm,
         furthest past first, with `overdue_days`). The two activity views are
         bounded sets — a year of touches, the opt-in rhythms — never the graph.
+        `archived` is the shelf of what was put away (`entity_archived`), which
+        no other view shows — but a name typed (`q`) finds it, marked
+        `archived`: someone looking for it must not read that it is gone.
         Counts, last touch and the hint that tells namesakes apart
         (`describe_entity`) are read for the returned page only."""
         if view not in ENTITY_VIEWS:
@@ -4650,18 +4769,20 @@ class Engine:
             members = self.circle_members(circle)
             keep = members if keep is None else keep & members
         extra: dict[int, dict] = {}
-        if view == "name" and keep is None:
+        shelf = view == "archived"
+        if view in ("name", "archived") and keep is None:
             only, kargs = ("kind=?", (kind,)) if kind else ("kind != 'self'", ())
+            only += f" AND status='{'archived' if shelf else 'active'}'"
             total = self.con.execute(
                 f"SELECT COUNT(*) FROM entity WHERE tenant_id=? AND {only}",
                 (self.tenant_id, *kargs)).fetchone()[0]
             page = self.con.execute(
-                "SELECT id, canonical_name, kind FROM entity "
+                "SELECT id, canonical_name, kind, status FROM entity "
                 f"WHERE tenant_id=? AND {only} "
                 "ORDER BY kind='person' DESC, canonical_name, id LIMIT ? OFFSET ?",
                 (self.tenant_id, *kargs, limit, offset)).fetchall()
         else:
-            if view == "name":
+            if view in ("name", "archived"):
                 order = {i: () for i in keep}
             elif view == "recent":
                 lo = (today - _dt.timedelta(days=RECENT_DAYS)).isoformat()
@@ -4676,8 +4797,11 @@ class Engine:
                          for i, (days, every, _, _) in past.items()}
             if keep is not None:
                 order = {i: k for i, k in order.items() if i in keep}
+            wanted = (("archived",) if shelf else ("active",) if q is None
+                      else ("active", "archived"))
             rows = [r for r in self._people(order).values() if r["kind"] != "self"
-                    and (kind is None or r["kind"] == kind)]
+                    and (kind is None or r["kind"] == kind)
+                    and r["status"] in wanted]
             rows.sort(key=lambda r: (*order[r["id"]], r["kind"] != "person",
                                      r["canonical_name"], r["id"]))
             total, page = len(rows), rows[offset:offset + limit]
@@ -4691,7 +4815,8 @@ class Engine:
                 f"WHERE f.tenant_id=? AND f.status='active' AND {held}",
                 (self.tenant_id, *args)).fetchone()
             out.append({"id": r["id"], "canonical_name": r["canonical_name"],
-                        "kind": r["kind"], "facts": facts, "open_loops": loops,
+                        "kind": r["kind"], "archived": r["status"] == "archived",
+                        "facts": facts, "open_loops": loops,
                         "hint": self.describe_entity(r["id"])["hint"],
                         "last_touch": touches.get(r["id"]),
                         **extra.get(r["id"], {})})
@@ -4703,15 +4828,14 @@ class Engine:
         (their own or a circle's), the top-3 briefing (fact ids — the facts are
         on the page), live contact details and the gift log. Index reads only.
         LookupError for an entity this tenant does not hold."""
-        row = self.con.execute(
-            "SELECT id, canonical_name, kind, touch_every_days FROM entity "
-            "WHERE id=? AND tenant_id=?", (entity_id, self.tenant_id)).fetchone()
+        row = self.entity(entity_id)
         if row is None:
             raise LookupError(f"unknown entity: #{entity_id}")
         rhythm = self._rhythms().get(entity_id)
         return {
             "entity_id": entity_id, "name": row["canonical_name"],
-            "kind": row["kind"], "every_days": row["touch_every_days"],
+            "kind": row["kind"], "archived": row["status"] == "archived",
+            "every_days": row["touch_every_days"],
             "hint": (None if entity_id == self.self_id
                      else self.describe_entity(entity_id)["hint"]),
             "also": [n for n in self.alias_names(entity_id)
@@ -4749,16 +4873,16 @@ class Engine:
                       if eid != self.self_id), default=None)
         newest = self.con.execute(
             "SELECT canonical_name FROM entity WHERE tenant_id=? "
-            "AND kind='person' ORDER BY id DESC LIMIT 1",
+            "AND kind='person' AND status='active' ORDER BY id DESC LIMIT 1",
             (self.tenant_id,)).fetchone()
         # Examples name someone you actually know: whom you last talked to,
         # else the person you added most recently.
-        person = (self.con.execute(
-            "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
-            (latest[2], self.tenant_id)).fetchone() if latest else newest)
+        person = self.entity(latest[2]) if latest else None
+        if person is None or person["status"] != "active":
+            person = newest
         return {
             "name": name,
-            "person": person[0] if person else None,
+            "person": person["canonical_name"] if person else None,
             "has_people": newest is not None,
             "has_touch": latest is not None,
             "has_rhythm": self.con.execute(
@@ -4801,12 +4925,14 @@ class Engine:
         rels = [dict(r, direction="out") for r in self.con.execute(
             "SELECT e.relation, p.id AS entity_id, p.canonical_name AS name, "
             "p.kind FROM edge e JOIN entity p ON p.id=e.entity_b "
-            "WHERE +e.tenant_id=? AND e.entity_a=? AND +e.status='active'",
+            "WHERE +e.tenant_id=? AND e.entity_a=? AND +e.status='active' "
+            "AND p.status='active'",
             (tid, sid))]
         rels += [dict(r, direction="in") for r in self.con.execute(
             "SELECT e.relation, p.id AS entity_id, p.canonical_name AS name, "
             "p.kind FROM edge e JOIN entity p ON p.id=e.entity_a "
-            "WHERE e.tenant_id=? AND e.entity_b=? AND +e.status='active'",
+            "WHERE e.tenant_id=? AND e.entity_b=? AND +e.status='active' "
+            "AND p.status='active'",
             (tid, sid))]
         for r in rels:                  # "your child", "where you work"
             r["hint"] = self._self_hint({
@@ -4823,11 +4949,13 @@ class Engine:
             days.setdefault(eid, set()).add(d)
             channels.setdefault(channel, set()).add(fid)
         # most days first; a tie goes to the one talked to more recently
-        top = sorted(days, key=lambda i: (-len(days[i]), -_dt.date.fromisoformat(
-            max(days[i])).toordinal(), i))[:PROFILE_TOP]
+        people = self._people(days)
+        top = sorted((i for i in days if people[i]["status"] == "active"),
+                     key=lambda i: (-len(days[i]), -_dt.date.fromisoformat(
+                         max(days[i])).toordinal(), i))[:PROFILE_TOP]
         past = sorted(self._past_rhythm(today).items(),
                       key=lambda kv: (-kv[1][0] / kv[1][1], kv[0]))[:PROFILE_SLIPPING]
-        names = self._people([*top, *(i for i, _ in past)])
+        names = {**people, **self._people(i for i, _ in past)}
         return {
             "about": about,
             "relationships": rels[:PROFILE_EDGES_CAP],
@@ -4837,7 +4965,7 @@ class Engine:
                 "channels": dict(sorted(((c, len(f)) for c, f in channels.items()),
                                         key=lambda cf: (-cf[1], cf[0]))),
                 "top": [{"entity_id": i, "name": names[i]["canonical_name"],
-                         "days": len(days[i])} for i in top if i in names]},
+                         "days": len(days[i])} for i in top]},
             "slipping": [{"entity_id": i, "name": names[i]["canonical_name"],
                           "days": d, "every_days": every,
                           "phrase": cadence_phrase(every), "circle": circle}
@@ -4866,9 +4994,7 @@ class Engine:
         self.con.commit()
 
     def cadence_of(self, entity_id: int) -> int | None:
-        row = self.con.execute(
-            "SELECT touch_every_days FROM entity WHERE id=? AND tenant_id=?",
-            (entity_id, self.tenant_id)).fetchone()
+        row = self.entity(entity_id)
         return None if row is None else row["touch_every_days"]
 
     def reschedule_fact(self, fact_id: int, date: str,
@@ -4950,7 +5076,7 @@ class Engine:
             "exported_at": now(),
             "entities": self._dump(
                 "SELECT id, canonical_name, kind, importance, created_at, "
-                "touch_every_days, touch_every_since FROM entity "
+                "touch_every_days, touch_every_since, status FROM entity "
                 "WHERE tenant_id=? ORDER BY id"),
             "aliases": self._dump(                   # every status, including stale
                 "SELECT entity_id, name, status, source_note_id, "
@@ -5276,13 +5402,16 @@ class Engine:
             since = None if every is None else (
                 normalize_event(p.get("touch_every_since"), None)[0]
                 or self.today_date(ts).isoformat())
+            status = _choice(p, "status", ENTITY_STATUSES, "entity", "active")
+            if kind == "self" and status != "active":
+                raise ValueError("export puts the note-taker away")
             entities[p.get("id")] = con.execute(
                 "INSERT INTO entity(tenant_id, canonical_name, kind, importance,"
-                " created_at, touch_every_days, touch_every_since)"
-                " VALUES(?,?,?,?,?,?,?)",
+                " created_at, touch_every_days, touch_every_since, status)"
+                " VALUES(?,?,?,?,?,?,?,?)",
                 (self.tenant_id, str(p.get("canonical_name") or "?"), kind,
                  float(p.get("importance") or 1.0),
-                 _stamp(p), every, since)).lastrowid
+                 _stamp(p), every, since, status)).lastrowid
         # A dump with no SELF (hand-rolled, or from an older schema) gets a fresh
         # one rather than a tenant that can never answer "how do I know X".
         self._ensure_self()
@@ -5426,6 +5555,11 @@ class Engine:
                 (self.tenant_id, _ref(entities, m.get("entity_id"), "entity"),
                  m.get("kind") or "photo", str(m.get("local_path") or ""),
                  m.get("tg_file_id"), m.get("caption"), _stamp(m)))
+
+        # A forgotten entity holds nothing believed, whatever the dump says.
+        for r in con.execute("SELECT id FROM entity WHERE tenant_id=? "
+                             "AND status='stale'", (self.tenant_id,)).fetchall():
+            self._retire_entity(r["id"], None)
 
         return {"entities": len(entities), "notes": len(notes), "facts": len(facts),
                 "edges": edges, "contacts": contacts,

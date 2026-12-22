@@ -366,6 +366,157 @@ void main() {
     expect(find.textContaining('Nothing worth saving'), findsNothing);
   });
 
+  testWidgets('People: the next page comes as you reach the end, and a lost one is not hammered',
+      (tester) async {
+    var lost = true;
+    final row = (fixture('entities')['entities']! as List).first as Json;
+    final s = FakeServer()
+      ..answers['GET /v1/entities'] = (Seen r) {
+        final offset = int.parse(r.query['offset'] ?? '0');
+        if (offset > 0 && lost) return 503;
+        return {
+          'total': 80,
+          'entities': [
+            for (var i = offset; i < (offset == 0 ? 50 : 80); i++)
+              {...row, 'id': i + 1, 'canonical_name': 'Person $i'},
+          ],
+        };
+      };
+    await _show(tester, const PeopleScreen(), server: s);
+    int asked() => _calls(s, 'GET', '/v1/entities').where((r) => r.query['offset'] == '50').length;
+    Future<void> down() async {
+      await tester.fling(find.byType(CustomScrollView), const Offset(0, -6000), 9000);
+      await tester.pumpAndSettle();
+    }
+    await down();
+    expect(asked(), inInclusiveRange(1, 3));
+    lost = false;
+    await tester.fling(find.byType(CustomScrollView), const Offset(0, 6000), 9000);
+    await tester.pumpAndSettle();
+    await down();
+    await down();
+    expect(find.text('Person 79'), findsOneWidget);
+  });
+
+  group('a long press', () {
+    /// Everyone on the list, whatever is done to them answered for.
+    FakeServer server({bool archived = false}) {
+      var away = archived;
+      return FakeServer()
+        ..answers['GET /v1/entities'] = ((Seen r) => {
+              'total': 1,
+              'entities': [
+                {...(fixture('entities')['entities']! as List).first as Json,
+                  'id': 9, 'canonical_name': 'Raju', 'archived': away},
+              ],
+            })
+        ..answers['GET /v1/facts'] = ((Seen r) =>
+            {...fixture('card_org'), 'entity_id': 9, 'name': 'Raju', 'archived': away})
+        ..prefixAnswers['PUT /v1/entities/'] = (Seen r) {
+          away = (r.body! as Json)['archived']! as bool;
+          return {...fixture('archive'), 'name': 'Raju', 'archived': away};
+        }
+        ..prefixAnswers['POST /v1/forget-entity/'] =
+            {...fixture('forget_entity'), 'name': 'Raju'};
+    }
+
+    Future<void> hold(WidgetTester tester, Finder what) async {
+      await tester.longPress(what);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> tap(WidgetTester tester, Finder what) async {
+      await tester.tap(what);
+      await tester.pumpAndSettle();
+    }
+
+    Iterable<Seen> forgotten(FakeServer s) =>
+        s.seen.where((r) => r.path.startsWith('/v1/forget-entity/'));
+    Iterable<Object?> shelved(FakeServer s) => s.seen
+        .where((r) => r.method == 'PUT').map((r) => (r.path, (r.body! as Json)['archived']));
+
+    testWidgets('on a row archives it, and Undo brings it back', (tester) async {
+      final s = await _show(tester, const PeopleScreen(), server: server());
+      await hold(tester, find.text('Raju'));
+      for (final offer in ['Rename', 'Archive', 'Delete']) {
+        expect(find.text(offer), findsOneWidget, reason: offer);
+      }
+      await tap(tester, find.text('Archive'));
+      expect(find.text('Raju is archived'), findsOneWidget);
+      await tap(tester, find.text('Undo'));
+      expect(shelved(s), [('/v1/entities/9/archived', true), ('/v1/entities/9/archived', false)]);
+      expect(find.text('✓ Raju is back'), findsOneWidget);
+    });
+
+    testWidgets('on a row deletes it only once it is confirmed', (tester) async {
+      final s = await _show(tester, const PeopleScreen(), server: server());
+      await hold(tester, find.text('Raju'));
+      await tap(tester, find.text('Delete'));
+      expect(find.text('Delete Raju?'), findsOneWidget);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+      expect(forgotten(s), isEmpty);
+      await hold(tester, find.text('Raju'));
+      await tap(tester, find.text('Delete'));
+      await tap(tester, find.widgetWithText(FilledButton, 'Delete'));
+      expect(forgotten(s).single.path, '/v1/forget-entity/9');
+      expect(forgotten(s).single.key, isNotNull);
+      expect(find.text('✓ Raju is deleted'), findsOneWidget);
+    });
+
+    testWidgets('the shelf asks for what was put away and brings it back', (tester) async {
+      final s = await _show(tester, const PeopleScreen(), server: server(archived: true));
+      await tester.ensureVisible(find.text('Archived'));
+      await tap(tester, find.text('Archived'));
+      expect(_calls(s, 'GET', '/v1/entities').last.query['view'], 'archived');
+      await tap(tester, find.text('Bring back'));
+      expect(shelved(s), [('/v1/entities/9/archived', false)]);
+    });
+
+    testWidgets('a page has the same menu: archived says so, deleted closes it', (tester) async {
+      final s = server();
+      await _show(tester, Builder(builder: (context) => TextButton(
+          onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => const PersonScreen(9, 'Raju'))),
+          child: const Text('open'))), server: s);
+      await tap(tester, find.text('open'));
+      await tap(tester, find.byTooltip('More'));
+      await tap(tester, find.text('Archive'));
+      expect(find.text('Archived'), findsOneWidget);
+      await tap(tester, find.byTooltip('More'));
+      expect(find.text('Bring back'), findsOneWidget);
+      expect(find.text('Archive'), findsNothing);
+      await tap(tester, find.text('Delete'));
+      await tap(tester, find.widgetWithText(FilledButton, 'Delete'));
+      expect(forgotten(s), hasLength(1));
+      expect(find.text('open'), findsOneWidget);
+    });
+
+    testWidgets('a connection has it too, and you never do', (tester) async {
+      final s = server()..answers['GET /v1/graph'] = fixture('graph');
+      await _show(tester, const PersonScreen(9, 'Raju'), server: s);
+      final graph = Graph(fixture('graph'));
+      final you = graph.nodes.where((n) => n.isYou);
+      expect(you, isNotEmpty);
+      await _show(tester, const MapView(), server: s);
+      await hold(tester, find.text('You'));
+      expect(find.text('Archive'), findsNothing);
+      final other = graph.nodes.firstWhere((n) => !n.isYou);
+      await hold(tester, find.text(other.name).first);
+      expect(find.text('Archive'), findsOneWidget);
+    });
+
+    testWidgets('no network: it says so and nothing leaves', (tester) async {
+      final s = server()..prefixAnswers['POST /v1/forget-entity/'] = 503;
+      await _show(tester, const PeopleScreen(), server: s);
+      await hold(tester, find.text('Raju'));
+      await tap(tester, find.text('Delete'));
+      await tap(tester, find.widgetWithText(FilledButton, 'Delete'));
+      expect(find.text('✓ Raju is deleted'), findsNothing);
+      expect(find.text('Raju'), findsOneWidget);
+    });
+  });
+
   group('the pencil', () {
     // Meera's page on a server where a Disha exists already.
     FakeServer server(String kind, {bool taken = false}) {
