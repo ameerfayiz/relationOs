@@ -84,7 +84,7 @@ class _MapState extends State<_Map> {
   }
 
   Future<void> _manage(GraphNode n) async {
-    final gone = await manage(context, n.id, n.name);
+    final gone = await manage(context, n.id, n.name, kind: n.kind);
     // Whoever the map stood on is no more.
     if (gone != null && mounted && n.id == widget.center) widget.onCenter(gone.into);
   }

@@ -75,7 +75,8 @@ Endpoints (all under /v1):
   POST /same-person/{id}         {"same": bool}  -> merge them, or remember they are two
   GET  /recap[?days=7]                           -> the week as the graph kept it
   POST /notifications/ack        {"ids": [...]}  -> those pushes were delivered
-  POST /circles/tag      {"members": [...], "circle": "college"} -> a circle (member_of edges)
+  POST /circles/tag      {"members": [...], "circle": "college"} -> a circle (member_of edges);
+                         member_ids / circle_id = whoever was tapped, never asked about
   POST /import/contacts  (multipart .csv/.vcf)  -> ADDS people
   POST /import/calendar  (multipart .ics)       -> attendees + one fact per meeting
   POST /import/chat      (multipart WhatsApp .txt[, partner, entity_id])
@@ -133,7 +134,7 @@ from .cli import slice_entity
 from .engine import (AGENDA_MAX_DAYS, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key, headline)
 from .extract import (KIND_WORDS, KINDS, ExtractionError, calendar_day, date_label,
-                      relation_label, tag_transcript)
+                      relation_label)
 from .llm import ProviderError
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
@@ -208,8 +209,11 @@ class CadenceIn(BaseModel):
 
 
 class TagIn(BaseModel):
-    members: list[str] = Field(min_length=1, max_length=50)
-    circle: str
+    """People and a circle, each by name (resolved, asked about) or by id."""
+    members: list[str] = Field([], max_length=50)
+    member_ids: list[SqlInt] = Field([], max_length=50)
+    circle: str | None = None
+    circle_id: SqlInt | None = None
 
 
 class QuietIn(BaseModel):
@@ -721,6 +725,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 return _replayed(eng, replay)[1]
         return _save_note(eng, body.text, req, revises)[1]
 
+    def _save_prepared(eng: Engine, prepared, req: ClientRequest | None) -> dict:
+        """A note whose people were picked by id, written and answered like
+        any note. Caller holds the lock; 404 when one of them was merged away
+        or erased since it was prepared."""
+        try:
+            result = eng.defer_or_ingest(prepared.transcript,
+                                         prepared=prepared, request=req)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return (_replayed(eng, result)[1] if result.get("replayed")
+                else _note_response(eng, result))
+
     @api.post("/entities/{entity_id}/touch")
     def touch(
             entity_id: SqlInt, body: TouchIn,
@@ -745,13 +761,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         with _relock(eng):
-            try:
-                result = eng.defer_or_ingest(prepared.transcript,
-                                             prepared=prepared, request=req)
-            except ValueError as exc:          # merged or erased meanwhile
-                raise HTTPException(404, str(exc)) from None
-            body = (_replayed(eng, result)[1] if result.get("replayed")
-                    else _note_response(eng, result))
+            body = _save_prepared(eng, prepared, req)
             # So the client can offer a rhythm to someone who has none.
             return {**body, "every_days": eng.cadence_of(entity_id)}
 
@@ -801,20 +811,27 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
     ):
         """"Arjun and Meera are in my college circle" — the note that says it
-        (`extract.tag_transcript`: a group + member_of edges, re-derivable
-        without a model), so names resolve, ask ("which Arjun?") and answer
-        exactly like any note's. A circle may then carry a rhythm (PUT
-        /entities/{id}/cadence) that reaches every member."""
-        try:
-            text = tag_transcript(body.members, body.circle)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
+        (`Engine.plan_circle`: a group + member_of edges, no model), so names
+        resolve, ask ("which Arjun?") and answer exactly like any note's;
+        whoever is picked by id is not asked about. A new circle or one there
+        is already: the same request. A circle may then carry a rhythm (PUT
+        /entities/{id}/cadence) that reaches every member. Out again: POST
+        /forget-edge with the member's `edge_id` (GET /entities?circle=)."""
         eng, req, replay = _replay(caller, idempotency_key,
-                                   "tag", text)
-        if replay is not None:
-            with _relock(eng):
+                                   "tag", body.model_dump_json())
+        with _relock(eng):
+            if replay is not None:
                 return _replayed(eng, replay)[1]
-        return _save_note(eng, text, req, None)[1]
+            try:
+                plan = eng.plan_circle(**body.model_dump())
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+        prepared = eng.prepare_note(plan.transcript, extraction=plan.extraction,
+                                    bindings=plan.bindings)
+        with _relock(eng):
+            return _save_prepared(eng, prepared, req)
 
     @api.post("/references/{reference_id}/select")
     def select_reference(
@@ -1286,7 +1303,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         """One page of entities (`Engine.list_entities`). A 10k-entity graph
         must not become a 10k-row response: `limit` is clamped to
         1..ENTITIES_MAX_PAGE and `total` lets the caller walk the rest. `q` is
-        a name-prefix search, `circle` a group's members, `view` the order:
+        a name-prefix search, `circle` a group's members (you too, when you
+        are one; each with the `edge_id` that /forget-edge takes), `view` the order:
         `name` (people first, by name — ending in id, because names are not
         unique and pages must not reshuffle mid-walk), `recent` (people you
         talked to this year, latest first), `overdue` (past their rhythm) or

@@ -1,0 +1,47 @@
+{
+  "entities": [
+    {
+      "archived": false,
+      "canonical_name": "Arjun Rao",
+      "edge_id": 4,
+      "facts": 5,
+      "hint": "your friend",
+      "id": 1,
+      "kind": "person",
+      "kind_word": null,
+      "last_touch": null,
+      "open_loops": 1
+    },
+    {
+      "archived": false,
+      "canonical_name": "Meera",
+      "edge_id": 5,
+      "facts": 2,
+      "hint": "your friend",
+      "id": 2,
+      "kind": "person",
+      "kind_word": null,
+      "last_touch": {
+        "ago": "9w ago",
+        "channel": "call",
+        "date": "2026-10-23"
+      },
+      "open_loops": 0
+    },
+    {
+      "archived": false,
+      "canonical_name": "me",
+      "edge_id": 7,
+      "facts": 4,
+      "hint": "take BP meds",
+      "id": 0,
+      "kind": "self",
+      "kind_word": null,
+      "last_touch": null,
+      "open_loops": 3
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 3
+}

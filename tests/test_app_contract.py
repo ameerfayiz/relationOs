@@ -134,6 +134,13 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
     out["rename"] = call("PUT", f"/entities/{zoho}/name", {"name": "Zoho Corp"}, keyed=True)
     out["card_org"] = call("GET", "/facts", entity_id=zoho, limit=20)
     out["circles"] = call("GET", "/entities", kind="group", limit=50)
+    club = out["circles"]["entities"][0]["id"]
+    out["circle_joined"] = call("POST", "/circles/tag", {
+        "member_ids": [out["card_me"]["entity_id"]], "circle_id": club}, keyed=True)
+    out["circle_members"] = call("GET", "/entities", circle=club, limit=50)
+    out["card_in_circle"] = call("GET", "/facts", entity_id=meera, limit=20)
+    left = call("GET", "/facts", person="me")["circles"][0]
+    out["circle_left"] = call("POST", f"/forget-edge/{left['edge_id']}")
     out["todos"] = call("GET", "/facts", open=True, limit=50)
     out["agenda_month"] = call("GET", "/agenda", days=31)
     out["agenda"] = call("GET", "/agenda", days=7)
@@ -279,6 +286,8 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert {q["reason"] for q in live["same_person"]["questions"]} == {"identifier", "name"}
     assert live["claim"]["due"] and live["claim"]["next_in"] > 0
     assert live["recap"]["names"] and live["recap"]["new_people"]["people"] and live["recap"]["done"] >= 1
+    assert {e["kind"] for e in live["circle_members"]["entities"]} == {"person", "self"}
+    assert [x["name"] for x in live["card_in_circle"]["circles"]] == ["Book club"]
     assert live["circles"]["entities"] and len(live["fact_history"]["sources"]) == 2
 
 

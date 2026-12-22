@@ -186,20 +186,27 @@ class Tag extends StatelessWidget {
 /// Someone tied to whoever the page is about, and what they are to them
 /// ("Nisha · daughter"); a tap opens their page.
 class TieChip extends StatelessWidget {
-  const TieChip(this.name, {super.key, this.relation, required this.onTap, this.onLongPress});
+  const TieChip(this.name, {super.key, this.relation, required this.onTap, this.onLongPress,
+      this.onRemove});
 
   final String name;
   final String? relation;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
 
+  /// Takes it off this list, by an × on the chip.
+  final VoidCallback? onRemove;
+
   @override
   Widget build(BuildContext context) {
     final tone = Avatar.toneOf(name);
     return GestureDetector(
       onLongPress: onLongPress,
-      child: ActionChip(
+      child: InputChip(
         onPressed: onTap,
+        onDeleted: onRemove,
+        deleteIconColor: tone.ink,
+        deleteButtonTooltipMessage: 'Take $name out',
         backgroundColor: tone.wash,
         side: BorderSide.none,
         shape: const StadiumBorder(),

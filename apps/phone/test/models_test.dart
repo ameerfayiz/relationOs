@@ -31,7 +31,7 @@ Object? _ref(Reference r) => [
 Object? _graph(Graph g) => [
       g.more,
       for (final n in g.nodes) [n.id, n.name, n.kind, n.isYou, n.shown, n.hint],
-      for (final e in g.edges) [e.a, e.b, e.aName, e.bName, e.relation, e.relationWords,
+      for (final e in g.edges) [e.edgeId, e.a, e.b, e.aName, e.bName, e.relation, e.relationWords,
         e.aIs, e.bIs],
       for (final s in g.path ?? const <GraphStep>[]) [s.id, s.name, s.relation],
     ];
@@ -59,6 +59,7 @@ Object? _card(PersonCard c) => [
       c.lastTouch?.date, c.lastTouch?.channel, c.lastTouch?.ago,
       for (final f in c.facts)
         [f.factId, f.text, f.entity, f.category, f.isLoop, f.eventDate, f.eventTime],
+      for (final x in c.circles) [x.entityId, x.name, x.edgeId],
       for (final x in c.contacts) [x.channel, x.value],
       for (final g in c.gifts) [g.direction, g.item, g.occasion],
       if (c.profile case final p?) [
@@ -74,7 +75,7 @@ Object? _card(PersonCard c) => [
 Object? _entities(EntityPage p) => [
       p.total,
       for (final e in p.entities)
-        [e.id, e.name, e.kind, e.kindWord, e.facts, e.openLoops, e.overdueDays, e.hint, e.archived,
+        [e.id, e.name, e.kind, e.kindWord, e.facts, e.openLoops, e.overdueDays, e.hint, e.archived, e.edgeId, e.isYou, e.shown,
           e.lastTouch?.date, e.lastTouch?.channel, e.lastTouch?.ago],
     ];
 
@@ -134,6 +135,10 @@ final Map<String, Object? Function(Json)> readers = {
   'graph': (j) => _graph(Graph(j)),
   'graph_me': (j) => _graph(Graph(j)),
   'graph_far': (j) => _graph(Graph(j)),
+  'circle_joined': (j) => _note(NoteResult(j)),
+  'circle_members': (j) => _entities(EntityPage(j)),
+  'circle_left': (j) => j['forgotten'],
+  'card_in_circle': (j) => _card(PersonCard(j)),
   'circles': (j) => _entities(EntityPage(j)),
   'todos': (j) => [
         TodoPage(j).total, TodoPage(j).nextBefore,

@@ -4,31 +4,36 @@ import '../../app/services.dart';
 import '../../core/keys.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
+import 'circle_screen.dart';
 import 'rename.dart';
 
 /// Where a page about an entity goes when that entity is no more: [into] is
 /// who took its place (joined with another), null when it was deleted.
 typedef Gone = ({int? into, String name});
 
-enum _Action { rename, archive, bringBack, delete }
+enum _Action { rename, circles, archive, bringBack, delete }
 
 /// A long press on anyone or anything, wherever it is shown, and the ⋮ of its
-/// page: rename it, put it away (or bring it back), or delete it. One menu
-/// for every kind — what may be done to an entity does not depend on what it
-/// is. Never for yourself. Null while the entity is still there.
-Future<Gone?> manage(BuildContext context, int id, String name, {bool archived = false}) async {
+/// page: rename it, put it away (or bring it back), or delete it — and, for a
+/// person ([kind]), the circles they are in. One menu for every kind. Never
+/// for yourself. Null while the entity is still there.
+Future<Gone?> manage(BuildContext context, int id, String name,
+    {required String kind, bool archived = false}) async {
   // The row that was pressed is gone once its list reloads; the navigator is
   // what the dialogs, the message and its Undo can still stand on.
   final host = Navigator.of(context).context;
   final action = await showModalBottomSheet<_Action>(
     context: host,
     showDragHandle: true,
-    builder: (context) => _Menu(name, archived: archived),
+    builder: (context) => _Menu(name, person: kind == 'person', archived: archived),
   );
   if (action == null || !host.mounted) return null;
   switch (action) {
     case _Action.rename:
       return rename(host, id, name);
+    case _Action.circles:
+      await Navigator.of(host).push(MaterialPageRoute<void>(
+          builder: (_) => CirclesOfScreen((id: id, name: name))));
     case _Action.archive:
       await setArchived(host, id, archived: true);
     case _Action.bringBack:
@@ -68,9 +73,10 @@ Future<Gone?> _delete(BuildContext context, int id, String name) async {
 }
 
 class _Menu extends StatelessWidget {
-  const _Menu(this.name, {required this.archived});
+  const _Menu(this.name, {required this.person, required this.archived});
 
   final String name;
+  final bool person;
   final bool archived;
 
   @override
@@ -96,6 +102,9 @@ class _Menu extends StatelessWidget {
           ),
           row(_Action.rename, Icons.edit_rounded, Palette.purple, 'Rename',
               'Fix the spelling, or use another name'),
+          if (person)
+            row(_Action.circles, Icons.groups_rounded, Palette.mint, 'Circles',
+                'Add $name to a circle, or take them out'),
           if (archived)
             row(_Action.bringBack, Icons.unarchive_rounded, Palette.mint, 'Bring back',
                 'Back in your lists and reminders')

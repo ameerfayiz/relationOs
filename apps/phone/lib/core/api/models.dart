@@ -72,6 +72,13 @@ extension type const EntityRow(Json raw) {
   /// Put away: only on the archived shelf, or found by typing its name.
   bool get archived => _bool(raw, 'archived');
 
+  /// You, among a circle's members; no other list has you in it.
+  bool get isYou => kind == 'self';
+  String get shown => isYou ? 'You' : name;
+
+  /// Only among a circle's members: the tie that puts them in it.
+  int? get edgeId => _intOr(raw, 'edge_id');
+
   /// Only in the `overdue` view: days past the rhythm.
   int? get overdueDays => _intOr(raw, 'overdue_days');
 }
@@ -561,6 +568,13 @@ extension type const ForgetResult(Json raw) {
   String get name => _str(raw, 'name');
 }
 
+/// A circle someone is in; [edgeId] takes them out of it.
+extension type const InCircle(Json raw) {
+  int get entityId => _int(raw, 'entity_id');
+  String get name => _str(raw, 'name');
+  int get edgeId => _int(raw, 'edge_id');
+}
+
 extension type const PersonCard(Json raw) {
   Json? get ambiguous => _obj(raw, 'ambiguous');
   List<Candidate> get ambiguousCandidates => [
@@ -593,6 +607,7 @@ extension type const PersonCard(Json raw) {
   /// Keyset paging: pass as `before` for the next page; null at the end.
   int? get nextBefore => _intOr(raw, 'next_before');
   int? get everyDays => _intOr(raw, 'every_days');
+  List<InCircle> get circles => [for (final c in _list(raw, 'circles')) InCircle(c)];
   Rhythm? get rhythm => switch (_obj(raw, 'rhythm')) {
         final Json r => Rhythm(r),
         null => null,
@@ -638,6 +653,7 @@ extension type const GraphStep(Json raw) {
 }
 
 extension type const GraphEdge(Json raw) {
+  int get edgeId => _int(raw, 'edge_id');
   int get a => _int(raw, 'a');
   int get b => _int(raw, 'b');
   String get aName => _str(raw, 'a_name');

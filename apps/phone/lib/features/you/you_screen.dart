@@ -136,7 +136,7 @@ class _You extends StatelessWidget {
             for (final r in profile.relationships)
               TieChip(r.name, relation: r.hint,
                   onTap: () => _open(context, r.entityId, r.name),
-                  onLongPress: () => manage(context, r.entityId, r.name)),
+                  onLongPress: () => manage(context, r.entityId, r.name, kind: r.kind)),
           ]),
         ],
         if (pattern != null && pattern.touches > 0) ...[
@@ -154,7 +154,7 @@ class _You extends StatelessWidget {
                   Expanded(child: InkWell(
                     borderRadius: BorderRadius.circular(16),
                     onTap: () => _open(context, t.entityId, t.name),
-                    onLongPress: () => manage(context, t.entityId, t.name),
+                    onLongPress: () => manage(context, t.entityId, t.name, kind: 'person'),
                     child: Column(children: [
                       Avatar(t.name),
                       const SizedBox(height: 4),
@@ -177,7 +177,7 @@ class _You extends StatelessWidget {
                 title: s.name,
                 detail: '${s.days} days · you said ${s.phrase}',
                 onTap: () => _open(context, s.entityId, s.name),
-                onLongPress: () => manage(context, s.entityId, s.name),
+                onLongPress: () => manage(context, s.entityId, s.name, kind: 'person'),
               ),
           ]),
         ],

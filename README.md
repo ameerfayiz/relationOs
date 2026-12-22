@@ -258,6 +258,8 @@ Installing `relation-os` (no extra) gives a client everything it needs.
   an LLM the tip is the reply. `chat.small_talk: false` turns it off.
 - **Circles.** `/tag Arjun, Meera = college` (or `POST /v1/circles/tag
   {"members": [...], "circle": "college"}`) puts people in a named circle.
+  The same line adds to a circle you already have, and `me` puts you in it;
+  `/circles` lists them, shows who is in one, and takes someone out.
   `/every college 2m` then sets one rhythm for every member; a member's own
   tighter rhythm wins, and someone tagged later is counted from the day they
   joined.

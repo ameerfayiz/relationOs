@@ -54,6 +54,12 @@ FakeServer _mapServer({Object? Function(Seen)? other}) => FakeServer()
 int _id(String fixtureName, String name) => ((fixture(fixtureName)['nodes']! as List)
     .cast<Json>().firstWhere((n) => n['name'] == name)['id']! as num).toInt();
 
+int _rowId(String fixtureName, String name) => ((fixture(fixtureName)['entities']! as List)
+    .cast<Json>().firstWhere((n) => n['canonical_name'] == name)['id']! as num).toInt();
+
+Object? _edge(String fixtureName, String name) => (fixture(fixtureName)['entities']! as List)
+    .cast<Json>().firstWhere((n) => n['canonical_name'] == name)['edge_id'];
+
 Finder _node(String name) => find.descendant(
     of: find.byType(InteractiveViewer), matching: find.text(name));
 
@@ -256,7 +262,7 @@ void main() {
       ..answers['POST /v1/circles/tag'] = fixture('message_note');
 
     testWidgets('needs a name and someone in it; then its rhythm is set', (tester) async {
-      final s = await _show(tester, const NewCircleScreen(), server: server());
+      final s = await _show(tester, const CircleScreen(), server: server());
       await tester.tap(find.text('Make the circle'));
       await tester.pumpAndSettle();
       expect(_calls(s, 'POST', '/v1/circles/tag'), isEmpty);
@@ -268,7 +274,8 @@ void main() {
       await tester.tap(find.text('Make the circle'));
       await tester.pumpAndSettle();
       final tag = _calls(s, 'POST', '/v1/circles/tag').single;
-      expect(tag.body, {'members': ['Arjun Rao'], 'circle': 'book club'});
+      final arjun = _rowId('entities', 'Arjun Rao');
+      expect(tag.body, {'member_ids': [arjun], 'circle': 'book club'});
       expect(tag.key, startsWith('app:'));
       final circle = ((fixture('circles')['entities']! as List).first as Json)['id'];
       expect(_calls(s, 'PUT', '/v1/entities/$circle/cadence').single.body, {'every_days': 30});
@@ -276,8 +283,14 @@ void main() {
 
     testWidgets('a busy server: the retry is the same circle, a changed one is not',
         (tester) async {
+      // Opened as it is in the app: the "try again" message must not cover the
+      // button it is about.
       final s = server()..answers['POST /v1/circles/tag'] = 503;
-      await _show(tester, const NewCircleScreen(), server: s);
+      await _show(tester, const PeopleScreen(), server: s);
+      await tester.tap(find.text('Circles'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New circle'));
+      await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField).first, 'College');
       await tester.tap(find.widgetWithText(CheckboxListTile, 'Arjun Rao'));
       await tester.pumpAndSettle();
@@ -297,7 +310,7 @@ void main() {
 
     testWidgets('"which Arjun?" is asked before anything is made', (tester) async {
       final s = server()..answers['POST /v1/circles/tag'] = fixture('message_parked');
-      await _show(tester, const NewCircleScreen(), server: s);
+      await _show(tester, const CircleScreen(), server: s);
       await tester.enterText(find.byType(TextField).first, 'Book club');
       await tester.tap(find.widgetWithText(CheckboxListTile, 'Arjun Rao'));
       await tester.tap(find.text('Monthly'));
@@ -309,6 +322,149 @@ void main() {
       await tester.tap(find.text('Arjun Rao').last);
       await tester.pumpAndSettle();
       expect(s.seen.where((r) => r.method == 'PUT'), hasLength(1));
+    });
+  });
+
+  group('who is in a circle', () {
+    final club = _rowId('circles', 'Book club');
+    final arjun = _rowId('circle_members', 'Arjun Rao');
+    final me = _rowId('circle_members', 'me');
+
+    /// Book club's own page, or anyone's.
+    FakeServer server() => FakeServer()
+      ..answers['GET /v1/facts'] = ((Seen r) => r.query['person'] == 'me' ? fixture('card_me')
+          : r.query['entity_id'] == '$club' ? {...fixture('card'), 'entity_id': club,
+              'kind': 'group', 'kind_word': 'circle', 'name': 'Book club', 'touchable': false,
+              'facts': <Object>[], 'briefing': <Object>[]}
+          : fixture('card_in_circle'))
+      ..answers['GET /v1/entities'] = ((Seen r) => fixture(r.query['circle'] != null
+          ? 'circle_members' : r.query['kind'] == 'group' ? 'circles' : 'entities'))
+      ..answers['POST /v1/circles/tag'] = fixture('circle_joined')
+      ..answers['POST /v1/forget-edge/${_edge('circle_members', 'Arjun Rao')}'] =
+          fixture('circle_left')
+      ..answers['POST /v1/forget-edge/${_edge('circle_members', 'Meera')}'] =
+          fixture('circle_left');
+
+    Future<FakeServer> page(WidgetTester tester, [FakeServer? s]) =>
+        _show(tester, PersonScreen(club, 'Book club'), server: s ?? server());
+
+    testWidgets('everyone can be picked, not only those you talked to lately', (tester) async {
+      final s = await _show(tester, const CircleScreen(), server: server());
+      final asked = _calls(s, 'GET', '/v1/entities').single.query;
+      expect((asked['view'], asked['kind'], asked['q']), ('name', 'person', null));
+    });
+
+    testWidgets('the picker goes on past the first page', (tester) async {
+      final row = (fixture('entities')['entities']! as List).first as Json;
+      final s = server()..answers['GET /v1/entities'] = (Seen r) {
+        final offset = int.parse(r.query['offset'] ?? '0');
+        return {'total': 60, 'entities': [
+          for (var i = offset; i < (offset == 0 ? 50 : 60); i++)
+            {...row, 'id': i + 1, 'canonical_name': 'Person $i'},
+        ]};
+      };
+      await _show(tester, const CircleScreen(), server: s);
+      await tester.scrollUntilVisible(find.text('Person 59'), 400,
+          scrollable: find.byType(Scrollable).last);
+      expect(_calls(s, 'GET', '/v1/entities').last.query['offset'], '50');
+    });
+
+    testWidgets('you can be in it: told by id, looked up only when ticked', (tester) async {
+      final s = await _show(tester, const CircleScreen(), server: server());
+      await tester.enterText(find.byType(TextField).first, 'Family');
+      expect(_calls(s, 'GET', '/v1/facts'), isEmpty);
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'You'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Make the circle'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/circles/tag').single.body,
+          {'member_ids': [fixture('card_me')['entity_id']], 'circle': 'Family'});
+    });
+
+    testWidgets('more people join from its page; those inside are not offered again',
+        (tester) async {
+      final row = (fixture('entities')['entities']! as List).first as Json;
+      final fresh = {...row, 'id': 901, 'canonical_name': 'Neha'};
+      final inside = fixture('circle_members');
+      final s = await page(tester, server()..answers['GET /v1/entities'] = (Seen r) =>
+          r.query['circle'] != null ? inside : {'total': 3, 'entities': [fresh,
+            for (final m in (inside['entities']! as List).cast<Json>())
+              if (m['kind'] == 'person') m]});
+      expect(find.text('You'), findsOneWidget);
+      await tester.tap(find.text('Add people'));
+      await tester.pumpAndSettle();
+      expect(find.text('Add to Book club'), findsOneWidget);
+      expect(find.text('already in'), findsNWidgets(
+          (fixture('circle_members')['entities']! as List).length));
+      await tester.tap(find.widgetWithText(CheckboxListTile, fresh['canonical_name']! as String));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/circles/tag').single.body,
+          {'member_ids': [fresh['id']], 'circle_id': club});
+      expect(find.text('Add people'), findsOneWidget, reason: 'back on its page');
+    });
+
+    testWidgets('× takes someone out, and Undo puts them back', (tester) async {
+      final s = await page(tester);
+      await tester.tap(find.byTooltip('Take Arjun Rao out'));
+      await tester.pumpAndSettle();
+      final edge = ((fixture('circle_members')['entities']! as List).cast<Json>()
+          .firstWhere((m) => m['id'] == arjun))['edge_id'];
+      expect(_calls(s, 'POST', '/v1/forget-edge/$edge'), hasLength(1));
+      expect(find.text('Arjun Rao is out of Book club'), findsOneWidget);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/circles/tag').single.body,
+          {'member_ids': [arjun], 'circle_id': club});
+    });
+
+    testWidgets('a long press on a person offers their circles; on a thing it does not',
+        (tester) async {
+      final rows = (fixture('entities')['entities']! as List).cast<Json>().toList();
+      final s = server()..answers['GET /v1/entities'] = (Seen r) => r.query['kind'] == 'group'
+          ? fixture('circles')
+          : {'total': 2, 'entities': [rows.first,
+              {...rows.first, 'id': 900, 'canonical_name': 'My bike', 'kind': 'thing'}]};
+      await _show(tester, const PeopleScreen(), server: s);
+      await tester.longPress(find.text('My bike'));
+      await tester.pumpAndSettle();
+      expect(find.text('Rename'), findsOneWidget);
+      expect(find.widgetWithIcon(InkWell, Icons.groups_rounded), findsNothing);
+      await tester.tapAt(const Offset(10, 10));
+      await tester.pumpAndSettle();
+      final name = rows.first['canonical_name']! as String;
+      await tester.longPress(find.text(name));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('Add $name to a circle'));
+      await tester.pumpAndSettle();
+      expect(find.text("$name's circles"), findsOneWidget);
+      final tick = tester.widget<CheckboxListTile>(
+          find.widgetWithText(CheckboxListTile, 'Book club'));
+      expect(tick.value, isTrue);
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Book club'));
+      await tester.pumpAndSettle();
+      final edge = ((fixture('card_in_circle')['circles']! as List).single as Json)['edge_id'];
+      expect(_calls(s, 'POST', '/v1/forget-edge/$edge'), hasLength(1));
+    });
+
+    testWidgets('your own page and a new circle from it: you are ticked already',
+        (tester) async {
+      final s = server();
+      await _show(tester, CirclesOfScreen((id: me, name: 'You'), you: true), server: s);
+      expect(find.text('Your circles'), findsOneWidget);
+      await tester.tap(find.text('New circle'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<CheckboxListTile>(
+          find.widgetWithText(CheckboxListTile, 'You')).value, isTrue);
+    });
+
+    testWidgets('a person\'s page lists their circles once, not again as a connection',
+        (tester) async {
+      await _show(tester, PersonScreen(
+          (fixture('card_in_circle')['entity_id']! as num).toInt(), 'Meera'), server: server());
+      expect(find.text('Book club'), findsOneWidget);
+      expect(find.text('Add to a circle'), findsOneWidget);
     });
   });
 
