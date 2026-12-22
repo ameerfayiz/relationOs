@@ -131,7 +131,7 @@ from . import sessions as sessions_mod
 from .sessions import Session, SessionStore, clean_device
 from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
-from .engine import (AGENDA_MAX_DAYS, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
+from .engine import (AGENDA_MAX_DAYS, GRAPH_DEPTH, GRAPH_EDGES, GRAPH_MAX_EDGES, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key, headline)
 from .extract import (KIND_WORDS, KINDS, ExtractionError, calendar_day, date_label,
                       relation_label)
@@ -1499,7 +1499,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     def graph(
             person: str | None = None,
             entity_id: SqlInt | None = None,
-            depth: Annotated[int, Query(ge=1, le=2)] = 1,
+            depth: Annotated[int, Query(ge=1, le=GRAPH_DEPTH)] = 1,
+            limit: Annotated[int, Query(ge=1, le=GRAPH_MAX_EDGES)] = GRAPH_EDGES,
             caller: db.Identity = CALLER,
     ):
         """Nodes + active edges for inspection.
@@ -1509,8 +1510,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         `entity_id`) narrows this to just that entity's connected
         neighborhood (`Engine.neighborhood`, 1 hop — with a hint per node, the
         `path` from you to them and `more` when some ties are left out: what a
-        map draws; `depth=2` adds their people's own ties while there is
-        room): "/graph arjun" is a
+        map draws; a larger `depth` adds their people's own ties, and
+        theirs, while `limit` has room): "/graph arjun" is a
         lookup of Arjun's own graph, not a whole-tenant dump — the same
         distinction `GET /facts?person=` already draws.
 
@@ -1542,7 +1543,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             if entity_id is not None:
                 if eng.entity(entity_id) is None:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
-                near = eng.neighborhood(entity_id, depth)
+                near = eng.neighborhood(entity_id, depth, limit)
                 return {**near, "edges": _edge_rows(near["edges"])}
             else:
                 nodes = con.execute(

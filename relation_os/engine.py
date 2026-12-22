@@ -112,7 +112,10 @@ CALENDAR_AHEAD_DAYS = 90
 # the last RECENT_DAYS, latest first; people past their rhythm, furthest first;
 # what the user put away.
 ENTITY_VIEWS = ("name", "recent", "overdue", "archived")
-GRAPH_EDGES = 20       # ties one map shows (a screen, not the graph)
+GRAPH_EDGES = 20       # ties a neighborhood shows unless asked for more
+GRAPH_MAX_EDGES = 3000 # ... and the most it ever does (one answer, not the graph)
+GRAPH_DEPTH = 6        # hops a map may reach
+GRAPH_HINTS = 60       # nodes a map describes: past it, whoever is asked about
 HISTORY_CAP = 20       # versions of one fact its history reads back
 LIST_TOP_K = 20        # rows a list question's listing block shows (the total is counted)
 RECENT_DAYS = 365
@@ -2931,51 +2934,60 @@ class Engine:
             reach |= frontier
         if not reach:
             return []
-        ph = ",".join("?" * len(reach))
-        rph = ",".join("?" * len(roots))
-        shown = (f"AND (pa.status='active' OR pa.id IN ({rph})) "
-                 f"AND (pb.status='active' OR pb.id IN ({rph})) " if current else "")
+        # The ids go in as one JSON value each: a hub's reach is thousands of
+        # them, and SQLite caps how many `?` a statement may hold.
+        near, of = json.dumps(sorted(reach)), json.dumps(list(roots))
+        ids = "(SELECT value FROM json_each(?))"
+        shown = (f"AND (pa.status='active' OR pa.id IN {ids}) "
+                 f"AND (pb.status='active' OR pb.id IN {ids}) " if current else "")
         return self.con.execute(
             f"SELECT e.rowid AS id, e.*, pa.canonical_name na, pa.kind ka, "
             f"pb.canonical_name nb, pb.kind kb FROM edge e "
             f"JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
-            f"WHERE e.tenant_id=? AND e.status='active' "
-            f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) {shown}"
-            f"ORDER BY (e.entity_a IN ({rph}) OR e.entity_b IN ({rph})) DESC, "
+            f"WHERE +e.tenant_id=? AND +e.status='active' "
+            f"AND e.entity_a IN {ids} AND +e.entity_b IN {ids} {shown}"
+            f"ORDER BY (e.entity_a IN {ids} OR e.entity_b IN {ids}) DESC, "
             f"e.rowid DESC LIMIT {int(cap)}",
-            (self.tenant_id, *reach, *reach, *(roots * 2 if current else ()),
-             *roots, *roots)).fetchall()
+            (self.tenant_id, near, near, *((of, of) if current else ()),
+             of, of)).fetchall()
 
-    def neighborhood(self, entity_id: int, depth: int = 1) -> dict:
+    def neighborhood(self, entity_id: int, depth: int = 1,
+                     limit: int = GRAPH_EDGES) -> dict:
         """The map around one entity: its ties and those among whoever it is
-        tied to (`edges_within`, 1 hop, ≤GRAPH_EDGES; `more` when some are not
-        shown) — with `depth` 2, whatever room is left goes to those people's
-        own ties, never to an edge that hangs off nothing on the map, and nothing
-        put away is on it. Each node with the hint a "which X?" chip would carry, and
-        `path` — the shortest chain from the note-taker, each step with what it
-        is to the one before (`relation_label`); None when nothing connects you
-        within `paths`' depth. Bounded whatever the graph's size."""
-        edges = self.edges_within([entity_id], depth=1, cap=GRAPH_EDGES + 1,
-                                  current=True)
-        if depth > 1 and edges and len(edges) <= GRAPH_EDGES:
-            shown = {e["id"] for e in edges}
-            ring = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
-            edges += [e for e in self.edges_within(sorted(ring), depth=1,
-                                                   cap=2 * GRAPH_EDGES + 1,
-                                                   current=True)
-                      if e["id"] not in shown and ring & {e["entity_a"], e["entity_b"]}]
-        more, edges = len(edges) > GRAPH_EDGES, edges[:GRAPH_EDGES]
+        tied to (`edges_within`, 1 hop, ≤`limit`; `more` when some are not
+        shown) — and, one hop at a time to `depth`, whatever room is left goes
+        to those people's own ties, never to an edge that hangs off nothing on
+        the map; nothing put away is on it. Each node of a map of up to
+        GRAPH_HINTS carries the hint a "which X?" chip would (a larger one
+        leaves it to whoever is asked about), and `path` is the shortest chain
+        from the note-taker, each step with what it is to the one before
+        (`relation_label`); None when nothing connects you within `paths`'
+        depth. Bounded whatever the graph's size."""
+        edges = self.edges_within([entity_id], depth=1, cap=limit + 1, current=True)
+        drawn = {e["id"] for e in edges}
+        near = {entity_id}
+        for _ in range(depth - 1):
+            ring = {i for e in edges for i in (e["entity_a"], e["entity_b"])} - near
+            if not ring or len(edges) > limit:
+                break
+            near |= ring
+            for e in self.edges_within(sorted(ring), depth=1, cap=2 * limit + 1,
+                                       current=True):
+                if e["id"] not in drawn and near & {e["entity_a"], e["entity_b"]}:
+                    drawn.add(e["id"])
+                    edges.append(e)
+        more, edges = len(edges) > limit, edges[:limit]
         near = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
         path = None
         if entity_id != self.self_id:
             for chain in self.paths(self.self_id, entity_id, limit=1):
                 path = [{**self._node(n), "relation": relation_label(rel, fwd)}
                         for rel, fwd, n in chain]
-        nodes = sorted((self._node(i) for i in {entity_id, *near}),
+        nodes = sorted((self._node(i) for i in near | {entity_id}),
                        key=lambda n: (n["kind"] != "self", n["kind"] != "person",
                                       n["name"]))
         for n in nodes:
-            n["hint"] = (None if n["kind"] == "self"
+            n["hint"] = (None if n["kind"] == "self" or len(nodes) > GRAPH_HINTS
                          else self.describe_entity(n["id"])["hint"])
         return {"nodes": nodes, "edges": edges, "path": path, "more": more}
 

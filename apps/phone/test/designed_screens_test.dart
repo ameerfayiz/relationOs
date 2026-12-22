@@ -4,6 +4,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,6 +13,7 @@ import 'package:relationos/core/api/api_client.dart';
 import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/features/calendar/upcoming_screen.dart';
 import 'package:relationos/features/people/circle_screen.dart';
+import 'package:relationos/features/people/map_canvas.dart';
 import 'package:relationos/features/people/map_view.dart';
 import 'package:relationos/features/people/people_screen.dart';
 import 'package:relationos/features/people/person_screen.dart';
@@ -60,8 +62,43 @@ int _rowId(String fixtureName, String name) => ((fixture(fixtureName)['entities'
 Object? _edge(String fixtureName, String name) => (fixture(fixtureName)['entities']! as List)
     .cast<Json>().firstWhere((n) => n['canonical_name'] == name)['edge_id'];
 
-Finder _node(String name) => find.descendant(
-    of: find.byType(InteractiveViewer), matching: find.text(name));
+/// Where someone stands on the map: it is one picture, so they are found the
+/// way a screen reader finds them.
+Rect? _onMap(WidgetTester tester, String name) {
+  Rect? found;
+  void visit(SemanticsNode node, Matrix4 to) {
+    final here = to.multiplied(node.transform ?? Matrix4.identity());
+    if (node.label == name || node.label.startsWith('$name, ')) {
+      found = MatrixUtils.transformRect(here, node.rect);
+    }
+    node.visitChildren((child) {
+      visit(child, here);
+      return true;
+    });
+  }
+
+  visit(tester.getSemantics(find.descendant(
+      of: find.byType(MapCanvas), matching: find.byType(CustomPaint)).first), Matrix4.identity());
+  if (found == null) return null;
+  final box = tester.getRect(find.byType(MapCanvas));
+  return found!.shift(box.topLeft);
+}
+
+Offset _spot(WidgetTester tester, String name) => _onMap(tester, name)!.center;
+
+Graph _friends(int count, {bool more = false}) => Graph({
+      'nodes': [
+        {'id': 0, 'name': 'me', 'kind': 'self', 'importance': 1.0, 'hint': null},
+        for (var i = 1; i < count; i++)
+          {'id': i, 'name': 'Friend $i', 'kind': 'person', 'importance': 1.0, 'hint': null},
+      ],
+      'edges': [
+        for (var i = 1; i < count; i++)
+          {'edge_id': i, 'a': i < 30 ? 0 : i % 29 + 1, 'b': i, 'a_name': '', 'b_name': '',
+            'relation': 'friend', 'attrs': null},
+      ],
+      'path': null, 'more': more,
+    });
 
 void main() {
   group('the map', () {
@@ -70,9 +107,9 @@ void main() {
       final s = await _show(tester, const PeopleScreen(), server: _mapServer());
       await tester.tap(find.text('Map'));
       await tester.pumpAndSettle();
-      expect(_calls(s, 'GET', '/v1/graph').single.query, {'person': 'me', 'depth': '2'});
+      expect(_calls(s, 'GET', '/v1/graph').single.query, {'person': 'me', 'depth': '6', 'limit': '3000'});
       for (final n in (fixture('graph_me')['nodes']! as List).cast<Json>()) {
-        expect(_node(n['kind'] == 'self' ? 'You' : n['name']! as String), findsOneWidget);
+        expect(_onMap(tester, n['kind'] == 'self' ? 'You' : n['name']! as String), isNotNull);
       }
       expect(find.textContaining('Tap anyone'), findsOneWidget);
       await tester.tap(find.text('List'));
@@ -83,7 +120,7 @@ void main() {
     testWidgets('a tap shows the way there in the server\'s words, and opens them',
         (tester) async {
       await _show(tester, const MapView(), server: _mapServer());
-      await tester.tap(_node('Zoho'));
+      await tester.tapAt(_spot(tester, 'Zoho'));
       await tester.pumpAndSettle();
       expect(find.text('HOW YOU REACH ZOHO · 2 STEPS'), findsOneWidget);
       expect(find.textContaining('Zoho · workplace', findRichText: true), findsOneWidget);
@@ -103,9 +140,9 @@ void main() {
           ? fixture('graph')          // no way there
           : (gated as Object? Function(Seen))(r);
       s.hold = (r) => r.query['entity_id'] == '$meera' ? null : slow.future;
-      await tester.tap(_node('Zoho'));
+      await tester.tapAt(_spot(tester, 'Zoho'));
       await tester.pump();
-      await tester.tap(_node('Meera'));
+      await tester.tapAt(_spot(tester, 'Meera'));
       await tester.pumpAndSettle();
       slow.complete();
       await tester.pumpAndSettle();
@@ -115,27 +152,27 @@ void main() {
 
     testWidgets('someone put in the middle, then back to you', (tester) async {
       final s = await _show(tester, const MapView(), server: _mapServer());
-      await tester.tap(_node('Zoho'));
+      await tester.tapAt(_spot(tester, 'Zoho'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Put Zoho in the middle'));
       await tester.pumpAndSettle();
       expect(_calls(s, 'GET', '/v1/graph').last.query,
-          {'entity_id': '${_id('graph_me', 'Zoho')}', 'depth': '2'});
+          {'entity_id': '${_id('graph_me', 'Zoho')}', 'depth': '6', 'limit': '3000'});
       expect(find.text('HOW YOU REACH ZOHO · 2 STEPS'), findsOneWidget,
           reason: 'their map opens on how you reach them');
       await tester.tap(find.text('Back to you'));
       await tester.pumpAndSettle();
-      expect(_node('You'), findsOneWidget);
+      expect(_onMap(tester, 'You'), isNotNull);
     });
 
     testWidgets('offline on a tap says so and keeps the map; a stranger has no chain',
         (tester) async {
       final s = _mapServer(other: (_) => 503);
       await _show(tester, const MapView(), server: s);
-      await tester.tap(_node('Meera'));
+      await tester.tapAt(_spot(tester, 'Meera'));
       await tester.pumpAndSettle();
       expect(find.byType(SnackBar), findsOneWidget);
-      expect(_node('Meera'), findsOneWidget);
+      expect(_onMap(tester, 'Meera'), isNotNull);
     });
 
     testWidgets('nobody yet, and a map with more than fits', (tester) async {
@@ -152,6 +189,150 @@ void main() {
       await _show(tester, const MapView(),
           server: FakeServer()..answers['GET /v1/graph'] = {...fixture('graph_me'), 'more': true});
       expect(find.textContaining('Not everyone fits'), findsOneWidget);
+    });
+
+    testWidgets('pulled, they come along and the rest make room; nothing is picked, '
+        'and the view stays where it was', (tester) async {
+      final s = await _show(tester, const MapView(), server: _mapServer());
+      final from = _spot(tester, 'Meera'), you = _spot(tester, 'You');
+      final finger = await tester.startGesture(from);
+      for (var i = 0; i < 20; i++) {
+        await finger.moveBy(const Offset(0, 9));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(_spot(tester, 'Meera').dy, greaterThan(from.dy + 40));
+      expect(_spot(tester, 'You'), isNot(you), reason: 'whoever they are tied to follows');
+      expect(find.textContaining('Tap anyone'), findsOneWidget);
+      expect(_calls(s, 'GET', '/v1/graph'), hasLength(1));
+      // Everyone back in sight.
+      await tester.tap(find.byTooltip('Show everyone'));
+      await tester.pumpAndSettle();
+      final window = tester.getRect(find.byType(MapCanvas));
+      for (final n in Graph(fixture('graph_me')).nodes) {
+        expect(window.contains(_spot(tester, n.shown)), isTrue);
+      }
+      expect(find.byTooltip('Show everyone'), findsNothing);
+    });
+
+    testWidgets('the ground is dragged and pinched; a second finger mid-pull lets go',
+        (tester) async {
+      await _show(tester, const MapView(), server: _mapServer());
+      final you = _spot(tester, 'You'), meera = _spot(tester, 'Meera');
+      final corner = tester.getRect(find.byType(MapCanvas)).topLeft + const Offset(20, 20);
+      await tester.dragFrom(corner, const Offset(60, 50));
+      await tester.pumpAndSettle();
+      final moved = _spot(tester, 'You') - you;
+      expect(moved.distance, greaterThan(20));
+      expect((_spot(tester, 'Meera') - meera - moved).distance, lessThan(1),
+          reason: 'the whole map moved, nobody on it');
+      final a = await tester.startGesture(_spot(tester, 'Meera'));
+      await a.moveBy(const Offset(30, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      final b = await tester.startGesture(corner + const Offset(0, 300), pointer: 9);
+      await b.moveBy(const Offset(-5, 80));
+      await a.moveBy(const Offset(40, -80));
+      await tester.pump(const Duration(milliseconds: 16));
+      await a.up();
+      await b.up();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.byTooltip('Show everyone'));
+      await tester.pumpAndSettle();
+      expect(_onMap(tester, 'Meera'), isNotNull);
+    });
+
+    testWidgets('a hint a large map came without is the one the tap answers with',
+        (tester) async {
+      final bare = {...fixture('graph_me'), 'nodes': [
+        for (final n in (fixture('graph_me')['nodes']! as List).cast<Json>()) {...n, 'hint': null},
+      ]};
+      final said = Graph(fixture('graph_far')).nodes
+          .firstWhere((n) => n.name == 'Zoho').hint!;
+      final s = FakeServer()
+        ..answers['GET /v1/graph'] =
+            (Seen r) => r.query['person'] == 'me' ? bare : fixture('graph_far');
+      await _show(tester, const MapView(), server: s);
+      await tester.tapAt(_spot(tester, 'Zoho'));
+      await tester.pumpAndSettle();
+      expect(find.text(said), findsOneWidget);
+    });
+
+    testWidgets('three thousand people: no widget each, they come to rest, and a '
+        'crowd is told apart up close', (tester) async {
+      final s = FakeServer()..answers['GET /v1/graph'] = _friends(3000, more: true).raw;
+      await _show(tester, const MapView(), server: s);
+      expect(tester.allWidgets.length, lessThan(600));
+      expect(tester.binding.hasScheduledFrame, isFalse, reason: 'at rest it draws nothing');
+      await tester.tapAt(_spot(tester, 'You'));
+      await tester.pumpAndSettle();
+      expect(find.text('You'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('the graph changes under the finger: it still holds the same one, '
+        'and lets go of someone who is gone', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(400, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final all = _friends(12).raw;
+      Json without(Set<int> gone, {bool backwards = false}) {
+        final nodes = [for (final n in (all['nodes']! as List).cast<Json>())
+          if (!gone.contains(n['id'])) n];
+        return {...all, 'nodes': backwards ? nodes.reversed.toList() : nodes,
+          'edges': [for (final e in (all['edges']! as List).cast<Json>())
+            if (!gone.contains(e['a']) && !gone.contains(e['b'])) e]};
+      }
+      Widget map(Json graph) => MaterialApp(home: Scaffold(body: MapCanvas(
+          graph: Graph(graph), middle: 0, picked: null, path: const {},
+          onPick: (_) {}, onManage: (_) {})));
+      await tester.pumpWidget(map(all));
+      await tester.pumpAndSettle();
+      final finger = await tester.startGesture(_spot(tester, 'Friend 11'));
+      var at = _spot(tester, 'Friend 11');
+      Future<void> pull() async {
+        for (var i = 0; i < 8; i++) {
+          await finger.moveBy(const Offset(-6, 4));
+          at += const Offset(-6, 4);
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+      }
+      await pull();
+      // Others are gone, and the server lists the rest the other way round.
+      await tester.pumpWidget(map(without({1, 2, 3}, backwards: true)));
+      await pull();
+      await tester.pumpWidget(map(without({1, 2, 3}, backwards: true)));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect((_spot(tester, 'Friend 11') - at).distance, lessThan(30));
+      await tester.pumpWidget(map(without({1, 2, 3, 11})));
+      await pull();
+      await finger.up();
+      await tester.pumpAndSettle();
+      expect(_onMap(tester, 'Friend 11'), isNull);
+      expect(_onMap(tester, 'Friend 4'), isNotNull);
+    });
+
+    testWidgets('it opens moving, and stops by itself', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(400, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      Widget map(Graph graph) => MaterialApp(home: Scaffold(body: MapCanvas(
+          graph: graph, middle: 0, picked: null, path: const {},
+          onPick: (_) {}, onManage: (_) {})));
+      await tester.pumpWidget(map(_friends(60)));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      await tester.pumpAndSettle();
+      final before = _spot(tester, 'Friend 7');
+      // One more friend, told in Chat meanwhile: nobody is shuffled.
+      await tester.pumpWidget(map(_friends(61)));
+      await tester.pumpAndSettle();
+      expect(_onMap(tester, 'Friend 60'), isNotNull);
+      expect((_spot(tester, 'Friend 7') - before).distance, lessThan(60));
+      // Gone while it still moves.
+      await tester.pumpWidget(map(_friends(80)));
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
     });
   });
 
@@ -655,10 +836,12 @@ void main() {
       final you = graph.nodes.where((n) => n.isYou);
       expect(you, isNotEmpty);
       await _show(tester, const MapView(), server: s);
-      await hold(tester, find.text('You'));
+      await tester.longPressAt(_spot(tester, 'You'));
+      await tester.pumpAndSettle();
       expect(find.text('Archive'), findsNothing);
       final other = graph.nodes.firstWhere((n) => !n.isYou);
-      await hold(tester, find.text(other.name).first);
+      await tester.longPressAt(_spot(tester, other.name));
+      await tester.pumpAndSettle();
       expect(find.text('Archive'), findsOneWidget);
     });
 

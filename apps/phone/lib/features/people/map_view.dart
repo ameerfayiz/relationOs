@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/services.dart';
@@ -7,19 +5,21 @@ import '../../core/api/models.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import 'manage.dart';
-import 'map_layout.dart';
+import 'map_canvas.dart';
 import 'person_screen.dart';
 
-/// The people map (`GET /graph`, two hops, as many ties as fit a screen):
-/// you in the middle, whoever you are tied to around you, their people
-/// outside them. Tapping someone lights up how you reach them — the chain is
-/// the server's, never walked here — and any of them can be put in the
-/// middle to see further.
+/// The people map (`GET /graph`): you, whoever you are tied to, their people
+/// and so on, up to what the server gives one map. Tapping someone lights up
+/// how you reach them — the chain is the server's, never walked here — and any
+/// of them can be put in the middle to see further.
 class MapView extends StatefulWidget {
   const MapView({super.key, this.center});
 
   /// Who is in the middle at first; null = you.
   final int? center;
+
+  /// How far a map reaches, and how many ties it asks for: the server's most.
+  static const _hops = 6, _ties = 3000;
 
   @override
   State<MapView> createState() => _MapViewState();
@@ -33,7 +33,7 @@ class _MapViewState extends State<MapView> {
     final api = Services.of(context).api;
     return Loader<Graph>(
       key: ValueKey(_center),
-      load: () => api.graph(_center, depth: 2),
+      load: () => api.graph(_center, depth: MapView._hops, limit: MapView._ties),
       builder: (context, graph, _) => _Map(
         graph,
         center: _center,
@@ -74,6 +74,9 @@ class _MapState extends State<_Map> {
   late List<GraphStep>? _path = widget.graph.path;
   bool _looking = false;
 
+  /// What the server says of the picked one; a large map comes without hints.
+  String? _hint;
+
   @override
   void didUpdateWidget(_Map old) {
     super.didUpdateWidget(old);
@@ -81,6 +84,7 @@ class _MapState extends State<_Map> {
     // The graph changed under the map: what was picked may be gone.
     _picked = widget.center;
     _path = widget.graph.path;
+    _hint = null;
   }
 
   Future<void> _manage(GraphNode n) async {
@@ -93,19 +97,21 @@ class _MapState extends State<_Map> {
     setState(() {
       _picked = n.id;
       _path = null;
+      _hint = n.hint;
       _looking = !n.isYou;
     });
     if (n.isYou) return;
-    List<GraphStep>? path;
+    Graph? about;
     try {
-      path = (await Services.of(context).api.graph(n.id)).path;
+      about = await Services.of(context).api.graph(n.id);
     } on Object catch (e) {
       if (mounted) showError(context, e);
     }
     // Another tap since: this answer is about someone no longer picked.
     if (!mounted || _picked != n.id) return;
     setState(() {
-      _path = path;
+      _path = about?.path;
+      _hint ??= about?.nodes.where((m) => m.id == n.id).firstOrNull?.hint;
       _looking = false;
     });
   }
@@ -116,240 +122,63 @@ class _MapState extends State<_Map> {
     final you = nodes.where((n) => n.isYou).firstOrNull;
     final middle = widget.center ?? you?.id ?? nodes.first.id;
     final picked = nodes.where((n) => n.id == _picked).firstOrNull;
-    return ListView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
-      children: [
-        if (widget.center != null)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Pill('Back to you', icon: Icons.my_location_rounded,
+    final sheet = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      if (nodes.length == 1)
+        const EmptyState(title: 'Nobody on the map yet',
+            body: 'Tell me how you know someone: “Arjun is my friend, he works at Zoho”.')
+      else
+        _Sheet(
+          picked,
+          hint: _hint ?? picked?.hint,
+          path: _path,
+          looking: _looking,
+          onCenter: picked == null || picked.id == middle ? null
+              : () => widget.onCenter(picked.isYou ? null : picked.id),
+        ),
+      if (widget.graph.more)
+        const Padding(
+          padding: EdgeInsets.only(top: 10),
+          child: Text('Not everyone fits. Put someone in the middle to see around them.',
+              style: Txt.small, textAlign: TextAlign.center),
+        ),
+    ]);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+      child: LayoutBuilder(
+        builder: (context, box) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (widget.center != null)
+            Pill('Back to you', icon: Icons.my_location_rounded,
                 onPressed: () => widget.onCenter(null)),
-          ),
-        const SizedBox(height: 8),
-        SizedBox(
-          height: 400,
-          child: Bubble(
-            padding: EdgeInsets.zero,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(Radii.card),
-              child: _Canvas(
-                key: ValueKey(middle),
-                graph: widget.graph,
-                middle: middle,
-                picked: picked?.id,
-                path: {
-                  if (_path != null && you != null) you.id,
-                  for (final s in _path ?? const <GraphStep>[]) s.id,
-                },
-                onPick: _pick,
-                onManage: _manage,
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 12),
-        if (nodes.length == 1)
-          const EmptyState(title: 'Nobody on the map yet',
-              body: 'Tell me how you know someone: “Arjun is my friend, he works at Zoho”.')
-        else
-          _Sheet(
-            picked,
-            path: _path,
-            looking: _looking,
-            onCenter: picked == null || picked.id == middle ? null
-                : () => widget.onCenter(picked.isYou ? null : picked.id),
-          ),
-        if (widget.graph.more)
-          const Padding(
-            padding: EdgeInsets.only(top: 10),
-            child: Text('Not everyone fits. Put someone in the middle to see around them.',
-                style: Txt.small, textAlign: TextAlign.center),
-          ),
-      ],
-    );
-  }
-}
-
-/// The shape and colours a kind is drawn with.
-({double size, double corner, Tone tone}) _look(GraphNode n) => switch (n.kind) {
-      'self' => (size: 58, corner: 29, tone: const Tone(Palette.pipFace, Palette.accent)),
-      'org' || 'place' => (size: 44, corner: 14, tone: Palette.blue),
-      'group' || 'event' => (size: 44, corner: 14, tone: Palette.mint),
-      'thing' => (size: 40, corner: 12, tone: Palette.yellow),
-      _ => (size: 44, corner: 22, tone: Palette.purple),
-    };
-
-class _Canvas extends StatefulWidget {
-  const _Canvas({super.key, required this.graph, required this.middle, required this.picked,
-      required this.path, required this.onPick, required this.onManage});
-
-  final Graph graph;
-  final int middle;
-  final int? picked;
-  final Set<int> path;
-  final void Function(GraphNode) onPick;
-  final void Function(GraphNode) onManage;
-
-  @override
-  State<_Canvas> createState() => _CanvasState();
-}
-
-class _CanvasState extends State<_Canvas> {
-  static const _labelWidth = 84.0;
-  final _view = TransformationController();
-  Size? _fitted;
-
-  @override
-  void dispose() {
-    _view.dispose();
-    super.dispose();
-  }
-
-  /// Everything in sight at first; after that the view is the user's.
-  void _fit(Size window, double side) {
-    if (_fitted == window) return;
-    _fitted = window;
-    final scale = math.min(1.0, window.shortestSide / side);
-    _view.value = Matrix4.translationValues(
-            (window.width - side * scale) / 2, (window.height - side * scale) / 2, 0)
-        .scaledByDouble(scale, scale, 1, 1);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final nodes = widget.graph.nodes;
-    final edges = widget.graph.edges;
-    final at = layoutMap(widget.middle, [for (final n in nodes) n.id],
-        [for (final e in edges) (e.a, e.b)]);
-    final reach = at.values.fold(0.0, (r, o) => math.max(r, o.distance));
-    final side = 2 * (reach + _labelWidth / 2 + 12);
-    final spots = {for (final e in at.entries) e.key: e.value + Offset(side / 2, side / 2)};
-    final picked = widget.picked;
-    final near = {
-      ?picked,
-      ...widget.path,
-      for (final e in edges)
-        if (e.a == picked) e.b else if (e.b == picked) e.a,
-    };
-    return LayoutBuilder(builder: (context, box) {
-      _fit(box.biggest, side);
-      return InteractiveViewer(
-        transformationController: _view,
-        constrained: false,
-        boundaryMargin: const EdgeInsets.all(120),
-        minScale: .3,
-        maxScale: 2.5,
-        child: SizedBox.square(
-          dimension: side,
-          child: Stack(children: [
-            Positioned.fill(
-              child: CustomPaint(painter: _Edges([
-                for (final e in edges)
-                  if ((spots[e.a], spots[e.b]) case (final a?, final b?))
-                    (a, b, widget.path.contains(e.a) && widget.path.contains(e.b)
-                        ? _Tie.path
-                        : e.a == picked || e.b == picked ? _Tie.near : _Tie.other),
-              ])),
-            ),
-            for (final n in nodes)
-              if (spots[n.id] case final spot?)
-                Positioned(
-                  left: spot.dx - _labelWidth / 2,
-                  top: spot.dy - _look(n).size / 2,
-                  width: _labelWidth,
-                  child: _Node(
-                    n,
-                    picked: n.id == picked,
-                    onPath: widget.path.contains(n.id),
-                    faint: picked != null && !near.contains(n.id),
-                    onTap: () => widget.onPick(n),
-                    onLongPress: n.isYou ? null : () => widget.onManage(n),
-                  ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: Bubble(
+              padding: EdgeInsets.zero,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(Radii.card),
+                child: MapCanvas(
+                  key: ValueKey(middle),
+                  graph: widget.graph,
+                  middle: middle,
+                  picked: picked?.id,
+                  path: {
+                    if (_path != null && you != null) you.id,
+                    for (final s in _path ?? const <GraphStep>[]) s.id,
+                  },
+                  onPick: _pick,
+                  onManage: _manage,
                 ),
-          ]),
-        ),
-      );
-    });
-  }
-}
-
-enum _Tie {
-  path(Color(0xFF6B4FA8), 4),
-  near(Color(0xFFC9B6F2), 3),
-  other(Color(0xFFE4DAEC), 2);
-
-  const _Tie(this.color, this.width);
-  final Color color;
-  final double width;
-}
-
-class _Edges extends CustomPainter {
-  const _Edges(this.lines);
-
-  final List<(Offset, Offset, _Tie)> lines;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    for (final (a, b, tie) in lines) {
-      canvas.drawLine(a, b, Paint()
-        ..color = tie.color
-        ..strokeWidth = tie.width
-        ..strokeCap = StrokeCap.round);
-    }
-  }
-
-  @override
-  bool shouldRepaint(_Edges old) => old.lines != lines;
-}
-
-class _Node extends StatelessWidget {
-  const _Node(this.node, {required this.picked, required this.onPath, required this.faint,
-      required this.onTap, required this.onLongPress});
-
-  final GraphNode node;
-  final bool picked;
-  final bool onPath;
-  final bool faint;
-  final VoidCallback onTap;
-  final VoidCallback? onLongPress;
-
-  @override
-  Widget build(BuildContext context) {
-    final look = _look(node);
-    final rim = picked ? _Tie.path.color : onPath ? const Color(0xFFB9A2EC) : Palette.surface;
-    return Semantics(
-      button: true,
-      selected: picked,
-      label: [node.shown, ?node.hint].join(', '),
-      excludeSemantics: true,
-      onTap: onTap,
-      onLongPress: onLongPress,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        onLongPress: onLongPress,
-        child: Opacity(
-          opacity: faint ? .35 : 1,
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Container(
-              width: look.size,
-              height: look.size,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: look.tone.wash,
-                borderRadius: BorderRadius.circular(look.corner),
-                border: Border.all(color: rim, width: 3),
               ),
-              child: Text(node.isYou ? 'You' : Avatar.initials(node.name),
-                  style: Txt.strong.copyWith(color: look.tone.ink, fontSize: 15)),
             ),
-            if (!node.isYou)
-              Text(node.name, maxLines: 1, overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: Txt.small.copyWith(fontSize: 12, color: Palette.ink)),
-          ]),
-        ),
+          ),
+          // The map has the room; what is said about it scrolls in the rest.
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: box.maxHeight * .5),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.only(top: 12, bottom: 24),
+              child: sheet,
+            ),
+          ),
+        ]),
       ),
     );
   }
@@ -357,9 +186,10 @@ class _Node extends StatelessWidget {
 
 /// Who is picked, and the way to them.
 class _Sheet extends StatelessWidget {
-  const _Sheet(this.node, {required this.path, required this.looking, required this.onCenter});
+  const _Sheet(this.node, {required this.hint, required this.path, required this.looking, required this.onCenter});
 
   final GraphNode? node;
+  final String? hint;
   final List<GraphStep>? path;
   final bool looking;
   final VoidCallback? onCenter;
@@ -369,18 +199,18 @@ class _Sheet extends StatelessWidget {
     final n = node, steps = path;
     if (n == null) {
       return const Bubble(
-        child: Text('Tap anyone on the map to see how you are connected.', style: Txt.body),
+        child: Text('Tap anyone on the map to see how you are connected, or drag them about.', style: Txt.body),
       );
     }
     return Bubble(
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
-          Avatar(n.shown, tone: _look(n).tone),
+          Avatar(n.shown, tone: lookOf(n).tone),
           const SizedBox(width: 12),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(n.shown, style: Txt.heading),
-              if (n.hint case final hint?) Text(hint, style: Txt.small),
+              if (hint case final hint?) Text(hint, style: Txt.small),
             ]),
           ),
           if (!n.isYou)
