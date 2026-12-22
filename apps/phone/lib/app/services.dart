@@ -4,7 +4,9 @@ import '../core/api/relation_api.dart';
 import '../core/auth/account.dart';
 import '../core/changes.dart';
 import '../core/outbox/outbox.dart';
+import '../features/talk/composer.dart';
 import '../features/talk/dictation.dart';
+import '../features/you/files.dart';
 
 /// Everything a screen may use, built once by the composition root
 /// (`main.dart`) and found with [Services.of]. Screens depend on these
@@ -17,6 +19,8 @@ class Services extends InheritedWidget {
     required this.outbox,
     required this.changes,
     required this.dictation,
+    required this.composer,
+    required this.files,
     this.telegramBot,
     required super.child,
   });
@@ -26,6 +30,8 @@ class Services extends InheritedWidget {
   final Outbox outbox;
   final Changes changes;
   final Dictation dictation;
+  final Composer composer;
+  final Files files;
 
   /// The Telegram bot's username, for the account-linking deep link
   /// (`t.me/<bot>?start=link_<code>`); null hides "Link Telegram".
@@ -40,5 +46,6 @@ class Services extends InheritedWidget {
   @override
   bool updateShouldNotify(Services old) =>
       api != old.api || account != old.account || outbox != old.outbox ||
-      changes != old.changes || dictation != old.dictation;
+      changes != old.changes || dictation != old.dictation ||
+      composer != old.composer || files != old.files;
 }

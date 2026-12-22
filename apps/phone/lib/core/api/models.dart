@@ -33,6 +33,9 @@ List<Json> _list(Json j, String k) =>
 
 Json? _obj(Json j, String k) => j[k] as Json?;
 
+/// `works_at` as it is read aloud.
+String _words(String relation) => relation.replaceAll('_', ' ');
+
 // ---- people and things -----------------------------------------------------
 
 /// `{date, channel, ago}`: the last time the user talked to someone.
@@ -297,6 +300,11 @@ extension type const Agenda(Json raw) {
   String get next => _str(raw, 'next');
   String get label => _str(raw, 'label');
   List<AgendaItem> get items => [for (final i in _list(raw, 'items')) AgendaItem(i)];
+
+  /// Done applies to a one-shot to-do, or to a routine on the server's
+  /// today — the route settles the occurrence nearest today.
+  bool canTick(AgendaItem i) =>
+      i.isLoop && i.done == false && (i.recurrence == null || i.date == today);
 }
 
 /// A cell of a routine's strip: done | moved | missed | open | null (no
@@ -330,14 +338,47 @@ extension type const RoutinePage(Json raw) {
 
 // ---- a person's card -------------------------------------------------------
 
+/// A row of `GET /facts`: a card's timeline, or the to-do list.
 extension type const CardFact(Json raw) {
   int get factId => _int(raw, 'fact_id');
+  int get entityId => _int(raw, 'entity_id');
   String get text => _str(raw, 'text');
   String get entity => _str(raw, 'entity');
   String? get category => _strOr(raw, 'category');
   bool get isLoop => _bool(raw, 'is_loop');
   String? get eventDate => _strOr(raw, 'event_date');
   String? get eventTime => _strOr(raw, 'event_time');
+
+  /// When, as the server names it ("Mon 28 Dec, 09:00", "monthly on the 1st").
+  String? get label => _strOr(raw, 'label');
+}
+
+/// `GET /facts?open=true`: every open to-do, newest first.
+extension type const TodoPage(Json raw) {
+  List<CardFact> get facts => [for (final f in _list(raw, 'facts')) CardFact(f)];
+  int get total => _int(raw, 'total');
+  int? get nextBefore => _intOr(raw, 'next_before');
+}
+
+/// One version of a fact and the note it came from, in the user's words.
+extension type const FactSource(Json raw) {
+  String get text => _str(raw, 'text');
+  String? get label => _strOr(raw, 'label');
+  String? get words => _strOr(raw, 'words');
+  String? get said => _strOr(raw, 'said');
+  String? get ago => _strOr(raw, 'ago');
+}
+
+/// `GET /facts/{id}`: why the server believes a fact — its versions,
+/// newest first.
+extension type const FactHistory(Json raw) {
+  int get factId => _int(raw, 'fact_id');
+  int get entityId => _int(raw, 'entity_id');
+  String get entity => _str(raw, 'entity');
+  String get text => _str(raw, 'text');
+  String? get label => _strOr(raw, 'label');
+  bool get active => _str(raw, 'status') == 'active';
+  List<FactSource> get sources => [for (final s in _list(raw, 'sources')) FactSource(s)];
 }
 
 extension type const Rhythm(Json raw) {
@@ -365,6 +406,7 @@ extension type const ProfileFact(Json raw) {
 
 extension type const ProfileTie(Json raw) {
   String get relation => _str(raw, 'relation');
+  String get relationWords => _words(relation);
   int get entityId => _int(raw, 'entity_id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
@@ -465,6 +507,19 @@ extension type const GraphNode(Json raw) {
   int get id => _int(raw, 'id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+  bool get isYou => kind == 'self';
+  String get shown => isYou ? 'You' : name;
+
+  /// What tells them apart ("works at Zoho"); null for you.
+  String? get hint => _strOr(raw, 'hint');
+}
+
+/// One step of the way from you to someone: who, and what they are to the
+/// one before ("friend", "workplace").
+extension type const GraphStep(Json raw) {
+  int get id => _int(raw, 'id');
+  String get name => _str(raw, 'name');
+  String get relation => _str(raw, 'relation');
 }
 
 extension type const GraphEdge(Json raw) {
@@ -473,11 +528,20 @@ extension type const GraphEdge(Json raw) {
   String get aName => _str(raw, 'a_name');
   String get bName => _str(raw, 'b_name');
   String get relation => _str(raw, 'relation');
+  String get relationWords => _words(relation);
 }
 
 extension type const Graph(Json raw) {
   List<GraphNode> get nodes => [for (final n in _list(raw, 'nodes')) GraphNode(n)];
   List<GraphEdge> get edges => [for (final e in _list(raw, 'edges')) GraphEdge(e)];
+
+  /// The shortest chain from you to the one asked about; null for yourself,
+  /// and when nothing connects you.
+  List<GraphStep>? get path => raw['path'] == null ? null
+      : [for (final s in _list(raw, 'path')) GraphStep(s)];
+
+  /// Some ties are left out.
+  bool get more => _bool(raw, 'more');
 }
 
 // ---- your own words --------------------------------------------------------
@@ -492,6 +556,24 @@ extension type const NotesPage(Json raw) {
   List<NoteHit> get notes => [for (final n in _list(raw, 'notes')) NoteHit(n)];
   bool get more => _bool(raw, 'more');
 }
+
+// ---- imports ---------------------------------------------------------------
+
+/// What an import added. Only the keys its kind has are set.
+extension type const ImportResult(Json raw) {
+  int get people => _count(raw, 'created');
+  int get known => _count(raw, 'merged');
+  int? get events => _intOr(raw, 'events');
+
+  /// A chat's: the days you talked that were not logged yet.
+  int? get days => _intOr(raw, 'days');
+  String? get name => _strOr(raw, 'name');
+  List<Candidate> get ambiguous => [
+        for (final c in _list(_obj(raw, 'ambiguous') ?? const {}, 'candidates')) Candidate(c),
+      ];
+}
+
+int _count(Json j, String k) => ((j[k] as List<Object?>?) ?? const []).length;
 
 // ---- one-tap writes --------------------------------------------------------
 

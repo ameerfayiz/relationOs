@@ -77,6 +77,17 @@ class ApiClient {
     });
   }
 
+  /// A file, as a multipart form (the server's imports).
+  Future<Json> upload(String path, String filename, List<int> bytes,
+          {Map<String, String> fields = const {}}) =>
+      _withRenewal(() async {
+        final request = http.MultipartRequest('POST', _uri(path, const {}))
+          ..headers.addAll(await _headers(null))
+          ..fields.addAll(fields)
+          ..files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
+        return http.Response.fromStream(await _http.send(request));
+      });
+
   Future<Json> _withRenewal(Future<http.Response> Function() call) async {
     var response = await _guard(call);
     if (response.statusCode == 401 && await _credential.renew()) {

@@ -8,6 +8,8 @@ import app.relationos.protocol.Refresh
 import app.relationos.protocol.Reply
 import app.relationos.protocol.Request
 import app.relationos.protocol.Say
+import app.relationos.protocol.Shelf
+import app.relationos.protocol.Show
 import app.relationos.protocol.Status
 import java.io.File
 import java.nio.file.Files
@@ -63,6 +65,25 @@ class WatchModelTest {
             assertIs<Refresh>(phone.seen[1])
             assertTrue(model.pending.value.isEmpty())
         }
+
+    @Test
+    fun `a list is asked for by name, and a tick from it is an ordinary action`() = runTest(dispatcher) {
+        val phone = Recorder()
+        val model = WatchModel(Courier(phone, MemoryPendingStore()), store()) { null }
+        model.show(Shelf.WEEK)
+        advanceUntilIdle()
+        assertEquals(Shelf.WEEK, (phone.seen.single() as Show).what)
+        assertEquals(Shelf.WEEK, model.shown.value)
+        model.act { Done(it, factId = 5) }
+        advanceUntilIdle()
+        assertEquals(null, model.shown.value)
+        // never kept: a list asked for with no phone is just not there
+        phone.reachable = false
+        model.show(Shelf.TODOS)
+        advanceUntilIdle()
+        assertEquals(Status.OFFLINE, (model.outcome.value as Outcome.Answered).reply.status)
+        assertTrue(model.pending.value.isEmpty())
+    }
 
     @Test
     fun `an action shows working until the phone answers, then its reply`() = runTest(dispatcher) {

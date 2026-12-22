@@ -7,6 +7,8 @@ import '../../core/api/models.dart';
 import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
+import 'circle_screen.dart';
+import 'map_view.dart';
 import 'person_screen.dart';
 
 /// Everyone, a page at a time (`GET /entities`): by name, the ones you
@@ -22,6 +24,11 @@ class _PeopleScreenState extends State<PeopleScreen> {
   static const _views = [('name', 'A–Z'), ('recent', 'Recent'), ('overdue', 'Overdue')];
   static const _page = 50;
 
+  static const _kinds = [(null, 'All'), ('person', 'People'), ('group', 'Circles'),
+    ('thing', 'Things')];
+
+  bool _map = false;
+  String? _kind;
   String _view = 'name';
   String _query = '';
   Timer? _debounce;
@@ -41,11 +48,28 @@ class _PeopleScreenState extends State<PeopleScreen> {
   @override
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
+    final header = Row(children: [
+      const Expanded(child: Text('People', style: Txt.title)),
+      SegmentedButton<bool>(
+        segments: const [ButtonSegment(value: false, label: Text('List')),
+          ButtonSegment(value: true, label: Text('Map'))],
+        selected: {_map},
+        showSelectedIcon: false,
+        onSelectionChanged: (s) => setState(() => _map = s.first),
+      ),
+    ]);
+    if (_map) {
+      return Column(children: [
+        Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: header),
+        const Expanded(child: MapView()),
+      ]);
+    }
+    final circles = _kind == 'group';
     return Column(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('People', style: Txt.title),
+          header,
           const SizedBox(height: 12),
           TextField(
             onChanged: _search,
@@ -55,7 +79,24 @@ class _PeopleScreenState extends State<PeopleScreen> {
                 prefixIcon: Icon(Icons.search_rounded)),
           ),
           const SizedBox(height: 10),
-          SegmentedButton<String>(
+          Wrap(spacing: 8, children: [
+            for (final (kind, label) in _kinds)
+              Pill(label, filled: _kind == kind, onPressed: () => setState(() {
+                    _kind = kind;
+                    _view = 'name';
+                  })),
+          ]),
+          const SizedBox(height: 10),
+          if (circles)
+            Row(children: [
+              const Expanded(child: Text('A rhythm on a circle reaches everyone in it.',
+                  style: Txt.small)),
+              Pill('New circle', icon: Icons.add_rounded, filled: true,
+                  onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                      builder: (_) => const NewCircleScreen()))),
+            ])
+          // Only people are called, met or overdue.
+          else if (_kind != 'thing') SegmentedButton<String>(
             segments: [for (final (v, l) in _views) ButtonSegment(value: v, label: Text(l))],
             selected: {_view},
             showSelectedIcon: false,
@@ -65,10 +106,11 @@ class _PeopleScreenState extends State<PeopleScreen> {
       ),
       Expanded(
         child: _PagedPeople(
-          key: ValueKey('$_view|$_query'),
+          key: ValueKey('$_kind|$_view|$_query'),
           load: (offset) => api.entities(
-              q: _query.isEmpty ? null : _query, view: _view, limit: _page, offset: offset),
+              q: _query.isEmpty ? null : _query, kind: _kind, view: _view, limit: _page, offset: offset),
           emptyTitle: _query.isNotEmpty ? 'Nobody called “$_query” yet'
+              : circles ? 'No circles yet' : _kind == 'thing' ? 'No things yet'
               : _view == 'overdue' ? 'Nobody is overdue' : 'No one here yet',
         ),
       ),

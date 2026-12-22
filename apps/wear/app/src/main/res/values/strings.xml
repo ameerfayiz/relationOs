@@ -34,6 +34,11 @@
     <string name="not_this_week">Not this week</string>
     <string name="finish_this">Does that finish this?</string>
     <string name="yes_done">Yes, done</string>
+    <string name="look_at">Look at</string>
+    <string name="todos">To-dos</string>
+    <string name="week">This week</string>
+    <string name="routines">Routines</string>
+    <string name="tap_when_done">Tap what is done</string>
     <string name="ok">OK</string>
 
     <string name="status_done">Got it!</string>

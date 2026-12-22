@@ -24,6 +24,10 @@ that resends after a lost reply is saved once. `op`:
   `touch {entity_id, channel}` · `quiet {entity_id, days}` ·
   `select {reference_id, candidate_id|null}` (null = someone new) ·
   `refresh {}` (publish today again).
+- `show {what: "todos"|"week"|"routines"}` — a list read for the wrist, answered
+  `done` with the server's rows as `lines` and whatever a tap can finish now as
+  `offers`. Reads nothing into it: which rows may be ticked is the phone screens'
+  own rule. A phone older than this op answers `refused`.
 
 **Replies.** `status`: `done` (written or answered), `ask` (the note waits on
 `question` — nothing saved until the user picks), `kept` (in the phone's

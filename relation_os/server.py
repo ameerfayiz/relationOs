@@ -1311,6 +1311,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     def graph(
             person: str | None = None,
             entity_id: SqlInt | None = None,
+            depth: Annotated[int, Query(ge=1, le=2)] = 1,
             caller: db.Identity = CALLER,
     ):
         """Nodes + active edges for inspection.
@@ -1320,7 +1321,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         `entity_id`) narrows this to just that entity's connected
         neighborhood (`Engine.neighborhood`, 1 hop — with a hint per node, the
         `path` from you to them and `more` when some ties are left out: what a
-        map draws): "/graph arjun" is a
+        map draws; `depth=2` adds their people's own ties while there is
+        room): "/graph arjun" is a
         lookup of Arjun's own graph, not a whole-tenant dump — the same
         distinction `GET /facts?person=` already draws.
 
@@ -1353,7 +1355,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
                                (entity_id, eng.tenant_id)).fetchone() is None:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
-                near = eng.neighborhood(entity_id)
+                near = eng.neighborhood(entity_id, depth)
                 return {**near, "edges": _edge_rows(near["edges"])}
             else:
                 nodes = con.execute(

@@ -43,11 +43,6 @@ class _Week extends StatelessWidget {
   final Agenda agenda;
   final void Function(String? start) onGo;
 
-  /// Done applies to a one-shot to-do, or to a routine on the server's
-  /// today — the route settles the occurrence nearest today.
-  bool _canTick(AgendaItem i) =>
-      i.isLoop && i.done == false && (i.recurrence == null || i.date == agenda.today);
-
   @override
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
@@ -92,7 +87,7 @@ class _Week extends StatelessWidget {
                   ),
                   if (i.done == true)
                     Icon(Icons.check_circle_rounded, color: Palette.mint.ink)
-                  else if (_canTick(i))
+                  else if (agenda.canTick(i))
                     IconButton(
                       tooltip: 'Done',
                       icon: Icon(Icons.check_circle_outline_rounded, color: Palette.mint.ink),

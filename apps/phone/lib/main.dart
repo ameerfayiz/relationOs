@@ -19,7 +19,9 @@ import 'core/auth/session.dart';
 import 'core/changes.dart';
 import 'core/outbox/outbox.dart';
 import 'core/outbox/send.dart';
+import 'features/talk/composer.dart';
 import 'features/talk/dictation.dart';
+import 'features/you/files.dart';
 import 'wear/bridge.dart';
 import 'wear/relay.dart';
 
@@ -70,6 +72,8 @@ Future<void> main() async {
     outbox: outbox,
     changes: changes,
     dictation: const SystemDictation(),
+    composer: Composer(),
+    files: const DeviceFiles(),
     telegramBot: config.telegramBot,
     child: const RelationApp(),
   ));

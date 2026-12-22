@@ -101,6 +101,8 @@ class WearRelay {
         case 'quiet':
           await api.quiet(_int(request, 'entity_id'), _int(request, 'days'));
           return reply('done', message: 'Not this week');
+        case 'show':
+          return await _show(request['what'] as String? ?? '', reply);
         case 'refresh':
           return reply('done');
         default:
@@ -174,6 +176,57 @@ class WearRelay {
         for (final i in d.ideas) item('suggest', i),
       ],
     };
+  }
+
+  /// A wrist's worth of a list the phone has a screen for.
+  static const _rows = 12;
+
+  Future<Json> _show(String what, Reply reply) async {
+    Json offer(int factId, String text) => {'fact_id': factId, 'text': text};
+    switch (what) {
+      case 'todos':
+        final page = await api.todos(limit: _rows);
+        return reply(
+          'done',
+          message: page.total == 0 ? 'Nothing open' : '${page.total} open',
+          offers: [
+            for (final f in page.facts)
+              offer(f.factId, [f.text, if (f.entity != 'me') f.entity].join(' · ')),
+          ],
+        );
+      case 'week':
+        final week = await api.agenda();
+        return reply(
+          'done',
+          message: week.items.isEmpty ? 'A quiet week' : week.label,
+          lines: [
+            for (final i in week.items.take(_rows))
+              [
+                i.label, ?i.time, i.text, if (i.entity != 'me') i.entity,
+                if (i.done == true) '✓',
+              ].join(' · '),
+          ],
+          offers: [
+            for (final i in week.items.take(_rows))
+              if (week.canTick(i)) offer(i.factId, i.text),
+          ],
+        );
+      case 'routines':
+        final routines = (await api.routines()).routines.take(_rows);
+        return reply(
+          'done',
+          message: routines.isEmpty ? 'No routines yet' : 'Your routines',
+          lines: [
+            for (final r in routines) '${r.text} · ${r.done} of ${r.due}',
+          ],
+          offers: [
+            for (final r in routines)
+              if (r.openToday) offer(r.factId, r.text),
+          ],
+        );
+      default:
+        return reply('refused', message: 'This phone app is older than the watch app.');
+    }
   }
 
   static int _int(Json j, String k) => (j[k] as num).toInt();

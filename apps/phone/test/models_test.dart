@@ -27,6 +27,23 @@ Object? _ref(Reference r) => [
       for (final c in r.candidates) [c.id, c.name, c.kind, c.hint],
     ];
 
+Object? _graph(Graph g) => [
+      g.more,
+      for (final n in g.nodes) [n.id, n.name, n.kind, n.isYou, n.shown, n.hint],
+      for (final e in g.edges) [e.a, e.b, e.aName, e.bName, e.relation, e.relationWords],
+      for (final s in g.path ?? const <GraphStep>[]) [s.id, s.name, s.relation],
+    ];
+
+Object? _agenda(Agenda a) => [
+      a.start, a.end, a.days, a.today, a.prev, a.next, a.label,
+      for (final i in a.items)
+        [i.date, i.label, i.when, i.time, i.text, i.entity, i.entityId, i.factId, i.isLoop,
+          i.done, i.recurrence, i.repeat],
+    ];
+
+Object? _fact(CardFact f) => [f.factId, f.entityId, f.text, f.entity, f.category, f.isLoop,
+      f.eventDate, f.eventTime, f.label];
+
 Object? _card(PersonCard c) => [
       c.entityId, c.name, c.kind, c.touchable, c.briefing, c.nextBefore, c.everyDays,
       c.ambiguous, c.briefingFacts.length,
@@ -77,22 +94,28 @@ final Map<String, Object? Function(Json)> readers = {
   'entities_overdue': (j) => _entities(EntityPage(j)),
   'card': (j) => _card(PersonCard(j)),
   'card_me': (j) => _card(PersonCard(j)),
-  'graph': (j) {
-    final g = Graph(j);
+  'graph': (j) => _graph(Graph(j)),
+  'graph_me': (j) => _graph(Graph(j)),
+  'graph_far': (j) => _graph(Graph(j)),
+  'circles': (j) => _entities(EntityPage(j)),
+  'todos': (j) => [
+        TodoPage(j).total, TodoPage(j).nextBefore,
+        for (final f in TodoPage(j).facts) _fact(f),
+      ],
+  'fact_history': (j) {
+    final h = FactHistory(j);
     return [
-      for (final n in g.nodes) [n.id, n.name, n.kind],
-      for (final e in g.edges) [e.a, e.b, e.aName, e.bName, e.relation],
+      h.factId, h.entityId, h.entity, h.text, h.label, h.active,
+      for (final s in h.sources) [s.text, s.label, s.words, s.said, s.ago],
     ];
   },
-  'agenda': (j) {
-    final a = Agenda(j);
-    return [
-      a.start, a.end, a.days, a.today, a.prev, a.next, a.label,
-      for (final i in a.items)
-        [i.date, i.label, i.when, i.time, i.text, i.entity, i.entityId, i.factId, i.isLoop,
-          i.done, i.recurrence, i.repeat],
-    ];
+  'message_correction': (j) {
+    final c = MessageResult(j).correction;
+    return [MessageResult(j).isCorrection, c.removedNames, c.hint, c.replayed,
+      c.retractedFacts, c.pendingRetractions, c.reattributed];
   },
+  'agenda_month': (j) => _agenda(Agenda(j)),
+  'agenda': (j) => _agenda(Agenda(j)),
   'routines': (j) => [
         for (final r in RoutinePage(j).routines)
           [r.factId, r.text, r.time, r.repeat, r.done, r.due, r.openToday,

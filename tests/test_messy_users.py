@@ -7913,6 +7913,8 @@ def test_the_map_shows_your_ties_and_the_chain_to_someone_far():
     m = e.neighborhood(e.self_id)
     assert {n["name"] for n in m["nodes"]} == {"me", "Arjun"}
     assert m["path"] is None and m["more"] is False
+    wide = e.neighborhood(e.self_id, depth=2)
+    assert {n["name"] for n in wide["nodes"]} == {"me", "Arjun", "Vikram", "Leena"}
     far = e.neighborhood(_pid(e, "Zoho"))
     assert [(s["name"], s["relation"]) for s in far["path"]] == [
         ("Arjun", "friend"), ("Vikram", "colleague"), ("Zoho", "workplace")]
@@ -7946,6 +7948,15 @@ def test_a_hub_s_map_is_bounded_and_keeps_its_own_ties():
     assert all(e.self_id in (x["entity_a"], x["entity_b"]) for x in m["edges"])
     assert len(m["nodes"]) == GRAPH_EDGES + 1
     assert len(traced) < 12 * GRAPH_EDGES
+    # one friend with an employer of hundreds: every tie drawn hangs together
+    m = e.neighborhood(pids[150], depth=2)
+    assert len(m["edges"]) == GRAPH_EDGES and m["more"] is True
+    drawn, left = {pids[150]}, list(m["edges"])
+    while left:
+        joined = [x for x in left if drawn & {x["entity_a"], x["entity_b"]}]
+        assert joined, "an island: an edge that hangs off nothing on the map"
+        drawn |= {i for x in joined for i in (x["entity_a"], x["entity_b"])}
+        left = [x for x in left if x not in joined]
 
 
 def test_every_directed_relation_has_a_name_for_both_ends():

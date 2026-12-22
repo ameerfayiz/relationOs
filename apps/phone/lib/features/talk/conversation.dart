@@ -104,10 +104,15 @@ class ConversationState extends State<Conversation> {
   void _fill(String text) => _text.value = TextEditingValue(
       text: text, selection: TextSelection.collapsed(offset: text.length));
 
-  void _fix() {
-    _fill('Actually ');
-    _focus.requestFocus();
+  /// Start a sentence for the user to finish. What they were already typing
+  /// is theirs: it stays, and only an empty box is written in.
+  void compose(String words) {
+    if (_text.text.trim().isEmpty) _fill(words);
+    // The tab may only now be coming on screen (see [talk]).
+    WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
   }
+
+  void _fix() => compose('Actually ');
 
   @override
   Widget build(BuildContext context) {

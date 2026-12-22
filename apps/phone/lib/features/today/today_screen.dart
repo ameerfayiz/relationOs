@@ -8,10 +8,13 @@ import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../calendar/routines_screen.dart';
+import '../calendar/upcoming_screen.dart';
 import '../calendar/week_screen.dart';
 import '../people/person_screen.dart';
 import '../review/review_screen.dart';
 import 'actions.dart';
+import 'todos_screen.dart';
+import 'welcome.dart';
 
 /// Today: what needs the user now — the same items the bot is pushed
 /// (`GET /due-briefings`, a peek that consumes nothing), grouped the way the
@@ -22,18 +25,28 @@ class TodayScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
-    return Loader<(DuePage, ReferencePage)>(
-      load: () async => (await api.due(), await api.references()),
-      builder: (context, data, _) => _Today(due: data.$1.due, questions: data.$2.references),
+    return Loader<(DuePage, ReferencePage, bool)>(
+      load: () async {
+        final (due, questions) = (await api.due(), await api.references());
+        // Nothing due and nothing asked: a quiet day, or a first day?
+        final isNew = due.due.isEmpty && questions.references.isEmpty &&
+            (await api.entities(limit: 1)).total == 0;
+        return (due, questions, isNew);
+      },
+      builder: (context, data, _) =>
+          _Today(due: data.$1.due, questions: data.$2.references, isNew: data.$3),
     );
   }
 }
 
 class _Today extends StatefulWidget {
-  const _Today({required this.due, required this.questions});
+  const _Today({required this.due, required this.questions, required this.isNew});
 
   final List<DueItem> due;
   final List<Reference> questions;
+
+  /// Nobody told about yet.
+  final bool isNew;
 
   @override
   State<_Today> createState() => _TodayState();
@@ -50,6 +63,13 @@ class _TodayState extends State<_Today> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.isNew) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 24, 16, 120),
+        children: const [_OutboxBanner(), Welcome()],
+      );
+    }
     final today = TodayDigest(widget.due);
     final meetings = today.meetings, reminders = today.reminders, reach = today.reach;
     final ideas = [for (final i in today.ideas) if (!_declined.contains(i.entityId)) i];
@@ -167,6 +187,18 @@ class _TodayState extends State<_Today> {
           Expanded(child: Bubble(
             onTap: () => _open(context, const RoutinesScreen()),
             child: const _Link(Icons.repeat_rounded, 'Routines'),
+          )),
+        ]),
+        const SizedBox(height: 10),
+        Row(children: [
+          Expanded(child: Bubble(
+            onTap: () => _open(context, const TodosScreen()),
+            child: const _Link(Icons.checklist_rounded, 'To-dos'),
+          )),
+          const SizedBox(width: 10),
+          Expanded(child: Bubble(
+            onTap: () => _open(context, const UpcomingScreen()),
+            child: const _Link(Icons.cake_rounded, 'Coming up'),
           )),
         ]),
       ],

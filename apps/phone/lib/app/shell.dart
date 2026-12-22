@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../features/chat/chat_screen.dart';
 import '../features/people/people_screen.dart';
+import '../features/talk/composer.dart';
 import '../features/talk/conversation.dart';
 import '../features/today/today_screen.dart';
 import '../features/you/you_screen.dart';
@@ -23,6 +24,7 @@ class Shell extends StatefulWidget {
 
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
   int _tab = 0;
+  Composer? _composer;
 
   static const _chat = 2;
   final _conversation = GlobalKey<ConversationState>();
@@ -36,7 +38,17 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final composer = Services.of(context).composer;
+    if (identical(composer, _composer)) return;
+    _composer?.removeListener(_compose);
+    _composer = composer..addListener(_compose);
+  }
+
+  @override
   void dispose() {
+    _composer?.removeListener(_compose);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -47,6 +59,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     final services = Services.of(context);
     unawaited(services.outbox.drain());
     services.changes.bump();
+  }
+
+  /// A screen asked for a sentence to be finished: back to Chat, with it.
+  void _compose() {
+    final words = _composer?.take();
+    if (words == null) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    setState(() => _tab = _chat);
+    _conversation.currentState!.compose(words);
   }
 
   void _talk() {

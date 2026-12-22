@@ -64,8 +64,32 @@ class RelationApi {
   Future<PersonCard> me() async =>
       PersonCard(await client.get('/facts', query: {'person': 'me', 'limit': 20}));
 
-  Future<Graph> graph(int entityId) async =>
-      Graph(await client.get('/graph', query: {'entity_id': entityId}));
+  /// Someone's ties; [depth] 2 adds their people's own (the map). Null is you.
+  Future<Graph> graph(int? entityId, {int depth = 1}) async =>
+      Graph(await client.get('/graph', query: {
+        'entity_id': entityId, 'person': entityId == null ? 'me' : null, 'depth': depth,
+      }));
+
+  Future<TodoPage> todos({int limit = 50, int? before}) async =>
+      TodoPage(await client.get('/facts',
+          query: {'open': true, 'limit': limit, 'before': before}));
+
+  /// Why a fact is believed: every version, with the words it came from.
+  Future<FactHistory> factHistory(int factId) async =>
+      FactHistory(await client.get('/facts/$factId'));
+
+  /// Take a fact back (it stays in history, marked stale).
+  Future<Json> forget(int factId) => client.post('/forget/$factId');
+
+  /// "That was a different person of the same name": the note's facts move to
+  /// a new namesake.
+  Future<Json> split(int factId) => client.post('/split/$factId');
+
+  /// Put people in a circle; it may come back as a "which X?".
+  Future<NoteResult> tagCircle(List<String> members, String circle,
+          {required String key}) async =>
+      NoteResult(await client.post('/circles/tag',
+          body: {'members': members, 'circle': circle}, key: key));
 
   /// "I called them": one tap, saved once for its [key].
   Future<NoteResult> touch(int entityId, String channel, {required String key}) async =>
@@ -80,6 +104,26 @@ class RelationApi {
   /// "Not this week": no nudge about them for [days].
   Future<Json> quiet(int entityId, int days) =>
       client.post('/entities/$entityId/snooze', body: {'days': days});
+
+  // ---- your data -----------------------------------------------------------
+  /// Everything the server holds for you, as one JSON document.
+  Future<Json> export() => client.get('/export');
+
+  /// [what]: contacts (.csv/.vcf) | calendar (.ics) | chat (a WhatsApp .txt).
+  /// They only add. A chat with a name two people share answers `ambiguous`
+  /// and writes nothing; send it again with the [entityId] picked.
+  Future<ImportResult> import(String what, String filename, List<int> bytes,
+          {int? entityId}) async =>
+      ImportResult(await client.upload('/import/$what', filename, bytes,
+          fields: {'entity_id': ?entityId?.toString()}));
+
+  /// The server's `CLEAR_CONFIRM` (pinned equal by its own suite).
+  static const clearConfirm = 'delete everything';
+
+  /// Erase your memories, or with [account] the account too. Never asks:
+  /// the screen must have.
+  Future<Json> clear({bool account = false}) => client.post('/clear',
+      body: {'confirm': clearConfirm, 'scope': account ? 'account' : 'graph'});
 
   // ---- account -------------------------------------------------------------
   Future<SessionPage> sessions() async => SessionPage(await client.get('/auth/sessions'));

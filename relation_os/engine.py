@@ -2497,14 +2497,21 @@ class Engine:
             f"e.rowid DESC LIMIT {int(cap)}",
             (self.tenant_id, *reach, *reach, *roots, *roots)).fetchall()
 
-    def neighborhood(self, entity_id: int) -> dict:
+    def neighborhood(self, entity_id: int, depth: int = 1) -> dict:
         """The map around one entity: its ties and those among whoever it is
         tied to (`edges_within`, 1 hop, ≤GRAPH_EDGES; `more` when some are not
-        shown), each node with the hint a "which X?" chip would carry, and
+        shown) — with `depth` 2, whatever room is left goes to those people's
+        own ties, never to an edge that hangs off nothing on the map. Each node with the hint a "which X?" chip would carry, and
         `path` — the shortest chain from the note-taker, each step with what it
         is to the one before (`relation_label`); None when nothing connects you
         within `paths`' depth. Bounded whatever the graph's size."""
         edges = self.edges_within([entity_id], depth=1, cap=GRAPH_EDGES + 1)
+        if depth > 1 and edges and len(edges) <= GRAPH_EDGES:
+            shown = {e["id"] for e in edges}
+            ring = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
+            edges += [e for e in self.edges_within(sorted(ring), depth=1,
+                                                   cap=2 * GRAPH_EDGES + 1)
+                      if e["id"] not in shown and ring & {e["entity_a"], e["entity_b"]}]
         more, edges = len(edges) > GRAPH_EDGES, edges[:GRAPH_EDGES]
         near = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
         path = None
