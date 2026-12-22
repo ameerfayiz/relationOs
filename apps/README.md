@@ -65,6 +65,12 @@ How it is put together (`lib/`):
   its `Idempotency-Key` FIRST, then sent in order; offline, it waits and goes
   out by itself; a lost reply is resent under the same key and the server
   saves it once.
+- `push/` — lock-screen notifications: the phone claims what is due, shows it,
+  acknowledges it and sleeps on one alarm until the time the server named. No
+  Google push service is involved. With the phone off or offline for three
+  minutes, the Telegram bot sends it instead. A button on a notification is the
+  same request the watch sends.
+- `core/lock` — the app lock: your phone's own fingerprint or PIN.
 - `features/*` — one folder per screen; every read is a `Loader`, every
   one-tap write `act()`, and a write bumps `Changes` so open screens reload.
 - `wear/` — `WearRelay` (a watch request → the same API calls the screens
@@ -108,5 +114,4 @@ signed with the same key — the Data Layer connects nothing else.
 
 ## Not built
 
-Push delivery to devices (FCM — invariant 5 must name it first), a complication,
-iOS, a standalone (LTE) watch.
+A complication, iOS, a standalone (LTE) watch, release signing.

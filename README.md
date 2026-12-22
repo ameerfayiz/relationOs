@@ -309,7 +309,6 @@ decision stay on this server; apps render its answers.
 - **Wear OS (Kotlin, Compose for Wear, `apps/wear`)** — talk, today, one-tap
   actions and a tile; talks to the phone over the Wearable Data Layer
   (`apps/protocol`), never to the server directly.
-- **Server work still to do** — push delivery to devices (FCM).
 
 Build and run them: [`apps/README.md`](apps/README.md).
 

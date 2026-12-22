@@ -1,5 +1,6 @@
 package app.relationos.wear
 
+import app.relationos.protocol.Card
 import app.relationos.protocol.Courier
 import app.relationos.protocol.Done
 import app.relationos.protocol.MemoryPendingStore
@@ -17,6 +18,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -73,13 +75,30 @@ class WatchModelTest {
         model.show(Shelf.WEEK)
         advanceUntilIdle()
         assertEquals(Shelf.WEEK, (phone.seen.single() as Show).what)
-        assertEquals(Shelf.WEEK, model.shown.value)
+        assertTrue(model.reading.value)
         model.act { Done(it, factId = 5) }
         advanceUntilIdle()
-        assertEquals(null, model.shown.value)
+        assertFalse(model.reading.value)
         // never kept: a list asked for with no phone is just not there
         phone.reachable = false
         model.show(Shelf.TODOS)
+        advanceUntilIdle()
+        assertEquals(Status.OFFLINE, (model.outcome.value as Outcome.Answered).reply.status)
+        assertTrue(model.pending.value.isEmpty())
+    }
+
+    @Test
+    fun `brief me asks for the page, from a list or from today, and is never kept`() = runTest(dispatcher) {
+        val phone = Recorder()
+        val model = WatchModel(Courier(phone, MemoryPendingStore()), store()) { null }
+        model.show(Shelf.PEOPLE)
+        advanceUntilIdle()
+        model.brief(2)
+        advanceUntilIdle()
+        assertEquals(2L, (phone.seen.last() as Card).entityId)
+        assertTrue(model.reading.value)
+        phone.reachable = false
+        model.brief(2)
         advanceUntilIdle()
         assertEquals(Status.OFFLINE, (model.outcome.value as Outcome.Answered).reply.status)
         assertTrue(model.pending.value.isEmpty())

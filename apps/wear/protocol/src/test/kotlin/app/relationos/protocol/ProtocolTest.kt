@@ -28,7 +28,7 @@ class ProtocolTest {
             assertEquals(tree(example(name)), tree(Wire.encode(request)), name)
         }
         // one example per op the watch can send
-        assertEquals(setOf("say", "done", "snooze", "touch", "quiet", "select", "refresh", "show"), ops)
+        assertEquals(setOf("say", "done", "snooze", "touch", "quiet", "select", "refresh", "show", "card"), ops)
     }
 
     @Test
@@ -61,6 +61,13 @@ class ProtocolTest {
         assertEquals(Status.DONE, r.status)
         assertEquals(1, r.lines.size)
         assertEquals(3L, r.offers.single().factId)
+    }
+
+    @Test
+    fun `a list of people carries a page to open for each, and an older phone has none`() {
+        val people = Wire.reply(example("reply_people"))!!
+        assertEquals(listOf(2L to "Meera", 1L to "Arjun Rao"), people.entries.map { it.entityId to it.text })
+        assertTrue(Wire.reply("""{"id":"wear:1","status":"done"}""")!!.entries.isEmpty())
     }
 
     @Test

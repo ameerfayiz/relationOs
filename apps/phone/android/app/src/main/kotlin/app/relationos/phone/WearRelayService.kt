@@ -49,6 +49,7 @@ class WearRelayService : WearableListenerService() {
             .put("offers", JSONArray())
             .put("question", JSONObject.NULL)
             .put("answer", JSONObject.NULL)
+            .put("entries", JSONArray())
             .toString()
     }
 

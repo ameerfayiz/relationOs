@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import app.relationos.protocol.Card
 import app.relationos.protocol.Courier
 import app.relationos.protocol.Refresh
 import app.relationos.protocol.Reply
@@ -40,9 +41,9 @@ class WatchModel(
     private val _outcome = MutableStateFlow<Outcome?>(null)
     val outcome: StateFlow<Outcome?> = _outcome.asStateFlow()
 
-    /** The list the outcome is, when it is one. */
-    private val _shown = MutableStateFlow<Shelf?>(null)
-    val shown: StateFlow<Shelf?> = _shown.asStateFlow()
+    /** The outcome is something to read (a list, a page), not what an action came to. */
+    private val _reading = MutableStateFlow(false)
+    val reading: StateFlow<Boolean> = _reading.asStateFlow()
 
     /** The app came to the front: catch up with the phone. */
     fun open() {
@@ -57,10 +58,13 @@ class WatchModel(
 
     fun act(make: (id: String) -> Request) = run { courier.act(make) }
 
-    fun show(shelf: Shelf) = run(shelf) { courier.act { id -> Show(id, shelf) } }
+    fun show(shelf: Shelf) = run(reading = true) { courier.act { id -> Show(id, shelf) } }
 
-    private fun run(shelf: Shelf? = null, work: suspend () -> Reply) {
-        _shown.value = shelf
+    /** "Brief me": someone's page. */
+    fun brief(entityId: Long) = run(reading = true) { courier.act { id -> Card(id, entityId) } }
+
+    private fun run(reading: Boolean = false, work: suspend () -> Reply) {
+        _reading.value = reading
         _outcome.value = Outcome.Working
         viewModelScope.launch { _outcome.value = Outcome.Answered(work()) }
     }

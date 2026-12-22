@@ -24,22 +24,28 @@ that resends after a lost reply is saved once. `op`:
   `touch {entity_id, channel}` · `quiet {entity_id, days}` ·
   `select {reference_id, candidate_id|null}` (null = someone new) ·
   `refresh {}` (publish today again).
-- `show {what: "todos"|"week"|"routines"}` — a list read for the wrist, answered
-  `done` with the server's rows as `lines` and whatever a tap can finish now as
-  `offers`. Reads nothing into it: which rows may be ticked is the phone screens'
-  own rule. A phone older than this op answers `refused`.
+- `show {what: "todos"|"week"|"routines"|"people"|"things"}` — a list read for
+  the wrist, answered `done` with the server's rows as `lines`, whatever a tap can
+  finish now as `offers`, and whoever a tap can open as `entries`. Reads nothing
+  into it: which rows may be ticked is the phone screens' own rule.
+- `card {entity_id}` — one person's or thing's page: `message` is the name, `lines`
+  the briefing, last touch, rhythm, contacts (a thing's ties instead), `offers` the
+  open to-dos about them.
+- A phone older than an op or a list answers `refused`.
 
 **Replies.** `status`: `done` (written or answered), `ask` (the note waits on
 `question` — nothing saved until the user picks), `kept` (in the phone's
 outbox), `offline` (a one-tap action the server could not be reached for —
 not kept: the watch says so), `refused` (the server said no; `message` says
 why), `signed_out` (open the phone app). `lines` are the receipt rows, `offers`
-the finished-to-do offers, `answer` a question's answer — all text the server
+the finished-to-do offers, `entries` the people or things to open with `card`
+(absent from an older phone: none), `answer` a question's answer — all text the server
 wrote; the watch computes nothing.
 
 **Today** is what the phone's Today screen shows, cut to the wrist: `items`
 (`kind` reminder | meeting | reach | date | suggest, the server's `lead`, the
 briefing `lines`, the `fact_id` a reminder's buttons act on, `repeats`),
+`entity_id` whose page `card` opens (null for the user's own things),
 `questions` (waiting "which X?"s), `waiting` (notes still in the phone's
 outbox) and `signed_in`. The phone republishes it after every change; a
 DataItem reaches the watch whenever the two next connect.

@@ -1,0 +1,19 @@
+{
+  "id": "wear:7f3a2b1c4d5e6f708192a3b4c5d6e7f8",
+  "status": "done",
+  "message": "People",
+  "lines": [],
+  "offers": [],
+  "question": null,
+  "answer": null,
+  "entries": [
+    {
+      "entity_id": 2,
+      "text": "Meera"
+    },
+    {
+      "entity_id": 1,
+      "text": "Arjun Rao"
+    }
+  ]
+}
