@@ -7,7 +7,8 @@ import io.flutter.embedding.engine.dart.DartExecutor
 
 /**
  * The ONE Flutter engine of the app process, shared by the screen
- * ([MainActivity]) and the watch relay ([WearRelayService]).
+ * ([MainActivity]), the watch relay ([WearRelayService]) and the notifications
+ * ([PushJob]).
  *
  * The Dart side owns the session, the outbox and the relay; two engines would
  * be two writers of one outbox file and two refreshers of one session (a
@@ -24,6 +25,7 @@ object RelayEngine {
         val app = context.applicationContext
         val engine = FlutterEngine(app)
         WearLink.attach(app, engine)
+        PushLink.attach(app, engine)
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         FlutterEngineCache.getInstance().put(ID, engine)
         return engine

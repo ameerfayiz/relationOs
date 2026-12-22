@@ -48,6 +48,8 @@ flutter {
 }
 
 dependencies {
+    // Notifications on every Android the app runs on (PushLink).
+    implementation("androidx.core:core:1.17.0")
     // The watch link (WearLink, WearRelayService).
     implementation("com.google.android.gms:play-services-wearable:20.0.1")
 }

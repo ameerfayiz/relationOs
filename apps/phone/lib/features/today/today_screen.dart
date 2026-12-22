@@ -12,6 +12,7 @@ import '../calendar/upcoming_screen.dart';
 import '../calendar/week_screen.dart';
 import '../people/person_screen.dart';
 import '../review/review_screen.dart';
+import '../you/phone_settings.dart';
 import 'actions.dart';
 import 'todos_screen.dart';
 import 'welcome.dart';
@@ -94,6 +95,7 @@ class _TodayState extends State<_Today> {
         ]),
         const SizedBox(height: 14),
         const _OutboxBanner(),
+        const _PushOffer(),
         if (widget.questions.isNotEmpty) ...[
           const SizedBox(height: 10),
           Bubble(
@@ -279,6 +281,33 @@ class _ReachOut extends StatelessWidget {
           ),
         ]),
       );
+}
+
+/// Offered once, when there is something to be told about; settings has it
+/// from then on.
+class _PushOffer extends StatelessWidget {
+  const _PushOffer();
+
+  @override
+  Widget build(BuildContext context) {
+    final pushes = Services.of(context).pushes;
+    return ListenableBuilder(
+      listenable: pushes,
+      builder: (context, _) => !pushes.undecided ? const SizedBox.shrink() : Bubble(
+        tone: Palette.yellow,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Shall I tell you when something is due?', style: Txt.strong),
+          const Text('On your lock screen, even with the app closed.', style: Txt.small),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, children: [
+            Pill('Yes, please', filled: true, tone: Palette.yellow,
+                onPressed: () => turnPushesOn(context)),
+            Pill('Not now', onPressed: pushes.decline),
+          ]),
+        ]),
+      ),
+    );
+  }
 }
 
 /// What is still on the phone: waiting for the network, or refused.

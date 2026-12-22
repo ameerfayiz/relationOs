@@ -10,12 +10,18 @@ import 'package:relationos/core/api/api_client.dart';
 import 'package:relationos/core/api/credential.dart';
 import 'package:relationos/core/api/relation_api.dart';
 import 'package:relationos/core/auth/account.dart';
+import 'package:relationos/core/auth/secret_store.dart';
 import 'package:relationos/core/changes.dart';
+import 'package:relationos/core/lock/app_lock.dart';
+import 'package:relationos/core/lock/device_auth.dart';
 import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
 import 'package:relationos/features/talk/composer.dart';
 import 'package:relationos/features/talk/dictation.dart';
 import 'package:relationos/features/you/files.dart';
+import 'package:relationos/push/pushes.dart';
+import 'package:relationos/push/tray.dart';
+import 'package:relationos/wear/relay.dart';
 
 /// A real server answer, written by `python -m tests.test_app_contract`.
 Json fixture(String name) =>
@@ -56,6 +62,11 @@ class FakeServer {
     'GET /v1/agenda': fixture('agenda'),
     'GET /v1/routines': fixture('routines'),
     'GET /v1/notes': fixture('notes_search'),
+    'GET /v1/same-person': {'questions': <Json>[], 'total': 0},
+    'GET /v1/recap': fixture('recap'),
+    'POST /v1/due-briefings/claim': fixture('claim'),
+    'POST /v1/notifications/ack': fixture('ack'),
+    'PUT /v1/notifications/app': fixture('push_app'),
     'GET /v1/auth/sessions': fixture('auth_sessions'),
     'POST /v1/message': fixture('message_note'),
     'POST /v1/tenant/tz': {'tz': 'Asia/Kolkata'},
@@ -68,6 +79,7 @@ class FakeServer {
     'POST /v1/entities/': fixture('touch'),
     'PUT /v1/entities/': fixture('cadence'),
     'POST /v1/references/': fixture('select_reference'),
+    'POST /v1/same-person/': fixture('same_person_answer'),
   };
 
   /// Makes an answer wait: the future to await before sending it.
@@ -138,9 +150,87 @@ class FakeFiles implements Files {
   Future<void> save(String name, String json) async => saved[name] = json;
 }
 
+/// The tray and alarm clock of a phone that [allows] (or not) being
+/// notified; what it shows and when it would wake are for the test to read.
+class FakeTray implements PushTray {
+  FakeTray({this.allows = true, this.exact = true, this.granted = false});
+  bool allows;
+  bool exact;
+  bool granted;
+  final Map<String, PushNote> showing = {};
+  final List<PushNote> shown = [];
+  final List<int> wakes = [];
+  int stops = 0;
+  late Future<void> Function() onWake;
+  late Future<void> Function(PushNote, int) onAction;
+  late void Function(PushNote) onOpen;
+
+  @override
+  Future<void> attach({required Future<void> Function() onWake,
+      required Future<void> Function(PushNote, int) onAction,
+      required void Function(PushNote) onOpen}) async {
+    this.onWake = onWake;
+    this.onAction = onAction;
+    this.onOpen = onOpen;
+  }
+
+  @override
+  Future<PushRights> rights() async => (show: granted, exact: exact);
+
+  @override
+  Future<PushRights> ask() {
+    granted = granted || allows;
+    return rights();
+  }
+
+  @override
+  Future<void> askExact() async => exact = true;
+
+  @override
+  Future<void> show(PushNote note) async {
+    // what Android keeps is the JSON
+    final kept = PushNote.fromJson(jsonDecode(jsonEncode(note.toJson())) as Json);
+    showing[note.tag] = kept;
+    shown.add(kept);
+  }
+
+  @override
+  Future<void> clear(String tag) async => showing.remove(tag);
+
+  @override
+  Future<void> wake(int seconds) async => wakes.add(seconds);
+
+  @override
+  Future<void> stop() async {
+    stops++;
+    showing.clear();
+  }
+}
+
+/// A phone whose owner [is] (or is not) holding it.
+class FakeDeviceAuth implements DeviceAuth {
+  FakeDeviceAuth({this.owner = true, this.secured = true});
+  bool owner;
+  bool secured;
+  bool hidden = false;
+  int asked = 0;
+
+  @override
+  Future<bool> available() async => secured;
+
+  @override
+  Future<bool> confirm() async {
+    asked++;
+    return secured && owner;
+  }
+
+  @override
+  Future<void> hide(bool on) async => hidden = on;
+}
+
 /// The app's services over a [FakeServer], as `main.dart` wires them.
 Services services(FakeServer server, {required Widget child, Outbox? outbox,
-    Dictation? dictation, Composer? composer, Files? files}) {
+    Dictation? dictation, Composer? composer, Files? files, Pushes? pushes, AppLock? lock}) {
   final client = server.api();
   final api = RelationApi(client);
   final changes = Changes();
@@ -148,14 +238,19 @@ Services services(FakeServer server, {required Widget child, Outbox? outbox,
       Outbox(store: MemoryOutboxStore(), send: (c) => sendCapture(api, c),
           onDelivered: (_, _) => changes.bump());
   addTearDown(box.dispose);     // its retry timer must not outlive the test
+  final account = Account(api: api, anonymous: server.api(credential: const NoCredential()));
   return Services(
     api: api,
-    account: Account(api: api, anonymous: server.api(credential: const NoCredential())),
+    account: account,
     outbox: box,
     changes: changes,
     dictation: dictation ?? FakeDictation(),
     composer: composer ?? Composer(),
     files: files ?? FakeFiles(),
+    pushes: pushes ?? Pushes(api: api, account: account, changes: changes,
+        store: MemorySecretStore(), tray: FakeTray(),
+        perform: WearRelay(api: api, outbox: box).handle),
+    lock: lock ?? AppLock(store: MemorySecretStore(), auth: FakeDeviceAuth()),
     telegramBot: 'relationos_bot',
     child: child,
   );

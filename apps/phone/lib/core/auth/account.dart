@@ -35,6 +35,9 @@ class Account extends ChangeNotifier {
   final ApiClient _anonymous;
   final Future<String?> Function()? _deviceTimezone;
 
+  /// Run while the server can still be told, before a sign-out forgets it.
+  Future<void> Function()? leaving;
+
   AccountState _state = AccountState.starting;
   AccountState get state => _state;
 
@@ -73,6 +76,7 @@ class Account extends ChangeNotifier {
   /// End this device's session. The server is told when it can be reached;
   /// the tokens are dropped here either way.
   Future<void> signOut() async {
+    await leaving?.call();
     final d = dev;
     if (d != null) {
       await d.disconnect();

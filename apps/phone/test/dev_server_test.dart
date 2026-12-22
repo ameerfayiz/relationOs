@@ -19,7 +19,10 @@ import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:relationos/core/lock/app_lock.dart';
 import 'package:relationos/features/talk/composer.dart';
+import 'package:relationos/push/pushes.dart';
+import 'package:relationos/wear/relay.dart';
 
 import 'support.dart';
 
@@ -116,7 +119,12 @@ void main() {
       data: const MediaQueryData(disableAnimations: true),
       child: Services(api: api, account: account, outbox: outbox, changes: changes,
           dictation: FakeDictation(),
-          composer: Composer(), files: FakeFiles(), child: const RelationApp()),
+          composer: Composer(), files: FakeFiles(),
+          pushes: Pushes(api: api, account: account, changes: changes,
+              store: MemorySecretStore(), tray: FakeTray(),
+              perform: WearRelay(api: api, outbox: outbox).handle),
+          lock: AppLock(store: MemorySecretStore(), auth: FakeDeviceAuth()),
+          child: const RelationApp()),
     ));
     await account.start();
     Future<void> settle() async {           // Pip never stops moving

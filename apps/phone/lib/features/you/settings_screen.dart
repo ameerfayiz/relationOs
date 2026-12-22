@@ -6,6 +6,8 @@ import '../../app/services.dart';
 import '../../core/api/models.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
+import '../people/same_person_screen.dart';
+import 'phone_settings.dart';
 
 /// Your data: bring it in, take it out, erase it. Every erase asks first —
 /// the server never does.
@@ -54,6 +56,8 @@ class SettingsScreen extends StatelessWidget {
               child: Text('I only remember what you tell me. You can take it all with you, '
                   'or erase it, whenever you like.', style: Txt.body),
             ),
+            const SectionLabel('This phone'),
+            const PhoneSettings(),
             const SectionLabel('Bring in'),
             const ImportOptions(),
             const SectionLabel('Your data'),
@@ -100,7 +104,12 @@ class ImportOptions extends StatelessWidget {
       result = await act(context,
           () => api.import(what, picked.name, picked.bytes, entityId: who));
     }
-    if (result != null && context.mounted) showDone(context, _said(what, result));
+    if (result == null || !context.mounted) return;
+    showDone(context, _said(what, result));
+    if (result.unsure > 0) {
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+          builder: (_) => const SamePersonScreen()));
+    }
   }
 
   static String _said(String what, ImportResult r) => switch (what) {

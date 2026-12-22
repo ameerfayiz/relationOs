@@ -173,7 +173,8 @@ void showDone(BuildContext context, String text) {
 
 /// Ask before something that cannot be tapped back. False unless they said yes.
 Future<bool> confirm(BuildContext context,
-        {required String title, required String body, required String yes}) async =>
+        {required String title, required String body, required String yes,
+        String no = 'Keep it'}) async =>
     await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -181,7 +182,7 @@ Future<bool> confirm(BuildContext context,
         content: Text(body, style: Txt.body),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false),
-              child: const Text('Keep it')),
+              child: Text(no)),
           FilledButton(
             style: FilledButton.styleFrom(backgroundColor: Palette.coral.ink),
             onPressed: () => Navigator.pop(context, true),

@@ -1870,11 +1870,18 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                                 headers={"WWW-Authenticate": "Bearer"})
         return tokens.public()
 
+    def _phones_left(tid: int) -> None:
+        """With no app signed in any more, nobody's phone takes the pushes:
+        the other clients are offered them to the minute again."""
+        if not sessions.of_tenant(tid):
+            db.set_push_app(con, tid, False)
+
     @api.post("/auth/sign-out")
     def sign_out(session: Session = APP_SESSION):
         """End the calling app session (its tokens stop working at once)."""
         with lock:
             sessions.end(session.id)
+            _phones_left(db.ensure_tenant(con, session.identity))
         return {"signed_out": True}
 
     @api.get("/auth/sessions")
@@ -1902,6 +1909,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             tid = db.ensure_tenant(con, caller)
             if not sessions.end_of_tenant(tid, session_id):
                 raise HTTPException(404, f"unknown session: {session_id}")
+            _phones_left(tid)
         return {"revoked": session_id}
 
     @api.post("/auth/link")

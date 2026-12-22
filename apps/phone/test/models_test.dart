@@ -90,6 +90,26 @@ final Map<String, Object? Function(Json)> readers = {
             for (final f in d.briefing)
               [f.factId, f.text, f.eventDate, f.eventTime, f.isLoop, f.daysUntil, f.recurrence]],
       ],
+  'claim': (j) => [DuePage(j).nextIn, for (final d in DuePage(j).due) d.ledgerIds],
+  'ack': (j) => j,
+  'push_app': (j) => j['on'],
+  'same_person': (j) => [
+        SamePersonPage(j).total,
+        for (final q in SamePersonPage(j).questions) [
+          q.id, q.shareContact,
+          for (final s in [q.a, q.b]) [s.id, s.name, s.hint, s.contacts],
+        ],
+      ],
+  'same_person_answer': (j) => [j['same'], j['entity_id'], j['name']],
+  'import_contacts': (j) => [ImportResult(j).people, ImportResult(j).known, ImportResult(j).unsure],
+  'recap': (j) {
+    final r = Recap(j);
+    return [
+      r.label, r.people, r.facts, r.newFacts, r.newPeopleCount, r.asked, r.askedBefore,
+      r.done, r.missed, r.catchUps, r.caughtUpWith,
+      for (final p in [...r.newPeople, ...r.names]) [p.entityId, p.name, p.alias],
+    ];
+  },
   'entities': (j) => _entities(EntityPage(j)),
   'entities_overdue': (j) => _entities(EntityPage(j)),
   'card': (j) => _card(PersonCard(j)),

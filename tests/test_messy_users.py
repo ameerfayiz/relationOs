@@ -8387,3 +8387,16 @@ def test_a_v17_file_gains_the_questions_and_keeps_its_people(tmp_path):
     assert con.execute("SELECT push_app FROM tenant").fetchone()[0] == 0
     assert con.execute("SELECT canonical_name FROM entity").fetchone()[0] == "Mom"
     assert con.execute("SELECT count(*) FROM same_person").fetchone()[0] == 0
+
+
+def test_a_lost_phone_signed_out_from_the_chat_stops_taking_the_pushes(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    a, b = _sign_in(c), _sign_in(c, device="Tablet")
+    c.put("/v1/notifications/app", json={"on": True}, headers=_as(a))
+    con = c.app.state.make_engine("google:g-ravi").con
+    taking = lambda: con.execute("SELECT push_app FROM tenant t JOIN tenant_identity i ON "
+                                 "i.tenant_id=t.id WHERE i.subject='g-ravi'").fetchone()[0]
+    assert c.delete(f"/v1/auth/sessions/{a['session_id']}", headers=_as(b)).status_code == 200
+    assert taking() == 1                         # the tablet still can
+    assert c.post("/v1/auth/sign-out", headers=_as(b)).status_code == 200
+    assert taking() == 0
