@@ -17,6 +17,7 @@ Object? _note(NoteResult n) => [
       for (final e in n.edges) [e.a, e.relation, e.b],
       for (final c in n.contacts) [c.name, c.channel, c.value],
       for (final a in n.aliases) [a.name, a.alias],
+      for (final p in [...n.named, ...n.known]) [p.name, p.hint],
       for (final o in n.loopOffers) [o.factId, o.text, o.name],
       for (final r in n.pendingReferences) _ref(r),
     ];
@@ -45,7 +46,7 @@ Object? _fact(CardFact f) => [f.factId, f.entityId, f.text, f.entity, f.category
       f.eventDate, f.eventTime, f.label];
 
 Object? _card(PersonCard c) => [
-      c.entityId, c.name, c.kind, c.touchable, c.briefing, c.nextBefore, c.everyDays,
+      c.entityId, c.name, c.kind, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
       c.ambiguous, c.briefingFacts.length,
       c.rhythm?.everyDays, c.rhythm?.phrase, c.rhythm?.circle,
       c.lastTouch?.date, c.lastTouch?.channel, c.lastTouch?.ago,
@@ -75,6 +76,8 @@ final Map<String, Object? Function(Json)> readers = {
   'sign_in': (j) => [j['session_id'], j['access_token'], j['refresh_token'], j['expires_in']],
   'message_note': (j) => [MessageResult(j).intent, _note(MessageResult(j).note)],
   'message_parked': (j) => _note(MessageResult(j).note),
+  'message_named': (j) => _note(MessageResult(j).note),
+  'message_known': (j) => _note(MessageResult(j).note),
   'message_done': (j) => _note(MessageResult(j).note),
   'select_reference': (j) => _note(NoteResult(j)),
   'touch': (j) => _note(NoteResult(j)),
@@ -113,6 +116,7 @@ final Map<String, Object? Function(Json)> readers = {
   'entities': (j) => _entities(EntityPage(j)),
   'entities_overdue': (j) => _entities(EntityPage(j)),
   'card': (j) => _card(PersonCard(j)),
+  'card_org': (j) => _card(PersonCard(j)),
   'card_me': (j) => _card(PersonCard(j)),
   'graph': (j) => _graph(Graph(j)),
   'graph_me': (j) => _graph(Graph(j)),

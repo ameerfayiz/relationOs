@@ -126,6 +126,13 @@ extension type const SavedEdge(Json raw) {
   String get a => _str(raw, 'a_name');
   String get relation => _str(raw, 'relation');
   String get b => _str(raw, 'b_name');
+  String get words => '${_words(relation)} $b';
+}
+
+/// Who a note was about, as the server describes them ("Disha", "your spouse").
+extension type const Someone(Json raw) {
+  String get name => _str(raw, 'name');
+  String? get hint => _strOr(raw, 'hint');
 }
 
 extension type const SavedContact(Json raw) {
@@ -159,6 +166,12 @@ extension type const NoteResult(Json raw) {
       [for (final c in _list(raw, 'contacts')) SavedContact(c)];
   List<SavedAlias> get aliases =>
       [for (final a in _list(raw, 'aliases')) SavedAlias(a)];
+
+  /// People known only by a role until this note named them: "Disha is my wife".
+  List<Someone> get named => [for (final p in _list(raw, 'named')) Someone(p)];
+
+  /// A note that wrote nothing because all of it was on record: who it was about.
+  List<Someone> get known => [for (final p in _list(raw, 'known')) Someone(p)];
   List<LoopOffer> get loopOffers =>
       [for (final o in _list(raw, 'loop_offers')) LoopOffer(o)];
   List<Reference> get pendingReferences =>
@@ -177,7 +190,7 @@ extension type const NoteResult(Json raw) {
   bool get parked => pendingReferences.isNotEmpty;
   bool get wroteNothing =>
       facts.isEmpty && gifts.isEmpty && edges.isEmpty && contacts.isEmpty &&
-      aliases.isEmpty;
+      aliases.isEmpty && named.isEmpty;
 }
 
 /// A correction's answer: what it retracted, what it asks about.
@@ -474,8 +487,11 @@ extension type const PersonCard(Json raw) {
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
 
-  /// False for you and for things: no touch chips, no rhythm.
+  /// Someone you call, meet or message: a person, never a company or a place.
   bool get touchable => _bool(raw, 'touchable');
+
+  /// Takes a keep-in-touch rhythm: a person, or a circle of them.
+  bool get rhythmic => _bool(raw, 'rhythmic');
 
   /// The top-3 briefing, as fact ids into [facts] (invariant 4).
   List<int> get briefing =>

@@ -140,6 +140,7 @@ TOKEN_HEADER = "X-Internal-Token"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 ENTITIES_PAGE = 50        # GET /entities default page size
 ENTITIES_MAX_PAGE = 100   # ...and its hard ceiling, whatever the caller asks for
+KNOWN_SHOWN = 5           # people a note that wrote nothing new is answered with
 FACTS_MAX_PAGE = 100      # GET /facts?limit= ceiling (keyset pages)
 PAGE_PATH = "/app"         # the Mini App page (telegram.webapp_url points here)
 logger = logging.getLogger(__name__)
@@ -586,7 +587,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # Completions are a write-time signal (never stored), so a replay
         # rebuilt from provenance offers nothing — its first answer did.
         offers = eng.loops_done_by(result.get("completions", ()), loop_offer_min)
-        return {"note_id": nid, **writeset, "loop_offers": offers,
+        # A note that only says what is already on record wrote nothing, yet it
+        # was understood: answer with who it was about, not "nothing to save".
+        known = ([] if any(writeset.values()) else
+                 [eng.describe_entity(i) for i in result.get("about", ())[:KNOWN_SHOWN]])
+        return {"note_id": nid, **writeset, "known": known, "loop_offers": offers,
                 "pending_confirms": confirms, "pending_references": references,
                 # an edited message: the earlier note this one replaced
                 "revises_note_id": result.get("revises_note_id"),

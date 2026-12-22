@@ -5,11 +5,11 @@
   "sessions": [
     {
       "active": "just now",
-      "created_at": 1797907819.783892,
+      "created_at": 1797913720.4754143,
       "current": true,
       "device": "Pixel 8",
       "id": 1,
-      "last_active_at": 1797907819.783892,
+      "last_active_at": 1797913720.4754143,
       "provider": "google"
     }
   ]

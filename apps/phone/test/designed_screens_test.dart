@@ -16,6 +16,8 @@ import 'package:relationos/features/people/map_view.dart';
 import 'package:relationos/features/people/people_screen.dart';
 import 'package:relationos/features/people/person_screen.dart';
 import 'package:relationos/features/people/why_screen.dart';
+import 'package:relationos/core/api/models.dart';
+import 'package:relationos/features/talk/results.dart';
 import 'package:relationos/features/today/today_screen.dart';
 import 'package:relationos/features/today/todos_screen.dart';
 import 'package:relationos/features/you/files.dart';
@@ -330,13 +332,37 @@ void main() {
       (tester) async {
     final s = FakeServer()
       ..answers['GET /v1/facts'] = {...fixture('card'), 'kind': 'group',
-        'name': 'Book club', 'touchable': false, 'facts': <Object>[],
+        'name': 'Book club', 'touchable': false, 'rhythmic': true, 'facts': <Object>[],
         'briefing': <Object>[], 'rhythm': null, 'every_days': null, 'last_touch': null};
     await _show(tester, const PersonScreen(1, 'Book club'), server: s);
     expect(find.textContaining("WHO'S IN"), findsOneWidget);
     expect(_calls(s, 'GET', '/v1/entities').single.query['circle'], '1');
     expect(find.text('Called'), findsNothing);
     expect(find.text('Monthly'), findsOneWidget);
+  });
+
+  testWidgets('A company\'s page offers no calls and no keep-in-touch, only its ties',
+      (tester) async {
+    final s = FakeServer()..answers['GET /v1/facts'] = fixture('card_org');
+    await _show(tester, const PersonScreen(1, 'Zoho'), server: s);
+    expect(find.text('Zoho'), findsWidgets);
+    for (final gone in ['Called', 'Met', 'Messaged', 'Monthly', 'KEEP IN TOUCH',
+        'no conversation logged yet']) {
+      expect(find.textContaining(gone), findsNothing, reason: gone);
+    }
+    expect(find.text('See on your map'), findsOneWidget);
+  });
+
+  testWidgets('Naming your wife says who she is; saying it again says it is known',
+      (tester) async {
+    await _show(tester, Column(children: [
+      Receipt(MessageResult(fixture('message_named')).note),
+      Receipt(MessageResult(fixture('message_known')).note),
+    ]));
+    expect(find.text("Saved! Here's what I kept"), findsOneWidget);
+    expect(find.text('I already have that'), findsOneWidget);
+    expect(find.textContaining('Disha · your spouse', findRichText: true), findsNWidgets(2));
+    expect(find.textContaining('Nothing worth saving'), findsNothing);
   });
 
   testWidgets('A stored number is called in the phone\'s own app; none installed says so',

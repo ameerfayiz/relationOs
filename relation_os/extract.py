@@ -360,6 +360,47 @@ def role_walk(role: str, relation: str) -> str:
     return _ROLE_WALK_OVERRIDE.get(key, ROLE_WALK.get(relation, "either"))
 
 
+# Roles that point at ONE person of the note-taker's: "my wife", "Dad", "my
+# boss". Such a word is a REFERENCE (like "Disha's dad"), so a person known only
+# by it is a placeholder waiting for a name, never someone called "wife". SOLE =
+# the relation itself holds one value; KIN = several people may share the
+# relation, and the word's sense tells them apart (Dad is not Mom). The rest
+# ("my friend", "my client") name nobody in particular.
+SOLE_ROLES = frozenset({"spouse", "reports_to"})
+KIN_ROLES = frozenset({"parent", "child", "sibling"})
+DEFINITE_ROLES = SOLE_ROLES | KIN_ROLES
+_ROLE_SENSE = {w: sense for sense, said in {
+    "he": "father dad daddy papa appa achan achchan abbu abba pappa "
+          "son son_of brother bro chettan bhaiya thambi",
+    "she": "mother mom mum mommy mummy mama amma ammi maa "
+           "daughter daughter_of sister sis chechi didi akka",
+}.items() for w in said.split()}
+_MY = r"(?:my|our|mera|meri|mere|ente)"
+_OWN_ROLE = re.compile(rf"^\s*(?:{_MY}\s+|(?:the\s+)?user['\u2019]s\s+)?"
+                       r"(?P<role>[^'\u2019]+?)\s*$", re.I)
+
+
+def own_role(mention: str) -> str | None:
+    """The role word of a mention that denotes one of the note-taker's own
+    people by role alone — "wife", "my wife", "user's wife" -> "wife" — or None
+    (a name, someone else's role phrase, an indefinite role)."""
+    m = _OWN_ROLE.match(mention or "")
+    word = m.group("role") if m else ""
+    return word if role_relation(word) in DEFINITE_ROLES else None
+
+
+def role_sense(word: str) -> str | None:
+    """Which of a KIN relation's people a role word means ("dad" and "father"
+    are one, "mom" another); None = the word does not say ("sibling")."""
+    return _ROLE_SENSE.get(re.sub(r"[^a-z]+", "_", word.strip().lower()).strip("_"))
+
+
+def own_roles_said(text: str) -> list[str]:
+    """The role words `text` says of the note-taker's own people ("my wife's
+    birthday" -> ["wife"]), in order."""
+    return [m.group("role") for m in _MY_ROLE.finditer(text or "")]
+
+
 # "<base>'s <role>" possessive reference ("Disha's dad", "Arjun's daughter").
 # The single source shared by the extractor boundary and the engine's role
 # machinery: normalize_extraction demotes such a mention from entities
@@ -377,6 +418,12 @@ def is_role_phrase(mention: str) -> bool:
     m = ROLE_REF.match(mention or "")
     return bool(m) and role_relation(m.group("role")) is not None
 
+
+_ROLE_WORDS = "|".join(sorted(
+    (w.replace("_", r"[\s_]") for w, rel in ROLE_RELATION.items()
+     if rel in DEFINITE_ROLES and not w.endswith(("_of", "_to"))),
+    key=len, reverse=True))
+_MY_ROLE = re.compile(rf"\b{_MY}\s+(?P<role>{_ROLE_WORDS})\b", re.I)
 
 # Fact categories: the schema CHECKs this set, restore validates against it.
 CATEGORIES = {"fam", "wrk", "hea", "int", "pre", "evt"}
@@ -1413,6 +1460,10 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
       B14 Bare roles — a person named by a role word alone ("Dad", "Boss")
           is the note-taker's: `_link_bare_roles` adds the edge that name
           states when the extraction has none between them.
+      B19 Own roles — "my wife" / "user's wife" is the bare word, and a note
+          that says who that is ("Disha is my wife") uses the name in every
+          slot with the relationship as an edge: `_name_own_roles`. Runs first,
+          before B1 would demote "user's wife" as someone else's.
 
     `dates_licensed`: the dates came from structured data the ENGINE parsed
     (a calendar file, a chat export's timestamps, a tapped date), not from a
@@ -1420,6 +1471,8 @@ def normalize_extraction(ext: Extraction, transcript: str, note_ts: float,
     to hallucinate — B5 is skipped. Every other guard still runs (B13 still
     makes a future meeting no touch).
     """
+    _drop_blank_names(ext)
+    _name_own_roles(ext, transcript)
     ext.entities = [e for e in ext.entities if not is_role_phrase(e.mention)]
 
     for f in ext.facts:
@@ -1460,9 +1513,14 @@ def _one_spelling(ext: "Extraction") -> None:
     """B15: every slot that names a declared entity uses its declared
     spelling (case- and space-insensitive equality)."""
     declared = {_casefold_name(e.mention): e.mention for e in ext.entities}
+    _rename_slots(ext, lambda n: declared.get(_casefold_name(n), n))
 
+
+def _rename_slots(ext: "Extraction", renamed) -> None:
+    """Apply `renamed` to every slot that names an entity, outside the entity
+    list itself (whose mentions its callers own)."""
     def same(name: str) -> str:
-        return declared.get(_casefold_name(name), name) if name else name
+        return renamed(name) if name else name
 
     for f in ext.facts:
         f.person = same(f.person)
@@ -1540,14 +1598,130 @@ def _link_bare_roles(ext: "Extraction") -> None:
     linked = {frozenset((_casefold_name(e.a), _casefold_name(e.b)))
               for e in ext.edges if is_self_mention(e.a) or is_self_mention(e.b)}
     for ent in ext.entities:
-        rel = role_relation(ent.mention)
-        if ent.kind != "person" or rel not in _SELF_ROLES:
-            continue
-        if any(_casefold_name(ent.mention) in pair for pair in linked):
-            continue
-        a, b = (("user", ent.mention) if role_walk(ent.mention, rel) == "object"
-                else (ent.mention, "user"))
-        ext.edges.append(EdgeOut(a, rel, b))
+        if (ent.kind == "person" and role_relation(ent.mention) in _SELF_ROLES
+                and not any(_casefold_name(ent.mention) in pair for pair in linked)):
+            ext.edges.append(_own_role_edge(ent.mention, ent.mention))
+
+
+def _own_role_edge(name: str, role: str) -> EdgeOut:
+    """"<name> is my <role>" as the edge it states — role_walk's direction,
+    with the note-taker as the base."""
+    rel = role_relation(role)
+    a, b = ("user", name) if role_walk(role, rel) == "object" else (name, "user")
+    return EdgeOut(a, rel, b)
+
+
+# ---- B19 own roles ----
+_NOT_A_NAME = _PRONOUNS | _SELF | {
+    "this", "that", "it", "who", "what", "which", "here", "there", "the", "a",
+    "an", "his", "their", "your", "you", "not", "and", "or", "if", "so", "no",
+    "yes", "maybe", "someone", "nobody", "everyone", "now", "today"}
+_WHICH = r"(?:(?:elder|older|eldest|younger|youngest|big|little|only|own|twin|dear|lovely)\s+)?"
+_ROLE_END = r"(?![\w'\u2019-])"        # "my wife's friend" states nothing of her
+# "<name> is my <role>", the verb-final twin code-switchers write ("Disha meri
+# wife hai"), and "my <role> [is|'s name is] <name>".
+_IS_MY = rf"\s+(?:is|was)\s+{_MY}\s+{_WHICH}(?P<role>{_ROLE_WORDS}){_ROLE_END}"
+_MY_IS = rf"\s+{_MY}\s+{_WHICH}(?P<role>{_ROLE_WORDS})\s+(?:hai|hain|aanu|aan)\b"
+_ROLE_NAMED = (rf"\b{_MY}\s+{_WHICH}(?P<role>{_ROLE_WORDS})(?:['\u2019]s\s+name)?\s+"
+               r"(?:is\s+(?:called\s+|named\s+)?|named\s+)?")
+_TOLD = re.compile(r"\b(?:tell|tells|told|ask|asks|asked|remind|reminded|"
+                   r"inform|informed|show|showed)\s+$", re.I)
+_WHOLE_NOTE = re.compile(
+    rf"^\W*(?P<name>[^\W\d_][\w.]*(?:\s+[^\W\d_][\w.]*){{0,2}})(?:{_IS_MY})\W*$", re.I)
+
+
+def _stated_role(name: str, transcript: str) -> str | None:
+    """The role the user's own words give `name` ("Disha is my wife"), or None."""
+    n = r"\s+".join(map(re.escape, name.split()))
+    for rx in (rf"(?<!\w){n}{_IS_MY}", rf"(?<!\w){n}{_MY_IS}"):
+        if m := re.search(rx, transcript, re.I):
+            return m.group("role")
+    for m in re.finditer(rf"{_ROLE_NAMED}{n}(?!\w|['\u2019]s)", transcript, re.I):
+        if not _TOLD.search(transcript[:m.start()]):   # "told my wife Disha is…"
+            return m.group("role")
+    return None
+
+
+def _same_role(a: str, b: str) -> bool:
+    """Do two role words mean the same one of the note-taker's people?"""
+    rel = role_relation(a)
+    return rel == role_relation(b) and (
+        rel in SOLE_ROLES or a.casefold() == b.casefold()
+        or role_sense(a) is not None and role_sense(a) == role_sense(b))
+
+
+def _name_own_roles(ext: "Extraction", transcript: str) -> None:
+    """B19: one shape for the note-taker's own people, whatever the model made
+    of them. "my wife" / "user's wife" is the bare role word everywhere (one
+    reference, one spelling). And when the note says WHO that is — "Disha is my
+    wife", "my wife's name is Disha", or the model answered {"wife": ["Disha"]}
+    — every slot uses the name, and the relationship is an edge: the engine then
+    has one rule for naming a placeholder. The words decide, not the model: a
+    note the model left without the edge (live: "Disha is my wife" answered
+    "nothing worth saving") still states it. A KIN word is kept as a name the
+    person answers to ("my dad" is Abdul from now on); a SOLE one is not, since
+    the relationship itself says who holds it today."""
+    transcript = " ".join((transcript or "").split())
+    for ent in ext.entities:
+        if ent.kind == "person" and (role := own_role(ent.mention)):
+            ent.mention = role
+    _rename_slots(ext, lambda n: own_role(n) or n)
+
+    people = {_casefold_name(e.mention): e.mention for e in ext.entities
+              if e.kind == "person"}
+    other = {_casefold_name(e.mention) for e in ext.entities} - set(people)
+    named: dict[str, str] = {}                       # name -> its role word
+    for name in people.values():
+        if (not (own_role(name) or is_self_mention(name) or is_pronoun_mention(name))
+                and (role := _stated_role(name, transcript))):
+            named[name] = role
+    for key, nicks in ext.aliases.items():
+        if role := own_role(key):
+            for nick in nicks:
+                if not own_role(nick) and _casefold_name(nick) not in other:
+                    named.setdefault(people.get(_casefold_name(nick), nick), role)
+                    break                            # the rest are nicknames
+        elif not is_self_mention(key) and _casefold_name(key) not in other:
+            for nick in nicks:                       # "my wife", said as an alias
+                if own_role(nick) and _casefold_name(own_role(nick)) != _casefold_name(nick):
+                    named.setdefault(people.get(_casefold_name(key), key), own_role(nick))
+    if not named and not ext.facts and all(own_role(p) or is_self_mention(p)
+                                           for p in people.values()):
+        # The model kept nothing of a note that says exactly this.
+        if (m := _WHOLE_NOTE.match(transcript)) and not (
+                set(_casefold_name(m.group("name")).split()) & _NOT_A_NAME
+                or own_role(m.group("name")) or _casefold_name(m.group("name")) in other):
+            named[m.group("name")] = m.group("role")
+    if not named:
+        return
+
+    def person(name: str) -> str:
+        """A role word -> the one person this note names for it."""
+        if (role := own_role(name)) is None:
+            return name
+        who = [n for n, r in named.items() if _same_role(r, role)]
+        return who[0] if len(who) == 1 else name
+
+    ext.entities = [e for e in ext.entities
+                    if e.kind != "person" or person(e.mention) == e.mention]
+    _rename_slots(ext, person)
+    ext.edges = [e for e in ext.edges if _casefold_name(e.a) != _casefold_name(e.b)]
+    for name, role in named.items():
+        if _casefold_name(name) not in people:
+            ext.entities.append(EntityOut(name, "person"))
+        ends = {_casefold_name(name)}
+        if not any(normalize_relation(e.relation) in DEFINITE_ROLES
+                   and (is_self_mention(e.a) and _casefold_name(e.b) in ends
+                        or is_self_mention(e.b) and _casefold_name(e.a) in ends)
+                   for e in ext.edges):
+            ext.edges.append(_own_role_edge(name, role))
+        nicks = [n for n in ext.aliases.get(name, ())
+                 if _casefold_name(n) not in ends and not own_role(n)]
+        if role_relation(role) in KIN_ROLES:
+            nicks.append(role)
+        ext.aliases.pop(name, None)
+        if nicks:
+            ext.aliases[name] = nicks
 
 
 # ---- engine-authored notes --------------------------------------------------

@@ -178,6 +178,23 @@ class Receipt extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final r = result;
+    if (r.wroteNothing && r.known.isNotEmpty) {
+      return PipSays(
+        'I already have that',
+        mood: Mood.happy,
+        tone: Palette.mint,
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (final p in r.known)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text.rich(TextSpan(children: [
+                TextSpan(text: p.name, style: Txt.strong),
+                if (p.hint case final hint?) TextSpan(text: ' · $hint', style: Txt.body),
+              ])),
+            ),
+        ]),
+      );
+    }
     if (r.wroteNothing) {
       return const PipSays('Nothing worth saving from that — tell me about someone?');
     }
@@ -188,9 +205,10 @@ class Receipt extends StatelessWidget {
       for (final g in r.gifts)
         (Icons.card_giftcard_rounded, g.name,
             '${g.direction == 'given' ? 'you gave' : 'gave you'} ${g.item}'),
-      for (final e in r.edges) (Icons.swap_horiz_rounded, e.a, '${e.relation} ${e.b}'),
+      for (final e in r.edges) (Icons.swap_horiz_rounded, e.a, e.words),
       for (final c in r.contacts) (Icons.contact_phone_rounded, c.name, '${c.channel} ${c.value}'),
       for (final a in r.aliases) (Icons.edit_rounded, a.name, 'also “${a.alias}”'),
+      for (final p in r.named) (Icons.favorite_rounded, p.name, p.hint ?? 'now has a name'),
     ];
     return PipSays(
       r.replayed ? 'Already saved — here it is.' : "Saved! Here's what I kept",

@@ -1,0 +1,23 @@
+{
+  "aliases": [],
+  "contacts": [],
+  "edges": [],
+  "facts": [],
+  "gifts": [],
+  "intent": "note",
+  "known": [],
+  "loop_offers": [],
+  "named": [
+    {
+      "hint": "your spouse",
+      "id": 5,
+      "kind": "person",
+      "name": "Disha"
+    }
+  ],
+  "note_id": 13,
+  "pending_confirms": [],
+  "pending_references": [],
+  "replayed": false,
+  "revises_note_id": null
+}

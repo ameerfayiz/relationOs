@@ -68,8 +68,6 @@ class _Card extends StatelessWidget {
         else if (e.b == card.entityId && !inside.contains(e.a))
           (e.a, e.aName, e.relationWords, false),
     ];
-    // A circle has no last touch, but it can have a rhythm: its members'.
-    final rhythmic = card.touchable || card.kind == 'group';
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 48),
@@ -95,7 +93,7 @@ class _Card extends StatelessWidget {
           child: Pill('See on your map', icon: Icons.hub_rounded,
               onPressed: () => _go(context, MapScreen(card.entityId, card.name))),
         ),
-        if (rhythmic) ...[
+        if (card.rhythmic) ...[
           const SectionLabel('Keep in touch'),
           RhythmChips(card.entityId, current: card.everyDays),
           if (card.kind == 'group')

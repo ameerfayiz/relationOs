@@ -313,13 +313,14 @@ async function person(id) {
     ? `you aim for ${card.rhythm.phrase}${card.rhythm.circle ? " with " + card.rhythm.circle : ""}`
     : "no keep-in-touch rhythm";
   const alias = h("input", { type: "text", placeholder: "Add a nickname or spelling…" });
-  // A thing (the server says `touchable: false`) has no conversations and no
-  // keep-in-touch rhythm: its page is its facts and connections.
-  if (card.touchable === false) nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind)));
-  else nodes.push(
-    h("h2", null, card.name, " ", kindBadge(card.kind)),
-    h("div", { class: "small muted" }, isGroup ? rhythm : `${touchLine(card.last_touch)} · ${rhythm}`),
-    isGroup ? null : h("div", { class: "chips" }, touchChips(id)),
+  // The server says who you talk to (`touchable`: people) and what a rhythm can
+  // be set on (`rhythmic`: people and circles). A company's, a place's or a
+  // thing's page is its facts and connections.
+  nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind)));
+  if (card.rhythmic) nodes.push(h("div", { class: "small muted" },
+    card.touchable ? `${touchLine(card.last_touch)} · ${rhythm}` : rhythm));
+  if (card.touchable) nodes.push(h("div", { class: "chips" }, touchChips(id)));
+  if (card.rhythmic) nodes.push(
     h("h3", null, "Rhythm"), h("div", { class: "chips" }, rhythmChips(id, reload)));
   const brief = card.facts.filter((f) => top.has(f.fact_id));
   if (brief.length) nodes.push(h("h3", null, "Top of mind"),
@@ -439,8 +440,11 @@ function result(r) {
       h("button", { class: "chip", onclick: () => go("review") }, "answer in Review")];
   }
   if (r.intent === "note") {
+    const who = (p) => p.name + (p.hint ? ` — ${p.hint}` : "");
     const lines = [...(r.facts || []).map((f) => "• " + f.text),
-                   ...(r.edges || []).map((e) => `↔ ${e.a_name} ${e.relation} ${e.b_name}`)];
+                   ...(r.named || []).map((p) => "✎ " + who(p)),
+                   ...(r.edges || []).map((e) => `↔ ${e.a_name} ${e.relation.replace(/_/g, " ")} ${e.b_name}`),
+                   ...(r.known || []).map((p) => "👍 I already have " + who(p))];
     const out = [h("div", { class: "card" }, lines.length ? lines.map((l) => h("div", null, l))
       : "nothing worth saving from that")];
     // A completion may have finished an open loop: offered, closed only by the tap.
