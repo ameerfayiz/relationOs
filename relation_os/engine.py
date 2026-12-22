@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from . import embed, er
 from .db import (ALIAS_STATUSES, CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
+                 SAME_PERSON_REASONS, SAME_PERSON_STATUSES,
                  delete_tenant, move_identities, now, set_push_at,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
@@ -83,6 +84,8 @@ AGENDA_MAX_DAYS = 31
 AGENDA_CAP = 300
 ROUTINE_DAYS = 7               # the history strip a routine shows by default
 ROUTINES_CAP = 100
+RECAP_DAYS = 7                 # "Pip's week"
+RECAP_SHOWN = 5                # new faces and names a recap shows (the rest is counted)
 # What settles one occurrence of a series in the ledger (its reminder is not
 # pushed): it was pushed, the user ticked it off, or a snooze moved it. Only
 # `done` is the user's own word that it happened — the history counts nothing else.
@@ -943,6 +946,69 @@ class Engine:
                     "JOIN note n ON n.id=r.note_id WHERE r.tenant_id=? "
                     "AND r.status='pending' ORDER BY r.id DESC LIMIT ?",
                     (self.tenant_id, max(1, min(int(limit), OPEN_QUESTIONS_CAP))))]
+
+    # ---------------- "are these two the same person?" ------------------------
+    def _ask_same_person(self, a: int, b: int, reason: str, ts: float,
+                         status: str = "open") -> None:
+        """Keep one pair's question — the ONE writer of `same_person`. A pair
+        already asked (or answered "different") is not asked again; a person
+        and themselves is no question, nor is SELF (never merged). The caller
+        owns the transaction."""
+        if a != b and self.self_id not in (a, b):
+            self.con.execute(
+                "INSERT OR IGNORE INTO same_person(tenant_id, entity_a, entity_b, "
+                "reason, status, created_at) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, min(a, b), max(a, b), reason, status, ts))
+
+    def _repoint_same_person(self, dup_id: int, target_id: int) -> None:
+        """A merge: questions about the dup are about the target now, and the
+        one it answers is gone. An index seek per end."""
+        rows = self.con.execute(
+            "SELECT * FROM same_person WHERE tenant_id=? AND entity_a=? "
+            "UNION SELECT * FROM same_person WHERE tenant_id=? AND entity_b=?",
+            (self.tenant_id, dup_id) * 2).fetchall()
+        for r in rows:
+            self.con.execute("DELETE FROM same_person WHERE id=?", (r["id"],))
+            other = r["entity_b"] if r["entity_a"] == dup_id else r["entity_a"]
+            self._ask_same_person(target_id, other, r["reason"], r["created_at"],
+                                  r["status"])
+
+    def same_person_questions(self, limit: int = OPEN_QUESTIONS_CAP
+                              ) -> tuple[list[dict], int]:
+        """The open pairs, oldest first, and how many there are: each side as
+        a candidate chip describes it plus its contact details — what tells
+        two cards apart (invariant 3: answerable without opening the DB)."""
+        def side(eid: int) -> dict:
+            return {**self.describe_entity(eid),
+                    "contacts": [c["value"] for c in self.contacts(eid, 2)]}
+        rows = self.con.execute(
+            "SELECT id, entity_a, entity_b, reason FROM same_person "
+            "WHERE tenant_id=? AND status='open' ORDER BY id LIMIT ?",
+            (self.tenant_id, max(1, min(int(limit), OPEN_QUESTIONS_CAP)))).fetchall()
+        total = self.con.execute(
+            "SELECT count(*) FROM same_person WHERE tenant_id=? AND status='open'",
+            (self.tenant_id,)).fetchone()[0]
+        return [{"id": r["id"], "reason": r["reason"], "a": side(r["entity_a"]),
+                 "b": side(r["entity_b"])} for r in rows], total
+
+    def answer_same_person(self, question_id: int, same: bool) -> dict:
+        """The user's answer: the same person — merge the newer card into the
+        older (`merge_entity`, which keeps every fact and name) — or two
+        people, remembered so the pair is never asked again. LookupError for a
+        question that is not open (answered, merged away, another tenant's)."""
+        row = self.con.execute(
+            "SELECT entity_a, entity_b FROM same_person WHERE id=? AND tenant_id=? "
+            "AND status='open'", (question_id, self.tenant_id)).fetchone()
+        if row is None:
+            raise LookupError(f"no open question: {question_id}")
+        if same:
+            self.merge_entity(row["entity_b"], row["entity_a"])
+        else:
+            self.con.execute("UPDATE same_person SET status='different' WHERE id=?",
+                             (question_id,))
+            self.con.commit()
+        return {"same": same, "entity_id": row["entity_a"],
+                "name": self.describe_entity(row["entity_a"])["name"]}
 
     def record_receipt(self, note_id: int | None, receipt: dict) -> None:
         """Keep the answer of a keyed request whose outcome is not provenance
@@ -2780,6 +2846,7 @@ class Engine:
                   "WHERE entity_id=? AND tenant_id=?", (target_id, dup_id, tid))
         c.execute("DELETE FROM notification_log WHERE entity_id=? AND tenant_id=?",
                   (dup_id, tid))
+        self._repoint_same_person(dup_id, target_id)
         c.execute("DELETE FROM entity WHERE id=? AND tenant_id=?", (dup_id, tid))
         c.commit()
 
@@ -3052,16 +3119,19 @@ class Engine:
         shows it (`routines`) — unless it fell before the routine was told,
         which never happened; the series
         stands, and the answer names its `next` occurrence. `series=True`
-        ends the routine itself — the same status flip as a one-shot."""
+        ends the routine itself — the same status flip as a one-shot, whose
+        `done` is recorded on the day it was ticked off (what `recap` counts)."""
         now = time.time() if now is None else now
         row = self.con.execute(
             "SELECT event_date, event_time, recurrence, is_loop, created_at FROM fact "
             "WHERE id=? AND tenant_id=? AND status='active'",
             (fact_id, self.tenant_id)).fetchone()
         if row is None or not row["recurrence"] or series:
-            self.con.execute(
+            flipped = self.con.execute(
                 "UPDATE fact SET status='resolved' WHERE id=? AND tenant_id=? "
-                "AND status='active'", (fact_id, self.tenant_id))
+                "AND status='active'", (fact_id, self.tenant_id)).rowcount
+            if flipped and row["is_loop"] and not series:   # ended is not done
+                self._settle(fact_id, self.today_date(now).isoformat(), now, "done")
             self.con.commit()
             return {"resolved": fact_id}
         today, rule = self.today_date(now), row["recurrence"]
@@ -3669,6 +3739,67 @@ class Engine:
                     "date": nxt.isoformat(), "label": date_label(nxt.isoformat()),
                     "when": self.day_delta_phrase(nxt.isoformat(), today)}})
         return out
+
+    def recap(self, days: int = RECAP_DAYS, now: float | None = None) -> dict:
+        """The last `days` days, ending today, as the graph kept them —
+        computed on read, no model: what is known in all, what is new (facts,
+        people, names you declared), how often a name had to be asked about
+        against the span before, to-dos ticked off and routine days missed,
+        and who you caught up with. Notes and entities by when they were made
+        (note_created, entity_created), a note's facts and questions by note,
+        the ledger by day, touches on fact_dated: a week of rows, never the
+        graph."""
+        if not 1 <= days <= AGENDA_MAX_DAYS:
+            raise ValueError(f"days must be 1..{AGENDA_MAX_DAYS}")
+        today, tid = self.today_date(now), self.tenant_id
+        first = today - _dt.timedelta(days=days - 1)
+        midnight = lambda d: _dt.datetime.combine(d, _dt.time.min, self._tzinfo()).timestamp()
+        lo, hi = midnight(first), midnight(today + _dt.timedelta(days=1))
+
+        def one(sql: str, *args) -> int:
+            return self.con.execute(sql, args).fetchone()[0]
+
+        def asked(since: float, until: float) -> int:
+            return one("SELECT count(*) FROM note n CROSS JOIN pending_reference r "
+                       "ON r.note_id=n.id WHERE n.tenant_id=? AND n.created_at>=? "
+                       "AND n.created_at<?", tid, since, until)
+        new = [dict(r) for r in self.con.execute(
+            "SELECT id AS entity_id, canonical_name AS name FROM entity "
+            "WHERE tenant_id=? AND created_at>=? AND created_at<? "
+            "AND +kind='person' ORDER BY created_at DESC, id DESC",
+            (tid, lo, hi))]
+        names = [dict(r) for r in self.con.execute(
+            "SELECT a.entity_id, p.canonical_name AS name, a.name AS alias "
+            "FROM note n CROSS JOIN alias a ON a.tenant_id=n.tenant_id "
+            "AND a.source_note_id=n.id JOIN entity p ON p.id=a.entity_id "
+            "WHERE n.tenant_id=? AND n.created_at>=? AND n.created_at<? "
+            "AND a.status='active' AND a.name<>p.canonical_name "
+            "ORDER BY n.id DESC LIMIT ?", (tid, lo, hi, RECAP_SHOWN))]
+        met: dict[int, set[str]] = {}
+        for eid, _, day, _ in self._window_touches(first.isoformat(), today.isoformat()):
+            if eid != self.self_id:
+                met.setdefault(eid, set()).add(day)
+        return {
+            "start": first.isoformat(), "end": today.isoformat(), "days": days,
+            "label": f"{date_label(first.isoformat())} – {date_label(today.isoformat())}",
+            "people": one("SELECT count(*) FROM entity WHERE tenant_id=? "
+                          "AND kind='person'", tid),
+            "facts": one("SELECT count(*) FROM fact WHERE tenant_id=? "
+                         "AND status='active'", tid),
+            "new_facts": one(
+                "SELECT count(*) FROM note n CROSS JOIN fact f ON f.tenant_id=n.tenant_id "
+                "AND f.source_note_id=n.id WHERE n.tenant_id=? AND n.created_at>=? "
+                "AND n.created_at<? AND f.status='active'", tid, lo, hi),
+            "new_people": {"count": len(new), "people": new[:RECAP_SHOWN]},
+            "names": names,
+            "asked": asked(lo, hi),
+            "asked_before": asked(midnight(first - _dt.timedelta(days=days)), lo),
+            "done": one("SELECT count(*) FROM notification_log WHERE tenant_id=? "
+                        "AND sent_date BETWEEN ? AND ? AND reason='done'",
+                        tid, first.isoformat(), today.isoformat()),
+            "missed": sum(c["state"] == "missed" for r in self.routines(days, now)
+                          for c in r["days"]),
+            "catch_ups": {"count": sum(map(len, met.values())), "people": len(met)}}
 
     def _due_dated(self, today: _dt.date, within_days: int) -> list["DueItem"]:
         """Dated facts and loops whose (next) occurrence is in [today,
@@ -4452,13 +4583,17 @@ class Engine:
                 "SELECT fact_id, sent_date AS date, delivered_at AS created_at "
                 "FROM notification_log WHERE tenant_id=? AND reason='done' "
                 "AND fact_id IS NOT NULL ORDER BY fact_id, sent_date"),
+            # Pairs an import asked about; "different" is the user's answer.
+            "same_person": self._dump(
+                "SELECT entity_a, entity_b, reason, status, created_at "
+                "FROM same_person WHERE tenant_id=? ORDER BY id"),
         }
 
     # Wipe order: children before parents. Every one of these tables is
     # tenant-scoped, so a wipe never reaches another tenant's rows.
     _WIPE_ORDER = ("profile_summary", "conversation_turn", "notification_log",
                    "fact_vec",
-                   "pending_reference", "er_log",
+                   "pending_reference", "er_log", "same_person",
                    "media", "gift", "contact", "edge", "fact_participant",
                    "fact", "alias_token", "alias", "note", "entity")
 
@@ -4547,12 +4682,15 @@ class Engine:
     def _join(self, holder: "Engine") -> None:
         """Hand every identity of this (empty) tenant to `holder` and erase
         this one — `delete_account` with the identities kept, through the one
-        wholesale-rewrite path. A timezone the holder never set is carried."""
+        wholesale-rewrite path. A timezone the holder never set is carried, and
+        so is a phone that takes the pushes (`push_app`)."""
         con, tid = self.con, self.tenant_id
 
         def then():
             con.execute("UPDATE tenant SET tz=coalesce(tz, (SELECT tz FROM "
-                        "tenant WHERE id=?)) WHERE id=?", (tid, holder.tenant_id))
+                        "tenant WHERE id=?)), push_app=max(push_app, (SELECT "
+                        "push_app FROM tenant WHERE id=?)) WHERE id=?",
+                        (tid, tid, holder.tenant_id))
             move_identities(con, tid, holder.tenant_id)
             delete_tenant(con, tid)
         self._rewrite_tenant(then)
@@ -4871,6 +5009,13 @@ class Engine:
             self._lease("done", day, fact_id=_ref(facts, d.get("fact_id"), "fact"),
                         now=_stamp(d), delivered=True)
 
+        for q in payload.get("same_person", []):
+            self._ask_same_person(
+                _ref(entities, q.get("entity_a"), "entity"),
+                _ref(entities, q.get("entity_b"), "entity"),
+                _choice(q, "reason", SAME_PERSON_REASONS, "same_person"), _stamp(q),
+                _choice(q, "status", SAME_PERSON_STATUSES, "same_person", "open"))
+
         for m in payload.get("media", []):
             # Metadata only, exactly as exported: blobs live on disk and are not in
             # the dump, so a restored row may point at a file this store lacks.
@@ -4926,7 +5071,8 @@ class Engine:
         "Ma Cls Megna") produces NO review line. Only genuinely ambiguous rows
         remain: a single exact-alias hit merges; a shared identifier under an
         unlike name ("Mom" vs "Amma") or a name-match with no identifier
-        evidence is listed in `needs_review` for a later /merge. A 200-row
+        evidence is listed in `needs_review` — and kept (`same_person`) until
+        the user answers it. A 200-row
         import must never fire 200 confirm chips (invariant 3 is about
         interactive resolution).
 
@@ -5009,8 +5155,9 @@ class Engine:
                 else:
                     pid = corpus.create_entity(name)
                     created.append({"entity_id": pid, "name": name})
+                    reason = "name"
                     if len(holders) == 1:             # shared identifier, unlike name
-                        target = next(iter(holders))
+                        target, reason = next(iter(holders)), "identifier"
                     elif clash is not None:           # same name, other numbers
                         target = clash
                     elif (r.entity_id is not None
@@ -5024,6 +5171,7 @@ class Engine:
                         # Carry describe_entity so the review line is answerable
                         # without opening the DB (invariant 3) — a batch summary
                         # must say WHICH entity it means, never a bare id pair.
+                        self._ask_same_person(target, pid, reason, ts)
                         review.append({"dup_id": pid, "target_id": target,
                                        "name": name, "p": round(r.p, 2),
                                        "target": self.describe_entity(target),

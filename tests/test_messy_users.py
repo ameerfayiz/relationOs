@@ -8019,3 +8019,371 @@ def test_the_offline_classifier_knows_a_denied_name_from_a_note():
         "Raju is not my name", "Bunty is not Rajeev's name",
         "don't call him tonight, he's in surgery", "Arjun is not coming")}
     assert list(kind.values()) == ["correction", "correction", "note", "note"]
+
+
+# ============ the lock screen: the phone takes the pushes, the bot backs it up ==
+# An app on the user's phone wakes itself when the server says (`next_in`) and
+# claims; the bot is offered that user only for a moment nobody claimed. So a
+# push arrives ONCE — on the phone while it lives, in the chat when it does not.
+
+class _Phone:
+    """A phone as Android really runs it: an alarm at the server's moment that
+    may fire late, a background look every 15 minutes, and hours when it is
+    off. What it claims it shows and acks — sometimes it dies in between."""
+
+    def __init__(self, engine, rng, off=()):
+        self.e, self.rng, self.off = engine, rng, off
+        self.alarm = self.periodic = 0.0
+
+    def alive(self, t):
+        return not any(lo <= t < hi for lo, hi in self.off)
+
+    def look(self, t):
+        if not self.alive(t) or t < min(self.alarm, self.periodic):
+            return []
+        due = self.e.claim_due(_LIVING, now=t)
+        self.periodic = t + 900
+        self.alarm = _db.push_at(self.e.con, self.e.tenant_id) + self.rng.choice([0, 0, 0, 60])
+        shown = []
+        for item in due:
+            if self.rng.random() < 0.1:             # killed before showing it
+                continue
+            self.e.ack_notifications(item["ledger_ids"], now=t)
+            shown.append(item)
+        return shown
+
+
+def _push_keys(who, item):
+    if item["reason"] in ("overdue", "suggest"):
+        return [(who, item["reason"], item["entity"], None)]
+    facts = item["briefing"][:1] if item["reason"] in ("reminder", "meeting") \
+        else item["briefing"]
+    return [(who, item["reason"], f["text"], f["event_date"]) for f in facts]
+
+
+def _phones(seed, with_phones):
+    """Four users' messy day and a half, polled by the bot every minute."""
+    rng = random.Random(f"phones:{seed}")
+    con, start, hours = _db.connect(":memory:"), _ts(2027, 5, 3, 0, 1), 36
+    engs, phones = {}, {}
+    for u in range(4):
+        e = make_engine(str(7000 + u), con=con)
+        e.tz_name = rng.choice(_ZONES)
+        _db.set_tenant_tz(con, e.tenant_id, e.tz_name)
+        engs[str(7000 + u)] = e
+        # one never dies, one is gone for good by noon, the rest lose hours
+        off = [(), [(start + 11 * 3600, 1e12)]][u] if u < 2 else [
+            (t := start + rng.uniform(4, 20) * 3600, t + rng.uniform(1, 9) * 3600)]
+        phones[str(7000 + u)] = _Phone(e, random.Random(f"{seed}:{u}"), off)
+        if with_phones:
+            _db.set_push_app(con, e.tenant_id, True)
+    ops = [o for o in _script(seed, 4, start, 1.5) if o[2] not in ("snooze", "done", "tz")]
+    order, i, got = list(engs), 0, []
+    for minute in range(1, hours * 60):
+        t = start + minute * 60
+        while i < len(ops) and ops[i][0] <= t:
+            _apply(engs[order[ops[i][1]]], ops[i][0], ops[i][2], ops[i][3])
+            if with_phones and rng.random() < .5:     # said in the app: it looks at once
+                phones[order[ops[i][1]]].periodic = 0
+            i += 1
+        if with_phones:
+            for s, p in phones.items():
+                got += [(k, t, "phone") for item in p.look(t) for k in _push_keys(s, item)]
+        for s in _db.push_roster(con, "telegram", due_by=t):
+            for item in engs[s].claim_due(_LIVING, now=t):
+                engs[s].ack_notifications(item["ledger_ids"], now=t)
+                got += [(k, t, "bot") for k in _push_keys(s, item)]
+    return got, phones
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_each_push_arrives_once_on_the_phone_or_in_the_chat(seed):
+    alone, _ = _phones(seed, with_phones=False)
+    both, phones = _phones(seed, with_phones=True)
+    keys = [k for k, _, _ in both]
+    timed = lambda pushes: {k: t for k, t, _ in pushes if k[1] in ("reminder", "meeting")}
+    want, have = timed(alone), timed(both)
+    assert want, "the script must set reminders"
+    # nothing lost, and a timed push never waits past the handoff plus the
+    # lease of a phone that died holding it
+    end = max(t for _, t, _ in alone) - 1200
+    assert {k for k, t in want.items() if t < end} <= set(have)
+    late = {k: have[k] - want[k] for k in have if k in want}
+    assert all(d <= _db.APP_HANDOFF_S + 900 for d in late.values()), late
+    # never twice for the same minute of the same thing
+    once = [k for k in keys if k[1] in ("reminder", "meeting")]
+    assert len(once) == len(set(once))
+    # the phone that never dies gets its own; the dead one's go to the chat
+    by = {(k[0], via) for k, _, via in both}
+    assert ("7000", "phone") in by
+    assert all(via == "bot" for k, t, via in both
+               if k[0] == "7001" and not phones["7001"].alive(t))
+
+
+def test_a_phone_that_sleeps_delays_a_reminder_by_minutes_never_loses_it():
+    e = make_engine("7")
+    _db.set_push_app(e.con, e.tenant_id, True)
+    t0 = _ts(2027, 5, 3, 12, 0)
+    _say_at(e, t0, "person: me; loop: call the bank @2027-05-03 15:00")
+    def look(t):
+        for item in e.claim_due(_LIVING, now=t):
+            e.ack_notifications(item["ledger_ids"], now=t)
+    look(t0)                                          # this morning's digest...
+    look(t0 + 700)                                    # ...its lease, then the phone died
+    three = _ts(2027, 5, 3, 15, 0)
+    assert _db.push_at(e.con, e.tenant_id) == three
+    roster = lambda t: _db.push_roster(e.con, "telegram", due_by=t)
+    assert roster(three) == roster(three + _db.APP_HANDOFF_S - 1) == []
+    assert roster(three + _db.APP_HANDOFF_S) == ["7"]
+    # a write whose timing nobody has read yet: somebody must look
+    _say_at(e, t0 + 760, "person: me; loop: post the letter @2027-05-03 13:00")
+    assert roster(t0 + 760) == ["7"]
+    # switched off: the chat's again, to the minute
+    look(t0 + 800), look(t0 + 1500)
+    _db.set_push_app(e.con, e.tenant_id, False)
+    assert roster(_ts(2027, 5, 3, 13, 0)) == ["7"]
+
+
+def test_the_app_is_told_when_to_look_again_not_what_time_it_is(tmp_path):
+    c = _client(tmp_path)
+    assert c.put("/v1/notifications/app", json={"on": True}, headers=_H7).json() == {"on": True}
+    first = c.post("/v1/due-briefings/claim", headers=_H7).json()
+    assert first["due"] == [] and 0 < first["next_in"] <= 86400
+    soon = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=20)
+    c.post("/v1/tenant/tz", json={"tz": "UTC"}, headers=_H7)
+    c.post("/v1/notes", headers=_H7, json={
+        "text": f"person: me; loop: call the bank @{soon.date()} {soon:%H:%M}"})
+    due = c.post("/v1/due-briefings/claim", headers=_H7).json()
+    c.post("/v1/notifications/ack", headers=_H7,
+           json={"ids": [i for d in due["due"] for i in d["ledger_ids"]]})
+    assert c.post("/v1/due-briefings/claim", headers=_H7).json()["next_in"] <= 1200
+    assert c.put("/v1/notifications/app", json={"on": "sure"}, headers=_H7).status_code in (
+        200, 422)
+    assert c.put("/v1/notifications/app", json={}, headers=_H7).status_code == 422
+
+
+def test_linking_keeps_the_phone_as_the_place_pushes_arrive(tmp_path, monkeypatch):
+    c, _ = _app(tmp_path, monkeypatch)
+    ravi = _Chat(tmp_path, monkeypatch, c=c)
+    ravi.say("person: Arjun; int: chess")
+    app = _sign_in(c)
+    c.put("/v1/notifications/app", json={"on": True}, headers=_as(app))
+    code = c.post("/v1/auth/link", headers=_as(app)).json()["code"]
+    r = c.post("/v1/auth/link/confirm", json={"code": code, "confirm": True},
+               headers={"X-User-Id": f"telegram:{ravi.uid}"})
+    assert r.status_code == 200, r.text
+    con = c.app.state.make_engine(f"telegram:{ravi.uid}").con
+    assert [r[0] for r in con.execute("SELECT push_app FROM tenant t JOIN tenant_identity i "
+                                      "ON i.tenant_id=t.id WHERE i.provider='telegram'")] == [1]
+
+
+# ============ the contact hoarder's leftovers: "same person?" ==================
+
+def _csv(c, rows, headers=_H7):
+    body = "Name,Phone\n" + "\n".join(f"{n},{p}" for n, p in rows) + "\n"
+    r = c.post("/v1/import/contacts", headers=headers,
+               files={"file": ("people.csv", body)})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _pairs(c, headers=_H7):
+    page = c.get("/v1/same-person", headers=headers).json()
+    assert page["total"] == len(page["questions"])
+    return page["questions"]
+
+
+def test_what_an_import_could_not_decide_waits_for_an_answer(tmp_path):
+    c = _client(tmp_path)
+    _csv(c, [("Mom", "+91 90000 11111"), ("Arjun Rao", "+91 90000 22222")])
+    out = _csv(c, [("Amma", "+91 90000 11111"), ("Arjun Rao", "+91 90000 33333"),
+                   ("Zed", "+91 90000 44444")])
+    assert len(out["needs_review"]) == 2
+    qs = _pairs(c)
+    assert [(q["a"]["name"], q["b"]["name"], q["reason"]) for q in qs] == [
+        ("Mom", "Amma", "identifier"), ("Arjun Rao", "Arjun Rao", "name")]
+    assert qs[1]["a"]["contacts"] != qs[1]["b"]["contacts"]    # what tells them apart
+    # yes: the newer card folds into the older; its name and number stay
+    done = c.post(f"/v1/same-person/{qs[0]['id']}", json={"same": True}, headers=_H7).json()
+    assert done == {"same": True, "entity_id": qs[0]["a"]["id"], "name": "Mom"}
+    hit = c.get("/v1/entities", params={"q": "amma"}, headers=_H7).json()["entities"]
+    assert [e["canonical_name"] for e in hit] == ["Mom"]
+    # no: two people, and never asked again
+    assert c.post(f"/v1/same-person/{qs[1]['id']}", json={"same": False},
+                  headers=_H7).json()["same"] is False
+    assert _pairs(c) == []
+    # a second tap, a wrong id, someone else's question, junk
+    for qid in (qs[0]["id"], qs[1]["id"], 999):
+        assert c.post(f"/v1/same-person/{qid}", json={"same": True},
+                      headers=_H7).status_code == 404
+    assert c.post("/v1/same-person/1", json={}, headers=_H7).status_code == 422
+    assert _pairs(c, {"X-User-Id": "telegram:8"}) == []
+
+
+def test_another_users_question_is_not_yours_to_answer(tmp_path):
+    c = _client(tmp_path)
+    _csv(c, [("Mom", "+91 90000 11111")])
+    _csv(c, [("Amma", "+91 90000 11111")])
+    q = _pairs(c)[0]
+    assert c.post(f"/v1/same-person/{q['id']}", json={"same": True},
+                  headers={"X-User-Id": "telegram:8"}).status_code == 404
+    assert len(_pairs(c)) == 1
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_random_answers_and_merges_leave_no_question_about_nobody(seed):
+    """A hoarder's three phones imported in a row, then merges from anywhere —
+    the review screen, /merge in the chat — in any order: every open question
+    is about two living people, each pair asked once, "different" stays
+    answered, and it all survives a restore."""
+    rng = random.Random(f"same:{seed}")
+    e = make_engine()
+    names = ["Arjun Rao", "Meera", "Mom", "Amma", "Sahal", "Ins Ravi"]
+    for f in range(3):
+        e.import_contacts([{"name": rng.choice(names), "contacts": [
+            {"channel": "phone", "value": f"+91 90000 000{rng.randint(10, 16)}"}]}
+            for _ in range(10)], source=f"phone{f}.csv")
+    different = set()
+    for _ in range(25):
+        people = [r[0] for r in e.con.execute(
+            "SELECT id FROM entity WHERE tenant_id=? AND kind='person'", (e.tenant_id,))]
+        qs, total = e.same_person_questions()
+        assert len({(q["a"]["id"], q["b"]["id"]) for q in qs}) == len(qs)
+        assert {i for q in qs for i in (q["a"]["id"], q["b"]["id"])} <= set(people)
+        if qs and rng.random() < .7:
+            q = rng.choice(qs)
+            same = rng.random() < .5
+            e.answer_same_person(q["id"], same)
+            pair = (q["a"]["id"], q["b"]["id"])
+            different = {p for p in different if not (same and pair[1] in p)}
+            if not same:
+                different.add(pair)
+        elif len(people) > 2:
+            dup, target = rng.sample(people, 2)
+            e.merge_entity(dup, target)
+            different = {p for p in different if dup not in p}
+        still = {(q["a"]["id"], q["b"]["id"]) for q in e.same_person_questions()[0]}
+        assert not still & different
+    before = [(q["a"]["name"], q["b"]["name"], q["reason"])
+              for q in e.same_person_questions()[0]]
+    dump = e.export()
+    e.import_graph(e.prepare_import(dump))
+    assert [(q["a"]["name"], q["b"]["name"], q["reason"])
+            for q in e.same_person_questions()[0]] == before
+    assert e.con.execute("PRAGMA foreign_key_check").fetchall() == []
+    e.clear()
+    assert e.same_person_questions() == ([], 0)
+
+
+def test_a_dump_with_a_made_up_answer_is_refused():
+    e = make_engine()
+    e.import_contacts([{"name": n, "contacts": [{"channel": "phone", "value": "+91 90000 11111"}]}
+                       for n in ("Mom", "Amma")])
+    for field, bad in (("status", "merged?"), ("reason", "vibes"), ("entity_b", 999)):
+        dump = e.export()
+        dump["same_person"][0][field] = bad
+        with pytest.raises(ValueError):
+            e.import_graph(e.prepare_import(dump))
+        assert len(e.same_person_questions()[0]) == 1        # nothing was touched
+
+
+def test_your_own_number_in_the_contacts_never_offers_to_merge_you():
+    e = make_engine()
+    e.ingest("person: me; contact: phone +91 90000 11111")
+    e.import_contacts([{"name": "Office desk", "contacts": [
+        {"channel": "phone", "value": "+91 90000 11111"}]}])
+    assert e.same_person_questions() == ([], 0)
+
+
+# ============ Pip's week: what the last seven days left behind =================
+
+def test_a_busy_week_is_counted_as_it_happened():
+    e = make_engine()
+    now = _ts(2027, 5, 9, 20)                        # Sunday evening
+    day = lambda d, h=12: _ts(2027, 5, d, h)
+    _say_at(e, day(1), "person: Oldie; int: golf")                     # before the week
+    _say_at(e, day(3, 0), "person: Arjun; alias: AJ; int: chess; call:")
+    _say_at(e, day(4), "person: Meera; int: tea; met: lunch")
+    _say_at(e, day(5), "person: Meera; call:")
+    _say_at(e, day(5), "person: Arjun; loop: return his tripod")
+    _say_at(e, day(5), "person: me; loop: take meds @2027-05-05 08:00 !daily")
+    loops = {r["text"]: r["id"] for r in e.con.execute("SELECT id, text FROM fact WHERE is_loop=1")}
+    e.resolve_loop(loops["return his tripod"], now=day(6))
+    e.resolve_loop(loops["return his tripod"], now=day(6))             # a double tap
+    e.resolve_loop(loops["take meds"], now=day(7, 9))
+    # a person is made when their note is saved, on the real clock; these notes
+    # were said on days of our own choosing
+    for name, d in (("Oldie", 1), ("Arjun", 3), ("Meera", 4)):
+        e.con.execute("UPDATE entity SET created_at=? WHERE canonical_name=?", (day(d), name))
+    r = e.recap(now=now)
+    assert (r["start"], r["end"], r["label"]) == (
+        "2027-05-03", "2027-05-09", "Mon 3 May – Sun 9 May")
+    assert r["people"] == 3
+    assert [p["name"] for p in r["new_people"]["people"]] == ["Meera", "Arjun"]
+    assert r["names"] == [{"entity_id": _pid(e, "Arjun"), "name": "Arjun", "alias": "AJ"}]
+    assert r["catch_ups"] == {"count": 3, "people": 2}
+    assert r["done"] == 2
+    # told on the 5th after 8: due 6, 7, 8, 9 — one ticked, three went by... the
+    # 9th is still today
+    assert r["missed"] == 2
+    assert r["asked"] == r["asked_before"] == 0
+    # the week before knew only Oldie
+    quiet = e.recap(now=_ts(2027, 5, 2, 20))
+    assert quiet["new_people"]["count"] == 1 and quiet["new_facts"] == 1
+
+
+def test_a_routine_that_was_ended_is_not_a_thing_done():
+    e = make_engine()
+    t = _ts(2027, 5, 5)
+    _say_at(e, t, "person: me; loop: take meds @2027-05-05 08:00 !daily")
+    fid = e.con.execute("SELECT id FROM fact WHERE is_loop=1").fetchone()[0]
+    e.resolve_loop(fid, series=True, now=t)
+    assert e.recap(now=t)["done"] == 0
+
+
+def test_a_question_asked_this_week_counts_once_and_only_this_week():
+    e = make_engine()
+    t = _ts(2027, 5, 9)
+    for who in ("Arjun Rao", "Arjun Menon"):
+        _say_at(e, t - 9 * 86400, f"person: {who}; int: chess")
+    _say_at(e, t - 8 * 86400, "person: Arjun; int: golf")
+    _say_at(e, t - 86400, "person: Arjun; int: tea")
+    r = e.recap(now=t)
+    assert (r["asked"], r["asked_before"]) == (1, 1)
+
+
+def test_the_recap_reads_the_week_never_the_graph(tmp_path):
+    e = make_engine()
+    e.ingest("person: Arjun; alias: AJ; int: chess; call:")
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    e.recap()
+    e.con.set_trace_callback(None)
+    plans = {s: " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + s))
+             for s in traced if s.lstrip().startswith("SELECT")}
+    assert not [(s, p) for s, p in plans.items() if "SCAN" in p.replace("SCAN (", "")], plans
+    text = " ".join(plans.values())
+    assert "note_created" in text and "entity_created" in text and "fact_source_note" in text
+    c = _client(tmp_path)
+    assert c.get("/v1/recap", headers=_H7).json()["new_facts"] == 0
+    for bad in (0, 32, "x"):
+        assert c.get("/v1/recap", params={"days": bad}, headers=_H7).status_code == 422
+
+
+def test_a_v17_file_gains_the_questions_and_keeps_its_people(tmp_path):
+    from relation_os import db
+    path = tmp_path / "old.db"
+    con = db._open(str(path))
+    for m in db.MIGRATIONS[:17]:
+        db._apply_step(con, m)
+    con.execute("INSERT INTO tenant(id, created_at) VALUES(1, 0)")
+    con.execute("INSERT INTO entity(id, tenant_id, canonical_name, kind, created_at) "
+                "VALUES(5, 1, 'Mom', 'person', 0)")
+    con.commit()
+    con.close()
+    up = db.upgrade_file(str(path))
+    assert (up.from_version, up.to_version) == (17, db.SCHEMA_VERSION)
+    con = db.connect(str(path))
+    assert con.execute("SELECT push_app FROM tenant").fetchone()[0] == 0
+    assert con.execute("SELECT canonical_name FROM entity").fetchone()[0] == "Mom"
+    assert con.execute("SELECT count(*) FROM same_person").fetchone()[0] == 0

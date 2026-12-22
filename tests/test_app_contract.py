@@ -144,6 +144,22 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
     moved = call("POST", "/correct", {
         "text": f"person: Arjun Rao; hea: knee surgery @{later}"}, keyed=True)
     out["fact_history"] = call("GET", f"/facts/{moved['facts'][0]['id']}")
+    # An import that cannot decide: one shared number under two unlike names,
+    # and a second "Meera" with a number of her own.
+    call("POST", "/message", {"text": "person: Mom; alias: Mummy; contact: phone +91 90000 11111; "
+                                      "person: Meera; contact: phone +91 90000 22222"},
+         keyed=True)
+    r = c.post("/v1/import/contacts", headers=h, files={"file": (
+        "people.csv", "Name,Phone\nAmma,+91 90000 11111\nMeera,+91 90000 33333\n")})
+    out["import_contacts"] = r.json()
+    out["same_person"] = call("GET", "/same-person")
+    out["same_person_answer"] = call(
+        "POST", f"/same-person/{out['same_person']['questions'][0]['id']}", {"same": True})
+    out["recap"] = call("GET", "/recap")
+    out["push_app"] = call("PUT", "/notifications/app", {"on": True})
+    out["claim"] = call("POST", "/due-briefings/claim")
+    out["ack"] = call("POST", "/notifications/ack",
+                      {"ids": [i for d in out["claim"]["due"] for i in d["ledger_ids"]]})
     out["auth_sessions"] = call("GET", "/auth/sessions")
     out["auth_link"] = call("POST", "/auth/link")
     return out
@@ -238,7 +254,16 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert len(live["graph_far"]["path"]) == 2      # you -> Meera -> Zoho
     assert live["todos"]["total"] == len(live["todos"]["facts"]) > 0
     assert any(i["recurrence"] == "yearly" for i in live["agenda_month"]["items"])
+    assert {q["reason"] for q in live["same_person"]["questions"]} == {"identifier", "name"}
+    assert live["claim"]["due"] and live["claim"]["next_in"] > 0
+    assert live["recap"]["names"] and live["recap"]["new_people"]["people"] and live["recap"]["done"] >= 1
     assert live["circles"]["entities"] and len(live["fact_history"]["sources"]) == 2
+
+
+def test_the_phone_confirms_a_wipe_in_the_servers_own_words():
+    from relation_os.server import CLEAR_CONFIRM
+    api = FIXTURES.parent.parent / "lib" / "core" / "api" / "relation_api.dart"
+    assert f"clearConfirm = '{CLEAR_CONFIRM}'" in api.read_text()
 
 
 def _placeholders(value):

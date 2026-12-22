@@ -67,6 +67,11 @@ Endpoints (all under /v1):
   GET  /routines[?days=7]                        -> each repeating to-do, day by day: done/missed
   POST /due-briefings/claim                      -> what to push now, leased
                                                      (incl. a meeting 30 min before it starts)
+                                                     + next_in: seconds until the next look
+  PUT  /notifications/app        {"on": bool}    -> this user's phone takes their pushes first
+  GET  /same-person[?limit=]                     -> pairs an import could not decide
+  POST /same-person/{id}         {"same": bool}  -> merge them, or remember they are two
+  GET  /recap[?days=7]                           -> the week as the graph kept it
   POST /notifications/ack        {"ids": [...]}  -> those pushes were delivered
   POST /circles/tag      {"members": [...], "circle": "college"} -> a circle (member_of edges)
   POST /import/contacts  (multipart .csv/.vcf)  -> ADDS people
@@ -122,7 +127,7 @@ from . import sessions as sessions_mod
 from .sessions import Session, SessionStore, clean_device
 from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
-from .engine import (AGENDA_MAX_DAYS, AccountConflict, ROUTINE_DAYS, ClientRequest, Engine,
+from .engine import (AGENDA_MAX_DAYS, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key)
 from .extract import KINDS, ExtractionError, date_label, tag_transcript
 from .llm import ProviderError
@@ -204,6 +209,14 @@ class TagIn(BaseModel):
 
 class QuietIn(BaseModel):
     days: SqlInt = 7
+
+
+class AppPushIn(BaseModel):
+    on: bool
+
+
+class SamePersonIn(BaseModel):
+    same: bool
 
 
 class AckIn(BaseModel):
@@ -989,6 +1002,30 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 raise HTTPException(404, str(exc)) from exc
         return {"merged": body.dup_id, "into": body.target_id}
 
+    @api.get("/same-person")
+    def same_person(
+            limit: Annotated[int, Query(ge=1, le=50)] = 20,
+            caller: db.Identity = CALLER,
+    ):
+        """Every pair an import could not decide, oldest first, each side
+        described (`Engine.same_person_questions`); `reason` = `identifier`
+        (they share a number or an email) or `name`."""
+        with lock:
+            questions, total = _require_tenant(caller).same_person_questions(limit)
+        return {"questions": questions, "total": total}
+
+    @api.post("/same-person/{question_id}")
+    def answer_same_person(
+            question_id: SqlInt, body: SamePersonIn,
+            caller: db.Identity = CALLER,
+    ):
+        with lock:
+            eng = _require_tenant(caller)
+            try:
+                return eng.answer_same_person(question_id, body.same)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+
     @api.post("/split/{fact_id}")
     def split(
             fact_id: SqlInt,
@@ -1615,6 +1652,16 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(caller)
             return {"routines": eng.routines(days)}
 
+    @api.get("/recap")
+    def recap(
+            days: Annotated[int, Query(ge=1, le=AGENDA_MAX_DAYS)] = RECAP_DAYS,
+            caller: db.Identity = CALLER,
+    ):
+        """The last `days` days, ending today: what is new, what was asked,
+        done and missed, who you caught up with (`Engine.recap`). A pure read."""
+        with lock:
+            return _require_tenant(caller).recap(days)
+
     @api.post("/due-briefings/claim")
     def claim_due_briefings(
             caller: db.Identity = CALLER,
@@ -1628,13 +1675,31 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         provider delays this one answer, never another tenant."""
         with lock:
             eng = _require_tenant(caller)
-            due = eng.claim_due(policy, cfg.briefing.within_days)
+            now = time.time()
+            due = eng.claim_due(policy, cfg.briefing.within_days, now)
+            # A delta, not a moment: the client's clock may be wrong, and a
+            # client wakes itself by it instead of polling (invariant 11).
+            next_in = max(0, math.ceil(db.push_at(con, eng.tenant_id) - now))
         if opener is not None:
             for item in due:
                 line = opener(item)
                 if line:
                     item["opener"] = line
-        return {"due": due}
+        return {"due": due, "next_in": next_in}
+
+    @api.put("/notifications/app")
+    def app_takes_pushes(
+            body: AppPushIn,
+            caller: db.Identity = CALLER,
+    ):
+        """An app on this user's phone takes their pushes: it claims by itself
+        when `next_in` runs out, and the push roster offers the user to another
+        client (the bot) only when a moment has gone unclaimed for
+        `db.APP_HANDOFF_S` — each push once, never lost to a dead phone."""
+        with lock:
+            eng = _require_tenant(caller)
+            db.set_push_app(con, eng.tenant_id, body.on)
+        return {"on": body.on}
 
     @api.post("/notifications/ack")
     def ack_notifications(
