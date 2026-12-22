@@ -1,0 +1,117 @@
+{
+  "routines": [
+    {
+      "days": [
+        {
+          "date": "2026-12-15",
+          "label": "Tue 15 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-16",
+          "label": "Wed 16 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-17",
+          "label": "Thu 17 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-18",
+          "label": "Fri 18 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-19",
+          "label": "Sat 19 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-20",
+          "label": "Sun 20 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-21",
+          "label": "Mon 21 Dec",
+          "state": null
+        }
+      ],
+      "done": 0,
+      "due": 0,
+      "entity": "me",
+      "entity_id": 0,
+      "fact_id": 6,
+      "last": null,
+      "next": {
+        "date": "2026-12-23",
+        "label": "Wed 23 Dec",
+        "when": "in 2d"
+      },
+      "recurrence": "monthly",
+      "repeat": "monthly on the 23rd",
+      "text": "pay rent",
+      "time": "09:00"
+    },
+    {
+      "days": [
+        {
+          "date": "2026-12-15",
+          "label": "Tue 15 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-16",
+          "label": "Wed 16 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-17",
+          "label": "Thu 17 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-18",
+          "label": "Fri 18 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-19",
+          "label": "Sat 19 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-20",
+          "label": "Sun 20 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-21",
+          "label": "Mon 21 Dec",
+          "state": "open"
+        }
+      ],
+      "done": 0,
+      "due": 1,
+      "entity": "me",
+      "entity_id": 0,
+      "fact_id": 7,
+      "last": {
+        "date": "2026-12-21",
+        "done": false,
+        "label": "Mon 21 Dec",
+        "when": "today"
+      },
+      "next": {
+        "date": "2026-12-22",
+        "label": "Tue 22 Dec",
+        "when": "tomorrow"
+      },
+      "recurrence": "daily",
+      "repeat": "daily",
+      "text": "take BP meds",
+      "time": "23:59"
+    }
+  ]
+}

@@ -6281,7 +6281,10 @@ def test_ravi_dumps_his_life_into_the_chat(tmp_path, monkeypatch):
         "✅ water the plants"]                           # today's only
     assert u.tap("plants").startswith("✅ done — next")
     routines = u.say("/routines")
-    assert "done 1 of 1" in routines and not u.buttons()
+    assert "done 1 of 1" in routines
+    # before its minute, today's vitamins are still open; the plants are done
+    assert [b["text"] for b in u.buttons()] == (
+        [] if late else ["✅ take vitamins — today"])
 
     # finishing the gift in passing: offered, closed only by the tap
     r = u.say("bought Priya's gift finally", {

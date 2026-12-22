@@ -1,0 +1,106 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../features/ask/ask_screen.dart';
+import '../features/people/people_screen.dart';
+import '../features/talk/conversation.dart';
+import '../features/today/today_screen.dart';
+import '../features/you/you_screen.dart';
+import '../ui/theme.dart';
+import 'services.dart';
+
+/// The four tabs and Pip's talk button in the middle. Coming back to the
+/// app sends what the outbox holds and refreshes every screen (the bot may
+/// have written meanwhile).
+class Shell extends StatefulWidget {
+  const Shell({super.key});
+
+  @override
+  State<Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<Shell> with WidgetsBindingObserver {
+  int _tab = 0;
+
+  static const _tabs = [TodayScreen(), PeopleScreen(), AskScreen(), YouScreen()];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) return;
+    final services = Services.of(context);
+    unawaited(services.outbox.drain());
+    services.changes.bump();
+  }
+
+  void _talk() => Navigator.of(context).push(MaterialPageRoute<void>(
+        fullscreenDialog: true,
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: const Text('New note')),
+          body: const Conversation(voiceFirst: true, hint: 'Or type it…'),
+        ),
+      ));
+
+  @override
+  Widget build(BuildContext context) {
+    Widget item(int index, IconData icon, String label) => Expanded(
+          child: InkResponse(
+            onTap: () => setState(() => _tab = index),
+            child: Semantics(
+              selected: _tab == index,
+              button: true,
+              label: label,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Icon(icon, color: _tab == index ? Palette.purple.ink : Palette.muted),
+                Text(label, style: Txt.small.copyWith(
+                    fontSize: 12,
+                    color: _tab == index ? Palette.purple.ink : Palette.muted)),
+              ]),
+            ),
+          ),
+        );
+    return Scaffold(
+      body: SafeArea(bottom: false, child: IndexedStack(index: _tab, children: _tabs)),
+      bottomNavigationBar: SafeArea(
+        child: Container(
+          height: 84,
+          color: Palette.surface,
+          child: Row(children: [
+            item(0, Icons.wb_sunny_rounded, 'Today'),
+            item(1, Icons.people_alt_rounded, 'People'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: SizedBox.square(
+                dimension: 64,
+                child: FloatingActionButton(
+                  heroTag: 'talk',
+                  tooltip: 'Talk to Pip',
+                  elevation: 2,
+                  backgroundColor: Palette.accent,
+                  foregroundColor: Palette.ink,
+                  shape: const CircleBorder(),
+                  onPressed: _talk,
+                  child: const Icon(Icons.mic_rounded, size: 30),
+                ),
+              ),
+            ),
+            item(2, Icons.chat_rounded, 'Ask'),
+            item(3, Icons.face_rounded, 'You'),
+          ]),
+        ),
+      ),
+    );
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "providers": [
+    "google"
+  ],
+  "sessions": [
+    {
+      "active": "just now",
+      "created_at": 1797868614.065167,
+      "current": true,
+      "device": "Pixel 8",
+      "id": 1,
+      "last_active_at": 1797868614.065167,
+      "provider": "google"
+    }
+  ]
+}

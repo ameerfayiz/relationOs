@@ -1,0 +1,83 @@
+{
+  "briefing": [
+    7,
+    5,
+    6
+  ],
+  "contacts": [],
+  "entity_id": 0,
+  "every_days": null,
+  "facts": [
+    {
+      "category": "evt",
+      "entity": "me",
+      "event_date": "2026-12-21",
+      "event_time": "23:59",
+      "fact_id": 7,
+      "is_loop": true,
+      "text": "take BP meds"
+    },
+    {
+      "category": "evt",
+      "entity": "me",
+      "event_date": "2026-12-23",
+      "event_time": "09:00",
+      "fact_id": 6,
+      "is_loop": true,
+      "text": "pay rent"
+    },
+    {
+      "category": "evt",
+      "entity": "me",
+      "event_date": "2026-12-21",
+      "event_time": "15:51",
+      "fact_id": 5,
+      "is_loop": true,
+      "text": "call the plumber"
+    }
+  ],
+  "gifts": [],
+  "kind": "self",
+  "last_touch": null,
+  "name": "me",
+  "next_before": null,
+  "profile": {
+    "about": [],
+    "pattern": {
+      "channels": {
+        "call": 1
+      },
+      "days": 90,
+      "people": 1,
+      "top": [
+        {
+          "days": 1,
+          "entity_id": 2,
+          "name": "Meera"
+        }
+      ],
+      "touches": 1
+    },
+    "relationships": [
+      {
+        "direction": "out",
+        "entity_id": 1,
+        "kind": "person",
+        "name": "Arjun Rao",
+        "relation": "friend"
+      }
+    ],
+    "slipping": [
+      {
+        "circle": null,
+        "days": 60,
+        "entity_id": 2,
+        "every_days": 30,
+        "name": "Meera",
+        "phrase": "monthly"
+      }
+    ]
+  },
+  "rhythm": null,
+  "touchable": false
+}

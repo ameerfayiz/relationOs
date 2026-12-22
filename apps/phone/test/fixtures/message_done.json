@@ -1,0 +1,34 @@
+{
+  "aliases": [],
+  "contacts": [],
+  "edges": [],
+  "facts": [
+    {
+      "canonical_name": "Arjun Rao",
+      "category": "evt",
+      "event_date": null,
+      "event_time": null,
+      "id": 9,
+      "interaction": null,
+      "is_loop": 0,
+      "text": "returned his tripod"
+    }
+  ],
+  "gifts": [],
+  "intent": "note",
+  "loop_offers": [
+    {
+      "canonical_name": "Arjun Rao",
+      "event_date": null,
+      "event_time": null,
+      "fact_id": 3,
+      "recurrence": null,
+      "text": "return his tripod"
+    }
+  ],
+  "note_id": 8,
+  "pending_confirms": [],
+  "pending_references": [],
+  "replayed": false,
+  "revises_note_id": null
+}

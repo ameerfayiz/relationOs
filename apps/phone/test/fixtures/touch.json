@@ -1,0 +1,25 @@
+{
+  "aliases": [],
+  "contacts": [],
+  "edges": [],
+  "every_days": null,
+  "facts": [
+    {
+      "canonical_name": "Arjun Rao",
+      "category": "evt",
+      "event_date": "2026-12-21",
+      "event_time": null,
+      "id": 10,
+      "interaction": "call",
+      "is_loop": 0,
+      "text": "called"
+    }
+  ],
+  "gifts": [],
+  "loop_offers": [],
+  "note_id": 9,
+  "pending_confirms": [],
+  "pending_references": [],
+  "replayed": false,
+  "revises_note_id": null
+}
