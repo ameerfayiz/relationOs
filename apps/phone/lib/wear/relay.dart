@@ -197,7 +197,10 @@ class WearRelay {
       return reply(
         'done',
         message: c.hint ?? 'Fixed!',
-        lines: [for (final f in c.facts) '${f.name} · ${f.text}'],
+        lines: [
+          if (c.removedNames.isNotEmpty) 'Removed: ${c.removedNames.join(', ')}',
+          for (final f in c.facts) '${f.name} · ${f.text}',
+        ],
       );
     }
     return _note(m.note, reply);

@@ -561,7 +561,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         goes to `POST /loops/{id}/resolve`.
         """
         nid = result["note_id"]
-        writeset = eng.note_writeset(nid, result.get("applied_aliases", []))
+        writeset = eng.note_writeset(nid)
         confirms = [                           # describe_entity reads the DB
             {"mention": p.mention, "entity_id": p.entity_id,
              "p": round(p.p, 2), "dup_id": p.dup_id,
@@ -840,6 +840,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 # wrong-person correction: facts MOVED (split_fact summary),
                 # none died. hint = understood but not safely applicable.
                 "reattributed": r.reattributed,
+                # names taken back, each with what they are called now
+                "retired_names": r.retired_names,
                 "hint": r.hint,
             }
             eng.record_receipt(r.note_id, answer)

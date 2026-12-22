@@ -153,9 +153,8 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
         (pid, eng.tenant_id)).fetchone()
     if p is None:
         return f"(unknown person id: {pid})"
-    aliases = ",".join(r["name"] for r in con.execute(
-        "SELECT name FROM alias WHERE tenant_id=? AND entity_id=? AND name<>?",
-        (eng.tenant_id, pid, p["canonical_name"])))
+    aliases = ",".join(n for n in eng.alias_names(pid)
+                       if n != p["canonical_name"])
     # Last touch: the channel and a precomputed distance (invariant 11), so
     # "when did I last see Arjun?" is copied from the line, never subtracted.
     touch = eng.last_touch([pid]).get(pid)

@@ -453,9 +453,20 @@ function result(r) {
         }) }, "✅ done")));
     return out;
   }
-  if (r.intent === "correction") return [h("p", null, "✓ corrected")];
+  if (r.intent === "correction") return correction(r);
   if (r.intent === "photo") return [h("p", null, "Send photos in the chat.")];
   return [h("p", null, r.reply || "👋")];
+}
+
+// What a correction took back, and what replaced it.
+function correction(c) {
+  const removed = (c.retired_names || []).map((n) => n.name);
+  const lines = [
+    ...(c.retracted_facts || []).map((f) => "🚫 " + f.text),
+    ...(removed.length ? ["🚫 Removed: " + removed.join(", ")] : []),
+    ...(c.facts || []).map((f) => "✓ " + f.text)];
+  return [h("p", null, c.hint || (lines.length ? "✓ corrected" : "I couldn't tell what to fix.")),
+    ...(lines.length ? [h("div", { class: "card" }, lines.map((l) => h("div", null, l)))] : [])];
 }
 
 const VIEWS = { today, week, routines, people: peopleView, person, review, note, you };

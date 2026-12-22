@@ -181,6 +181,10 @@ extension type const NoteResult(Json raw) {
 extension type const CorrectionResult(Json raw) {
   List<SavedFact> get facts => [for (final f in _list(raw, 'facts')) SavedFact(f)];
   List<Json> get retractedFacts => _list(raw, 'retracted_facts');
+
+  /// Names this correction took back; none from a server before v17's names.
+  List<String> get removedNames =>
+      [for (final n in _list(raw, 'retired_names')) _str(n, 'name')];
   List<Json> get pendingRetractions => _list(raw, 'pending_retractions');
   Json? get reattributed => _obj(raw, 'reattributed');
   String? get hint => _strOr(raw, 'hint');

@@ -68,7 +68,7 @@ def test_b6_note_writeset_reports_the_gift():
     _mock_llm(ex, _SCARF)
     eng = make_engine(extractor=ex)
     res = eng.defer_or_ingest("Got disha a silk scarf for the birthday")
-    ws = eng.note_writeset(res["note_id"], res.get("applied_aliases", []))
+    ws = eng.note_writeset(res["note_id"])
     assert any("silk scarf" in g["item"] for g in ws["gifts"]), \
         "the saved gift must be in the write set, not invisible"
     assert any("Disha" == g["canonical_name"] for g in ws["gifts"])
@@ -137,7 +137,7 @@ def test_edge_and_contact_receipt_from_provenance():
     eng = make_engine()      # RuleExtractor / grammar mode
     res = eng.defer_or_ingest(
         "person: Rashid; edge: Rashid flatmate user; contact: phone 98765")
-    ws = eng.note_writeset(res["note_id"], res.get("applied_aliases", []))
+    ws = eng.note_writeset(res["note_id"])
     assert any(e["relation"] == "flatmate" for e in ws["edges"])
     assert any(c["value"] == "98765" for c in ws["contacts"])
 
@@ -156,7 +156,7 @@ def test_declared_alias_receipt_and_promotion_is_not_echoed():
                              aliases={"Sahal": ["shootu"]}),
     }))
     res = eng.defer_or_ingest("everyone calls the photographer sahal 'shootu'")
-    ws = eng.note_writeset(res["note_id"], res.get("applied_aliases", []))
+    ws = eng.note_writeset(res["note_id"])
     assert any(a["alias"] == "shootu" and a["canonical_name"] == "Sahal"
                for a in ws["aliases"])
     ack = _bot()._render_note({"note_id": res["note_id"], "pending_confirms": [],

@@ -176,7 +176,8 @@ def test_llm_corrector_grounds_targets_and_falls_back():
         def detect_people(self, q):
             return [(1, "Arjun")]
 
-        def context(self, q, people, window=None, nearest=None):
+        def context(self, q, people, window=None, nearest=None,
+                    own_nearest=None):
             return "F1 P1 260714 wrk works at Infosys"
 
     e = eng()

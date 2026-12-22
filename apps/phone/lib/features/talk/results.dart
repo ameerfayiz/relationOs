@@ -284,7 +284,7 @@ class CorrectionView extends StatelessWidget {
     final title = moved != null
         ? 'Got it — moved ${moved['moved_facts']} fact(s) to '
             '${moved['target_existed'] == true ? '' : 'a new '}${moved['name']}.'
-        : r.retractedFacts.isEmpty && r.facts.isEmpty
+        : r.retractedFacts.isEmpty && r.facts.isEmpty && r.removedNames.isEmpty
             ? (r.hint ?? "I couldn't tell what to fix — say it another way?")
             : 'Fixed!';
     return PipSays(title, mood: Mood.happy, tone: Palette.mint,
@@ -293,6 +293,8 @@ class CorrectionView extends StatelessWidget {
           for (final f in r.retractedFacts)
             Text('${f['text']}', style: Txt.small.copyWith(
                 decoration: TextDecoration.lineThrough)),
+          if (r.removedNames.isNotEmpty)
+            Text('Removed: ${r.removedNames.join(', ')}', style: Txt.strong),
           for (final f in r.facts) Text('${f.name} · ${f.text}', style: Txt.strong),
           if (r.pendingRetractions.isNotEmpty)
             Padding(

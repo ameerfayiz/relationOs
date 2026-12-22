@@ -402,6 +402,13 @@ def mentions_self(text: str) -> bool:
     return bool(tokens & _SELF_QUERY_TOKENS)
 
 
+def name_fact(name: str) -> str:
+    """The fact text that states a name — the extraction prompt's own wording
+    ("my name is Ameer" -> "name is Ameer"). A name and the fact stating it are
+    one claim: a correction that retires either retires both."""
+    return f"name is {name}"
+
+
 def is_self_mention(mention: str) -> bool:
     return mention.strip().strip(".,'\"").lower() in _SELF
 

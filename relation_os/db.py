@@ -26,7 +26,7 @@ EMBED_DIM = 256
 FACT_STATUSES = ("active", "resolved", "stale")
 EDGE_STATUSES = ("active", "stale")
 # Gifts and contacts retire like edges (migration 5): believed, or not any more.
-GIFT_STATUSES = CONTACT_STATUSES = EDGE_STATUSES
+GIFT_STATUSES = CONTACT_STATUSES = ALIAS_STATUSES = EDGE_STATUSES
 
 # Reserved for the first tenant seeded in a fresh DB so existing tests and
 # slice formats that historically assumed SELF_ID==0 keep working for the
@@ -851,6 +851,26 @@ def _v16_push_schedule(con: sqlite3.Connection) -> None:
                     f"UPDATE tenant SET push_at=0 WHERE id={tid} AND push_at<>0; END")
 
 
+def _v17_retire_names(con: sqlite3.Connection) -> None:
+    """Names retire like edges: a misheard "Meer" corrected to "Ameer" stops
+    being a name of yours but stays in history (`status`, and
+    `retracted_note_id` = the correction). `source_note_id` = the note that
+    DECLARED the name, so an edited message can take back the name its earlier
+    version gave; NULL for a spelling merely learned from a mention, for the
+    name an entity was created under, and for every older row (nothing recorded
+    who said it). `alias_token` gets no status: it indexes the names an entity
+    is called by NOW, so a retired name's rows leave it."""
+    con.execute("ALTER TABLE alias ADD COLUMN status TEXT NOT NULL "
+                "DEFAULT 'active'")
+    con.execute("ALTER TABLE alias ADD COLUMN source_note_id INTEGER "
+                "REFERENCES note(id)")
+    con.execute("ALTER TABLE alias ADD COLUMN retracted_note_id INTEGER "
+                "REFERENCES note(id)")
+    # Partial: it can serve only a read by the declaring note.
+    con.execute("CREATE INDEX alias_source_note ON alias(tenant_id, "
+                "source_note_id) WHERE source_note_id IS NOT NULL")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -875,6 +895,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(14, "full-text search over the notes", _v14_note_search),
     Migration(15, "app sign-in sessions", _v15_auth_sessions),
     Migration(16, "push schedule: each tenant's next wake", _v16_push_schedule),
+    Migration(17, "names retire like edges", _v17_retire_names),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 

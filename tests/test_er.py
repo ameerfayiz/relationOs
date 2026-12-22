@@ -227,7 +227,10 @@ def test_the_dead_phonetic_column_is_dropped_from_an_existing_db(tmp_path):
     path = str(tmp_path / "old.db")
     con, tids = v1_database(path)
     tid = tids["cli"]
-    er.create_entity(con, "Ma Clg Keerthana", tenant_id=tid)
+    eid = er.create_entity(con, "Ma Clg Keerthana", tenant_id=tid, alias=False)
+    con.execute("INSERT INTO alias(tenant_id, entity_id, name) VALUES(?,?,?)",
+                (tid, eid, "Ma Clg Keerthana"))     # v1's alias row
+    er.index_tokens(con, eid, "Ma Clg Keerthana", tid)
     con.execute("ALTER TABLE alias ADD COLUMN phonetic_key TEXT NOT NULL DEFAULT ''")
     con.execute("CREATE INDEX alias_phon ON alias(phonetic_key)")
     con.execute("PRAGMA user_version=0")            # as written before versioning

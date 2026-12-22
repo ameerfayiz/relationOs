@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from . import embed, er
-from .db import (CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
+from .db import (ALIAS_STATUSES, CONTACT_STATUSES, EDGE_STATUSES, FACT_STATUSES, GIFT_STATUSES,
                  delete_tenant, move_identities, now, set_push_at,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
@@ -22,7 +22,7 @@ from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TE
                       INTERACTIONS, KIND_ORDER, KINDS, NESTED_RELATIONS, RECURRENCES,
                       ROLE_REF, ROLE_WALK, Extraction, FactOut, FactParticipantOut,
                       clean_edge_attrs, is_pronoun_mention, is_role_phrase,
-                      is_self_mention, normalize_event, normalize_extraction,
+                      is_self_mention, name_fact, normalize_event, normalize_extraction,
                       nearest_occurrence, normalize_interaction, normalize_relation,
                       date_label, occurrence_before, occurrence_from, occurrences,
                       repeat_label, role_relation, role_walk, synthetic_extraction)
@@ -890,8 +890,7 @@ class Engine:
         answered from the note's CURRENT state rather than a stored response: a
         note parked on a question still pending replays that question (same
         reference id — no second pending row); one answered since replays what
-        it saved. What a replay cannot recover: the declared aliases (the alias
-        table keeps no note provenance) and the ask's render-only context
+        it saved. What a replay cannot recover: the ask's render-only context
         (suspected_new/conflict, never persisted — the question itself and its
         candidates are). A request whose outcome is NOT provenance (a
         correction) stored it as the note's receipt: that replays verbatim."""
@@ -916,8 +915,7 @@ class Engine:
             "WHERE note_id=? AND tenant_id=? AND status='pending' "
             "ORDER BY id DESC LIMIT 1", (nid, self.tenant_id)).fetchone()
         pending = None if ref is None else self._parked(ref, nid)
-        return {**base, "pending_confirms": [], "pending_reference": pending,
-                "applied_aliases": []}
+        return {**base, "pending_confirms": [], "pending_reference": pending}
 
     def _parked(self, ref: sqlite3.Row, note_id: int) -> PendingReference:
         """A stored question, rebuilt as it was asked (a replay, the Review
@@ -961,7 +959,8 @@ class Engine:
         the revised note — and any earlier edit of it — still holds active is
         retired. Append-only (invariant 1): facts, gifts and contacts flip
         stale, edges flip stale with `retracted_note_id` = the edit, an
-        unanswered question is closed; nothing is deleted, and
+        unanswered question is closed, and a name it declared is taken back
+        (`_drop_name`); nothing is deleted, and
         note.revises_note_id answers "why". What the edit restates comes back
         as a fresh row (a contact is revived: `_write_contact`).
 
@@ -990,6 +989,12 @@ class Engine:
                 "AND status='active' AND source_note_id<>? "
                 "AND source_note_id IN (SELECT id FROM chain)",
                 (revised_id, tid, tid, note_id))
+        for r in self.con.execute(
+                chain + "SELECT entity_id, name FROM alias WHERE tenant_id=? "
+                "AND source_note_id IN (SELECT id FROM chain) "
+                "AND source_note_id<>? AND +status='active'",
+                (revised_id, tid, tid, note_id)).fetchall():
+            self._drop_name(r["entity_id"], r["name"], note_id)
         self.con.execute(
             chain + "UPDATE pending_reference SET status='completed' "
             "WHERE tenant_id=? AND status<>'completed' AND note_id<>? "
@@ -1000,7 +1005,6 @@ class Engine:
                note_id: int | None = None, extraction: Extraction | None = None,
                bindings: dict[str, int] | None = None,
                prepared: PreparedNote | None = None,
-               applied_aliases: list[tuple[int, str]] | None = None,
                completions: list[int] | None = None,
                ) -> list[PendingConfirm]:
         """Store note, extract, resolve people, persist facts/edges.
@@ -1012,14 +1016,10 @@ class Engine:
         zero network I/O (it can run under the DB lock). When absent, ingest
         extracts and embeds inline — every existing caller/test stays unchanged.
 
-        `applied_aliases`, when supplied, is an out-collector the write-receipt
-        reads: ingest appends (entity_id, spelling) for each declared nickname it
-        newly records. Aliases are the one write with no source_note_id
-        (invariant 2 predates the table), so they cannot be re-read by note like
-        facts/gifts/edges/contacts — the writer reports them, nobody guesses.
-        `completions` likewise collects the ids of facts the extraction marked
-        `done` (B17): a render-time signal, never stored, that the receipt
-        turns into "tick off this open loop?" (`loops_done_by`).
+        `completions`, when supplied, is an out-collector the write-receipt
+        reads: the ids of facts the extraction marked `done` (B17) — a
+        render-time signal, never stored, that the receipt turns into "tick
+        off this open loop?" (`loops_done_by`).
         """
         if prepared is not None:
             ts, ext = prepared.ts, prepared.extraction
@@ -1047,7 +1047,7 @@ class Engine:
                 # for "user" (e.g. own name) land on the reserved SELF row.
                 for a in ext.aliases.get(ent.mention, []):
                     if a and not is_self_mention(a):
-                        er.add_alias(self.con, self.self_id, a, self.tenant_id)
+                        self._apply_alias(self.self_id, a, note_id)
                 continue
             kind = ent.kind if ent.kind in KINDS else "person"
             bound = bindings.get(self._reference_key(ent.mention))
@@ -1079,9 +1079,7 @@ class Engine:
                     pid_of[ent.mention] = er.create_entity(
                         self.con, ent.mention, kind, self.tenant_id)
             for a in ext.aliases.get(ent.mention, []):
-                if self._apply_alias(pid_of[ent.mention], a) \
-                        and applied_aliases is not None:
-                    applied_aliases.append((pid_of[ent.mention], a))
+                self._apply_alias(pid_of[ent.mention], a, note_id)
 
         # Pronouns resolve HERE — after the entity loop, so a person this note
         # just introduced ("Met Priya. She's a doctor") is available in pid_of.
@@ -1115,17 +1113,14 @@ class Engine:
                 continue
             pid_of[mention] = holder
             for a in ext.aliases.get(mention, []):
-                if self._apply_alias(holder, a) and applied_aliases is not None:
-                    applied_aliases.append((holder, a))
+                self._apply_alias(holder, a, note_id)
 
         for fi, f in enumerate(ext.facts):
             # Facts about the note-taker attach to the ONE reserved SELF row —
             # never to a newly created "speaker"/"I" node (invariant 10). This is
             # what makes "my name is Ameer" storable, and therefore correctable.
-            pid = (self.self_id if is_self_mention(f.person)
-                   else bindings.get(self._reference_key(f.person))
-                   or pid_of.get(f.person)
-                   or self._resolve_or_create(f.person, transcript, note_vec=note_vec))
+            pid = self._edge_endpoint(f.person, pid_of, transcript, bindings,
+                                      note_vec=note_vec)
             date, time_ = normalize_event(f.event_date, f.event_time)
             recur = f.recurrence if date else None     # B18's vocabulary
             fid = self._insert_fact(pid, f, date, time_, recur, note_id, ts)
@@ -1192,17 +1187,15 @@ class Engine:
         for c in ext.contacts:
             if is_self_mention(c.person):
                 continue
-            pid = (bindings.get(self._reference_key(c.person))
-                   or pid_of.get(c.person)
-                   or self._resolve_or_create(c.person, transcript, note_vec=note_vec))
+            pid = self._edge_endpoint(c.person, pid_of, transcript, bindings,
+                                      note_vec=note_vec)
             self._write_contact(pid, c.channel, c.value, note_id, ts)
 
         for g in ext.gifts:
             if is_self_mention(g.person):
                 continue
-            pid = (bindings.get(self._reference_key(g.person))
-                   or pid_of.get(g.person)
-                   or self._resolve_or_create(g.person, transcript, note_vec=note_vec))
+            pid = self._edge_endpoint(g.person, pid_of, transcript, bindings,
+                                      note_vec=note_vec)
             date, _ = normalize_event(g.event_date)
             self.con.execute(
                 "INSERT INTO gift(tenant_id, entity_id, item, direction, occasion, event_date,"
@@ -1236,7 +1229,7 @@ class Engine:
     def _edge_endpoint(self, mention: str, pid_of: dict[str, int],
                        transcript: str, bindings: dict[str, int] | None = None,
                        note_vec: list[float] | None = None) -> int:
-        """Edge endpoint -> entity id. 'my'/'me'/'user' is the reserved SELF
+        """The entity a row of this note names -> its id. 'my'/'me'/'user' is the reserved SELF
         node — the one place self-reference is meaningful (invariant 10):
         'Rashid is my flatmate' becomes an edge SELF-flatmate-Rashid, which is
         what makes 'friend of a friend' chains traversable from you."""
@@ -1294,14 +1287,80 @@ class Engine:
         return [r["id"] for r in self.con.execute(
             "SELECT DISTINCT p.id FROM alias a JOIN entity p ON p.id=a.entity_id "
             "WHERE a.tenant_id=? AND lower(a.name)=lower(?) "
-            "AND p.tenant_id=? AND p.kind=? ORDER BY p.id",
+            "AND a.status='active' AND p.tenant_id=? AND p.kind=? ORDER BY p.id",
             (self.tenant_id, mention.strip(), self.tenant_id, kind))]
 
-    def _alias_names(self, entity_id: int) -> list[str]:
-        """Every spelling this entity is known by."""
+    def alias_names(self, entity_id: int) -> list[str]:
+        """Every name this entity goes by now, oldest first (a retired one is
+        history). THE read of an entity's names outside a `Corpus`; one seek on
+        the alias UNIQUE(entity_id, name) index (`+tenant_id`: never
+        alias_tenant, every name of the tenant)."""
         return [r["name"] for r in self.con.execute(
-            "SELECT name FROM alias WHERE tenant_id=? AND entity_id=?",
-            (self.tenant_id, entity_id))]
+            "SELECT name FROM alias WHERE +tenant_id=? AND entity_id=? "
+            "AND status='active' ORDER BY rowid", (self.tenant_id, entity_id))]
+
+    def _drop_name(self, entity_id: int, name: str, note_id: int | None) -> bool:
+        """Retire one name of an entity — THE retirement path (a correction, an
+        edited message). Append-only like a fact's (invariant 1): the name flips
+        stale with the note that took it back, and the facts that only STATED it
+        ("name is Meer" — the extractor's own wording) go stale with it, or the
+        next answer would read the name straight back out of the facts.
+
+        An entity is always called something: retiring the name it is shown
+        under promotes its newest other name, and an only name is not retired
+        (False) — the caller says so rather than leaving someone nameless. The
+        note-taker is "me" whatever their names. No commit."""
+        key = name.strip().casefold()
+        names = self.alias_names(entity_id)
+        gone = [n for n in names if n.casefold() == key]
+        if not gone:
+            return False
+        if entity_id != self.self_id:
+            left = [n for n in names if n.casefold() != key]
+            shown = self.con.execute(
+                "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
+                (entity_id, self.tenant_id)).fetchone()[0]
+            if shown.casefold() == key:
+                if not left:
+                    return False
+                # a name this very note declares is the replacement
+                said = [r[0] for r in self.con.execute(
+                    "SELECT name FROM alias WHERE entity_id=? AND +tenant_id=? "
+                    "AND status='active' AND source_note_id=? ORDER BY rowid",
+                    (entity_id, self.tenant_id, note_id))
+                    if r[0].casefold() != key]
+                self.con.execute(
+                    "UPDATE entity SET canonical_name=? WHERE id=? AND tenant_id=?",
+                    ((said or left)[-1], entity_id, self.tenant_id))
+        for n in gone:
+            er.retire_alias(self.con, entity_id, n, note_id)
+        self.con.execute(
+            "UPDATE fact SET status='stale' WHERE tenant_id=? AND entity_id=? "
+            "AND status='active' AND lower(text)=lower(?)",
+            (self.tenant_id, entity_id, name_fact(name.strip())))
+        return True
+
+    def retire_names(self, drops, note_id: int | None = None
+                     ) -> tuple[list[dict], list[dict]]:
+        """Retire `drops` — (entity_id, name) pairs — for a correction:
+        (retired, kept), each `{entity_id, entity, name}` with `entity` what the
+        entity is called afterwards. `kept` = an only name, which waits for its
+        replacement. A name the entity does not hold is neither."""
+        retired, kept = [], []
+        for eid, name in dict.fromkeys(drops):
+            held = next((n for n in self.alias_names(eid)
+                         if n.casefold() == name.strip().casefold()), None)
+            if held is not None:
+                (retired if self._drop_name(eid, held, note_id)
+                 else kept).append((eid, held))
+        self.con.commit()
+
+        def rows(pairs):
+            return [{"entity_id": eid, "name": n, "entity": self.con.execute(
+                        "SELECT canonical_name FROM entity WHERE id=? "
+                        "AND tenant_id=?", (eid, self.tenant_id)).fetchone()[0]}
+                    for eid, n in pairs]
+        return rows(retired), rows(kept)
 
     def _walk_related(self, base_id: int, relation: str, walk: str) -> list[int]:
         """Active-edge candidates for a possessive role, directed correctly."""
@@ -1440,25 +1499,25 @@ class Engine:
             (self.tenant_id, a, b, rel, note_id, ts))
         return new_id
 
-    def _apply_alias(self, entity_id: int, alias: str) -> bool:
-        """Add an alias, promoting a role placeholder to its real name. "Arjun's
-        daughter" was a stand-in canonical_name with no alias of its own; the
+    def _apply_alias(self, entity_id: int, alias: str, note_id: int) -> None:
+        """Record a name the note DECLARES, promoting a role placeholder to
+        its real name. "Arjun's daughter" was a stand-in canonical_name with no alias of its own; the
         first real name she is given ("Nisha") becomes her canonical name, so
         she displays as Nisha, not the descriptor — and a two-hop "granddaughter"
         can never be read off the descriptor. Real people are untouched: the
         guard fires only when the current name is itself a role phrase.
 
-        Returns True when this spelling was newly recorded. The write-receipt
-        (note_writeset) reports the declared nicknames a note applied, but the
-        alias table carries no note provenance (invariant 2 predates it), so the
-        newness is reported here at write time rather than re-derived after."""
+        `note_id` is the name's provenance — what the receipt reports and an
+        edit takes back. A mere case variant of a name already held carries
+        none: the note declared nothing new."""
         existed = self.con.execute(
             "SELECT 1 FROM alias WHERE tenant_id=? AND entity_id=? "
-            "AND lower(name)=lower(?)",
+            "AND lower(name)=lower(?) AND status='active'",
             (self.tenant_id, entity_id, alias)).fetchone() is not None
-        er.add_alias(self.con, entity_id, alias, self.tenant_id)
+        er.add_alias(self.con, entity_id, alias, self.tenant_id, declared=True,
+                     note_id=None if existed else note_id)
         if self._is_role_reference(alias):
-            return not existed
+            return
         row = self.con.execute(
             "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
             (entity_id, self.tenant_id)).fetchone()
@@ -1466,7 +1525,6 @@ class Engine:
             self.con.execute(
                 "UPDATE entity SET canonical_name=? WHERE id=? AND tenant_id=?",
                 (alias, entity_id, self.tenant_id))
-        return not existed
 
     def _extraction_references(self, ext: Extraction) -> list[tuple[str, str, bool]]:
         """Every mention the extraction names, deduped, as (mention, kind,
@@ -1705,6 +1763,18 @@ class Engine:
                 # No questionable endpoint (SELF↔pre-bound): a plain update —
                 # ingest's supersession applies it.
         return None
+
+    def last_said(self) -> list[int]:
+        """The active facts of the most recent note that still holds any — what
+        a correction naming nobody ("no, Kochi", "it's Ameer") is about: the
+        conversational "that" is the last thing said. One backward seek on
+        fact_source_note; the note-taker's own facts included."""
+        return [r[0] for r in self.con.execute(
+            "SELECT id FROM fact WHERE tenant_id=? AND +status='active' "
+            "AND source_note_id=(SELECT source_note_id FROM fact "
+            "INDEXED BY fact_source_note WHERE tenant_id=? AND status='active' "
+            "AND source_note_id IS NOT NULL ORDER BY source_note_id DESC LIMIT 1) "
+            "ORDER BY id", (self.tenant_id, self.tenant_id))]
 
     def _last_note_people(self) -> list[int]:
         """Distinct persons named in the most recent note that named anyone —
@@ -1995,19 +2065,17 @@ class Engine:
         if a.reference is not None:
             return {"note_id": note_id, "pending_confirms": [],
                     "pending_reference": self._park(note_id, a, ts),
-                    "applied_aliases": [], "revises_note_id": revised_id}
+                    "revises_note_id": revised_id}
         # Analysis bound every mention it could resolve — a possessive phrase
         # such as "Disha's father", and every name that matched one entity
         # outright — so ingest attaches to Abdul rather than creating a literal
         # "Disha's father", and never re-scores a name analysis already settled.
-        applied_aliases: list[tuple[int, str]] = []
         completions: list[int] = []
         pending = self.ingest(transcript, auto_confirm=False, note_id=note_id,
                               prepared=prepared, bindings=a.bindings,
-                              applied_aliases=applied_aliases,
                               completions=completions)
         return {"note_id": note_id, "pending_confirms": pending,
-                "pending_reference": None, "applied_aliases": applied_aliases,
+                "pending_reference": None,
                 "completions": completions, "revises_note_id": revised_id}
 
     def parked_note(self, reference_id: int) -> ParkedNote:
@@ -2071,6 +2139,12 @@ class Engine:
                 raise ValueError("candidate is not offered for this reference")
             if not self._owns_entity(candidate_id):
                 raise ValueError("candidate is not offered for this reference")
+            if not (self._is_role_reference(row["reference"])
+                    or is_pronoun_mention(row["reference"])):
+                # The user just said this IS their name — also one retired
+                # before, or the same question would come back forever.
+                er.add_alias(self.con, candidate_id, row["reference"],
+                             self.tenant_id, declared=True)
         bindings[self._reference_key(row["reference"])] = candidate_id
         self.con.execute(
             "UPDATE pending_reference SET status='resolved', bindings=? "
@@ -2087,14 +2161,11 @@ class Engine:
                                      note_id=row["note_id"])
         if a.reference is not None:
             return {"note_id": row["note_id"], "pending_confirms": [],
-                    "pending_reference": self._park(row["note_id"], a, now()),
-                    "applied_aliases": []}
-        applied_aliases: list[tuple[int, str]] = []
+                    "pending_reference": self._park(row["note_id"], a, now())}
         completions: list[int] = []
         pending = self.ingest(prepared.transcript, auto_confirm=False,
                               note_id=row["note_id"], extraction=a.ext,
                               prepared=prepared, bindings=a.bindings,
-                              applied_aliases=applied_aliases,
                               completions=completions)
         self.con.execute(
             "UPDATE pending_reference SET status='completed' "
@@ -2102,19 +2173,16 @@ class Engine:
             (row["note_id"], self.tenant_id))
         self.con.commit()
         return {"note_id": row["note_id"], "pending_confirms": pending,
-                "pending_reference": None, "applied_aliases": applied_aliases,
-                "completions": completions}
+                "pending_reference": None, "completions": completions}
 
-    def note_writeset(self, note_id: int,
-                      applied_aliases: list[tuple[int, str]] = ()) -> dict:
+    def note_writeset(self, note_id: int) -> dict:
         """Everything a note wrote — the receipt behind the save-ack.
 
-        Facts, gifts, edges and contacts all keep `source_note_id` (invariant 2),
+        Everything a note writes keeps `source_note_id` (invariant 2),
         so a note's write set is a plain provenance read: a saved gift is no
         longer swallowed by a fact count (B6), and a fact-less-but-non-empty note
-        (a gift, a nickname) never renders "saved 0 fact(s):" (B8). Declared
-        aliases carry no note provenance (the alias table predates it), so ingest
-        reports the ones it applied via `applied_aliases`; an alias that equals
+        (a gift, a nickname) never renders "saved 0 fact(s):" (B8). A name of
+        the note-taker's own is not a nickname to report; an alias that equals
         the entity's own name is a role-placeholder promotion ("Arjun's daughter
         is Nisha"), not a nickname, so it is dropped rather than echoed as
         "Nisha also means Nisha". Pure read — safe under or outside the lock."""
@@ -2141,14 +2209,12 @@ class Engine:
             "SELECT c.channel, c.value, p.canonical_name FROM contact c "
             "JOIN entity p ON p.id=c.entity_id "
             "WHERE c.tenant_id=? AND c.source_note_id=?", (tid, note_id))]
-        aliases = []
-        for entity_id, alias in applied_aliases:
-            row = self.con.execute(
-                "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
-                (entity_id, tid)).fetchone()
-            if row and alias.casefold() != row["canonical_name"].casefold():
-                aliases.append({"entity_id": entity_id, "alias": alias,
-                                "canonical_name": row["canonical_name"]})
+        aliases = [dict(r) for r in self.con.execute(
+            "SELECT a.entity_id, a.name AS alias, p.canonical_name FROM alias a "
+            "JOIN entity p ON p.id=a.entity_id WHERE a.tenant_id=? "
+            "AND a.source_note_id=? AND +a.status='active' AND p.kind<>'self' "
+            "ORDER BY a.rowid", (tid, note_id))
+            if r["alias"].casefold() != r["canonical_name"].casefold()]
         return {"facts": facts, "gifts": gifts, "edges": edges,
                 "contacts": contacts, "aliases": aliases}
 
@@ -2598,6 +2664,12 @@ class Engine:
                   (target_id, dup_id, tid))
         c.execute("UPDATE media SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
+        # A name both hold follows the contact rule above: the one still in
+        # use wins over the target's retired copy.
+        c.execute("UPDATE alias SET status='active', retracted_note_id=NULL "
+                  "WHERE tenant_id=? AND entity_id=? AND status='stale' "
+                  "AND name IN (SELECT name FROM alias WHERE entity_id=? "
+                  "AND status='active')", (tid, target_id, dup_id))
         c.execute("UPDATE OR IGNORE alias SET entity_id=? WHERE entity_id=? AND tenant_id=?",
                   (target_id, dup_id, tid))
         c.execute("DELETE FROM alias WHERE entity_id=? AND tenant_id=?", (dup_id, tid))
@@ -2818,7 +2890,7 @@ class Engine:
         if len(ids) > 1:
             return {"added": False,
                     "candidates": [self.describe_entity(i) for i in ids]}
-        er.add_alias(self.con, ids[0], alias, self.tenant_id)
+        er.add_alias(self.con, ids[0], alias, self.tenant_id, declared=True)
         self.con.commit()
         return {"added": True, "entity_id": ids[0], "alias": alias,
                 "entity": self.describe_entity(ids[0])}
@@ -4057,10 +4129,8 @@ class Engine:
         touch in the last PROFILE_DAYS (fact_dated), set any rhythm
         (entity_cadence), and how many questions wait (open_questions)."""
         today = today or self.today_date()
-        name = next((r[0] for r in self.con.execute(
-            "SELECT name FROM alias WHERE entity_id=? AND +tenant_id=? "
-            "ORDER BY rowid", (self.self_id, self.tenant_id))
-            if not is_self_mention(r[0])), None)
+        name = next((n for n in self.alias_names(self.self_id)
+                     if not is_self_mention(n)), None)
         lo = (today - _dt.timedelta(days=PROFILE_DAYS)).isoformat()
         latest = max(((day, fid, eid) for eid, fid, day, _ in
                       self._window_touches(lo, today.isoformat())
@@ -4266,8 +4336,9 @@ class Engine:
                 "SELECT id, canonical_name, kind, importance, created_at, "
                 "touch_every_days, touch_every_since FROM entity "
                 "WHERE tenant_id=? ORDER BY id"),
-            "aliases": self._dump(
-                "SELECT entity_id, name FROM alias "
+            "aliases": self._dump(                   # every status, including stale
+                "SELECT entity_id, name, status, source_note_id, "
+                "retracted_note_id FROM alias "
                 "WHERE tenant_id=? ORDER BY entity_id, name"),
             "notes": self._dump(
                 "SELECT id, raw_transcript, created_at, revises_note_id FROM note "
@@ -4598,14 +4669,18 @@ class Engine:
             name = str(a.get("name") or "")
             # A dump from before the phonetic_key drop still carries the field;
             # it is ignored rather than rejected — nothing reads it any more.
+            status = _choice(a, "status", ALIAS_STATUSES, "alias", "active")
             con.execute(
-                "INSERT OR IGNORE INTO alias(tenant_id, entity_id, name)"
-                " VALUES(?,?,?)",
-                (self.tenant_id, pid, a.get("name")))
+                "INSERT OR IGNORE INTO alias(tenant_id, entity_id, name, status, "
+                "source_note_id, retracted_note_id) VALUES(?,?,?,?,?,?)",
+                (self.tenant_id, pid, a.get("name"), status,
+                 _ref(notes, a.get("source_note_id"), "note"),
+                 _ref(notes, a.get("retracted_note_id"), "note")))
             # Tokens are derived, never carried in the dump: a restore rebuilds
             # them so an old export still blocks correctly under the current
             # tokenizer (and so a hand-rolled dump cannot poison the index).
-            er.index_tokens(con, pid, name, self.tenant_id)
+            if status == "active":
+                er.index_tokens(con, pid, name, self.tenant_id)
 
         facts: dict = {}
         for f, vec in zip(payload["facts"], vecs):
@@ -4841,7 +4916,7 @@ class Engine:
                 # person.
                 if holder is not None and any(
                         er.names_compatible(name, nm) for nm in
-                        self._alias_names(holder)):
+                        self.alias_names(holder)):
                     # Same identifier AND a compatible name: merge, keeping this
                     # file's spelling as an alias.
                     pid = holder

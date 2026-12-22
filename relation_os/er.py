@@ -181,8 +181,8 @@ class Evidence:
             (tenant_id, kind)).fetchall()
         n = con.execute(
             "SELECT COUNT(DISTINCT a.name) FROM alias a JOIN entity e "
-            "ON e.id=a.entity_id WHERE a.tenant_id=? AND e.kind=?",
-            (tenant_id, kind)).fetchone()[0]
+            "ON e.id=a.entity_id WHERE a.tenant_id=? AND a.status='active' "
+            "AND e.kind=?", (tenant_id, kind)).fetchone()[0]
         return cls({r["token"]: r["c"] for r in rows}, n)
 
     def count(self, t: str) -> int:
@@ -488,7 +488,8 @@ class Corpus:
         # Same semantics as Evidence.for_tenant: DISTINCT names of this kind.
         return self.con.execute(
             "SELECT COUNT(DISTINCT a.name) FROM alias a JOIN entity e "
-            "ON e.id=a.entity_id WHERE a.tenant_id=? AND e.kind=?",
+            "ON e.id=a.entity_id WHERE a.tenant_id=? AND a.status='active' "
+            "AND e.kind=?",
             (self.tenant_id, self.kind)).fetchone()[0]
 
     def _load_counts(self, toks: list[str]) -> None:
@@ -568,7 +569,8 @@ class Corpus:
                     # `+tenant_id`: the UNIQUE(entity_id, name) index, never
                     # a walk of the tenant's aliases on alias_tenant.
                     "SELECT a.entity_id, a.name FROM alias a JOIN entity e "
-                    "ON e.id=a.entity_id WHERE +a.tenant_id=? AND e.kind=? AND "
+                    "ON e.id=a.entity_id WHERE +a.tenant_id=? "
+                    "AND a.status='active' AND e.kind=? AND "
                     f"a.entity_id IN ({','.join('?' * len(part))}) ORDER BY a.rowid",
                     (self.tenant_id, self.kind, *part)):
                 self._add_name(r["entity_id"], r["name"])
@@ -618,7 +620,7 @@ class Corpus:
         con, tid = self.con, self.tenant_id
         if con.execute("SELECT 1 FROM alias WHERE entity_id=? AND name=?",
                        (entity_id, name)).fetchone():
-            add_alias(con, entity_id, name, tid)    # INSERT OR IGNORE: a no-op
+            add_alias(con, entity_id, name, tid)    # held, or retired: a no-op
             return
         row = con.execute("SELECT kind FROM entity WHERE id=? AND tenant_id=?",
                           (entity_id, tid)).fetchone()
@@ -627,7 +629,7 @@ class Corpus:
         fresh = mine and con.execute(
             "SELECT 1 FROM alias a JOIN entity e ON e.id=a.entity_id "
             "WHERE a.tenant_id=? AND lower(a.name)=lower(?) AND a.name=? "
-            "AND e.kind=? LIMIT 1", (tid, name, name, self.kind)).fetchone() is None
+            "AND a.status='active' AND e.kind=? LIMIT 1", (tid, name, name, self.kind)).fetchone() is None
         add_alias(con, entity_id, name, tid)
         toks = tokens(name)
         for t in toks:
@@ -787,8 +789,40 @@ def index_tokens(con: sqlite3.Connection, entity_id: int, name: str,
 
 
 def add_alias(con: sqlite3.Connection, entity_id: int, name: str,
-              tenant_id: int = 0) -> None:
-    con.execute(
-        "INSERT OR IGNORE INTO alias(tenant_id, entity_id, name) VALUES(?,?,?)",
-        (tenant_id, entity_id, name))
+              tenant_id: int = 0, declared: bool = False,
+              note_id: int | None = None) -> bool:
+    """THE alias write. True when the name was not already one of the entity's.
+
+    `declared` = somebody SAID this is the entity's name ("I call her Disha",
+    /alias, the pick answering "which X?"), as against a spelling learned from a
+    mention or a contact file. Only a declaration brings back a name the user
+    retired: they said it is not the name, and no inference outranks that.
+    `note_id` = the note that declares it (provenance, invariant 2)."""
+    fresh = con.execute(
+        "INSERT OR IGNORE INTO alias(tenant_id, entity_id, name, source_note_id) "
+        "VALUES(?,?,?,?)", (tenant_id, entity_id, name, note_id)).rowcount > 0
+    if not fresh and con.execute(
+            "SELECT status FROM alias WHERE entity_id=? AND name=?",
+            (entity_id, name)).fetchone()[0] != "active":
+        if not declared:
+            return False
+        con.execute(
+            "UPDATE alias SET status='active', retracted_note_id=NULL, "
+            "source_note_id=? WHERE entity_id=? AND name=?",
+            (note_id, entity_id, name))
+        fresh = True
     index_tokens(con, entity_id, name, tenant_id)
+    return fresh
+
+
+def retire_alias(con: sqlite3.Connection, entity_id: int, name: str,
+                 note_id: int | None = None) -> None:
+    """`add_alias`'s inverse: the name flips stale (never DELETEd) and leaves
+    the token index — which is all blocking, token counts, detection and search
+    read, so none of them can meet a retired name."""
+    con.execute(
+        "UPDATE alias SET status='stale', retracted_note_id=? "
+        "WHERE entity_id=? AND name=? AND status='active'",
+        (note_id, entity_id, name))
+    con.execute("DELETE FROM alias_token WHERE entity_id=? AND name=?",
+                (entity_id, name))
