@@ -868,14 +868,17 @@ class Bot:
         return ("🔗 linked — the app now opens everything I remember about you. "
                 "/devices shows where you're signed in.")
 
-    def _devices(self, th: dict) -> str | Reply:
+    def _devices(self, user_id: int) -> str | Reply:
         """Where this account is signed in, with a sign-out chip per device —
-        a lost phone is cut off from the chat it is not in."""
-        r = _http("GET", f"{self.api}/auth/sessions", headers=th)
+        a lost phone is cut off from the chat it is not in. Names the user's
+        own id: what a test build of the app is told to open this account."""
+        r = _http("GET", f"{self.api}/auth/sessions",
+                  headers=self.tenant_headers(user_id))
+        me = f"🪪 your id here: {IDENTITY_PROVIDER}:{user_id}"
         via = ", ".join(PROVIDER_NAMES.get(p, p) for p in r["providers"])
         if not r["sessions"]:
             return (f"📱 no app is signed in — you reach your memories through "
-                    f"{via}.")
+                    f"{via}.\n{me}")
         lines = [f"📱 signed in ({len(r['sessions'])}) — sign-ins: {via}"]
         chips = []
         for s in r["sessions"]:
@@ -884,7 +887,7 @@ class Bot:
                          f" · active {s['active']}")
             chips.append([{"text": f"📴 sign out {name}"[:60],
                            "callback_data": f"dv:{s['id']}"}])
-        return Reply("\n".join(lines), chips)
+        return Reply("\n".join([*lines, me]), chips)
 
     def _run_clear(self, user_id: int) -> str:
         """Consumed on the first tap, like a restore: a chip left in the scrollback
@@ -1590,7 +1593,7 @@ class Bot:
             if text.startswith("/link "):
                 return self._offer_link(user_id, text[6:].strip())
             if text.startswith("/devices"):
-                return self._devices(th)
+                return self._devices(user_id)
             if text.startswith("/photo "):
                 return self.photo_of(chat_id, text[7:], user_id)
             if command is not None:      # a listed command with no branch here

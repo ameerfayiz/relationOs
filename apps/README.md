@@ -34,7 +34,7 @@ flutter run \
 |---|---|
 | `RELATION_SERVER` | Required, and https, in a release build. A **test** build (debug or profile) without it asks for the server on its first screen and has no sign-in (below). |
 | `GOOGLE_SERVER_CLIENT_ID` | The OAuth **web** client id your server lists in `auth.oidc_clients.google` (the ID token is minted for it). |
-| `TELEGRAM_BOT` | Your bot's username: the You tab's "Link Telegram" opens `t.me/<bot>?start=link_<code>`. |
+| `TELEGRAM_BOT` | Your bot's username: the You tab's "Link Telegram" opens `t.me/<bot>?start=link_<code>`; without it, the user copies `/link <code>` to the bot. |
 | `RELATION_DEV_USER` | Test builds only: skip sign-in and send `X-User-Id` (works only against a loopback server with `allow_unauthenticated`). |
 
 **Test build against your laptop** (no sign-in, no Google setup, no defines):
@@ -53,7 +53,7 @@ On the laptop, in `config.yaml`: `server.host: 0.0.0.0` and a
 `server.internal_token` (`relation-os init-config` writes one), then
 `relation-os serve` (or `docker compose up -d`, which publishes port 8321). The app's first screen asks for the laptop's address
 (`192.168.1.5`, port 8321 unless you type one), that token, and whose memories
-to open (`dev:me`, or `telegram:<id>` to share them with the bot). It connects
+to open (`dev:me`, or `telegram:<id>` to share them with the bot — send the bot `/devices` to see yours). It connects
 only once the server has answered, remembers it, and "Change" on the You tab
 goes back to it. Plain http: use it on a network you trust. A release build has
 none of this.

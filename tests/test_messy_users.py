@@ -6951,7 +6951,8 @@ def test_a_link_code_expires_and_only_the_other_sign_in_can_confirm_it(
 def test_a_lost_phone_is_signed_out_from_the_chat(tmp_path, monkeypatch):
     c, _ = _app(tmp_path, monkeypatch)
     ravi = _Chat(tmp_path, monkeypatch, c=c)
-    assert ravi.say("/devices").startswith("📱 no app")
+    nobody = ravi.say("/devices")
+    assert nobody.startswith("📱 no app") and "your id here: telegram:" in nobody
     phone = _sign_in(c, device="Pixel 8")
     code = c.post("/v1/auth/link", headers=_as(phone)).json()["code"]
     ravi.say(f"/link {code}")
@@ -6959,6 +6960,10 @@ def test_a_lost_phone_is_signed_out_from_the_chat(tmp_path, monkeypatch):
     tablet = _sign_in(c, device="Tablet")
     listed = ravi.say("/devices")
     assert "Pixel 8" in listed and "Tablet" in listed and "active just now" in listed
+    # What a test build of the app is given really is this account's name.
+    ident = listed.rsplit("your id here: ", 1)[1].strip()
+    mine = c.get("/v1/auth/sessions", headers={"X-User-Id": ident}).json()
+    assert {s["device"] for s in mine["sessions"]} == {"Pixel 8", "Tablet"}
     assert "signed out" in ravi.tap("sign out Pixel 8")
     assert c.get("/v1/entities", headers=_as(phone)).status_code == 401
     assert c.get("/v1/entities", headers=_as(tablet)).status_code == 200

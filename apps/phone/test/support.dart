@@ -267,7 +267,8 @@ class FakeDeviceAuth implements DeviceAuth {
 
 /// The app's services over a [FakeServer], as `main.dart` wires them.
 Services services(FakeServer server, {required Widget child, Outbox? outbox,
-    Dictation? dictation, Composer? composer, Files? files, Pushes? pushes, AppLock? lock}) {
+    Dictation? dictation, Composer? composer, Files? files, Pushes? pushes, AppLock? lock,
+    String? telegramBot = 'relationos_bot'}) {
   final client = server.api();
   final api = RelationApi(client);
   final changes = Changes();
@@ -288,7 +289,7 @@ Services services(FakeServer server, {required Widget child, Outbox? outbox,
         store: MemorySecretStore(), tray: FakeTray(),
         perform: WearRelay(api: api, outbox: box).handle),
     lock: lock ?? AppLock(store: MemorySecretStore(), auth: FakeDeviceAuth()),
-    telegramBot: 'relationos_bot',
+    telegramBot: telegramBot,
     child: child,
   );
 }
