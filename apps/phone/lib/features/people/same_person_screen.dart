@@ -113,16 +113,16 @@ class SamePersonBanner extends StatelessWidget {
   final int waiting;
 
   @override
-  Widget build(BuildContext context) => Bubble(
-        tone: Palette.purple,
+  Widget build(BuildContext context) => Notice(
+        tone: Palette.yellow,
+        leading: CircleAvatar(
+          radius: 17,
+          backgroundColor: Palette.surface,
+          child: Text('$waiting', style: Txt.row.copyWith(color: Palette.yellow.ink)),
+        ),
+        title: waiting == 1 ? 'Are these two the same person?' : 'Same person?',
+        detail: waiting == 1 ? 'One pair to check' : '$waiting pairs to check',
         onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
             builder: (_) => const SamePersonScreen())),
-        child: Row(children: [
-          const Icon(Icons.people_outline_rounded),
-          const SizedBox(width: 10),
-          Expanded(child: Text(waiting == 1 ? 'Are these two the same person?'
-              : '$waiting pairs: same person?', style: Txt.strong)),
-          const Icon(Icons.chevron_right_rounded),
-        ]),
       );
 }

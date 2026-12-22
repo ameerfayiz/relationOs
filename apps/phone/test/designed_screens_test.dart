@@ -235,7 +235,7 @@ void main() {
         await tester.tap(find.text('4 open to-dos'));
         await tester.pumpAndSettle();
         final fact = (fixture('todos')['facts']! as List).first as Json;
-        await tester.tap(find.text(fact['text']! as String).last);
+        await tester.tap(find.text(fact['title']! as String).last);
         await tester.pumpAndSettle();
         await tester.tap(find.text("That's wrong"));
         await tester.pumpAndSettle();
@@ -351,7 +351,7 @@ void main() {
         'no conversation logged yet']) {
       expect(find.textContaining(gone), findsNothing, reason: gone);
     }
-    expect(find.text('See on your map'), findsOneWidget);
+    expect(find.text('See Zoho Corp on your map'), findsOneWidget);
   });
 
   testWidgets('Naming your wife says who she is; saying it again says it is known',
@@ -399,7 +399,7 @@ void main() {
         await retype(tester, '  Zoho Corp ');
         expect(sent(s).single, {'name': 'Zoho Corp', 'keep_old': true, 'distinct': false});
         expect(s.seen.firstWhere((r) => r.method == 'PUT').key, isNotNull);
-        expect(find.widgetWithText(AppBar, 'Zoho Corp'), findsOneWidget);
+        expect(find.text('Zoho Corp'), findsOneWidget);
       });
     }
 
@@ -451,7 +451,7 @@ void main() {
       expect(sent(s).map((b) => b['distinct']), [false, true]);
       final keys = s.seen.where((r) => r.method == 'PUT').map((r) => r.key).toSet();
       expect(keys, hasLength(2));        // another request, another key
-      expect(find.widgetWithText(AppBar, 'Disha'), findsOneWidget);
+      expect(find.text('Disha'), findsOneWidget);
     });
 
     testWidgets('the same one is joined, and the page that stays is shown', (tester) async {
@@ -469,7 +469,7 @@ void main() {
       final s = server('person')..prefixAnswers['PUT /v1/entities/'] = 503;
       await _show(tester, const PersonScreen(1, 'Meera'), server: s);
       await retype(tester, 'Mira');
-      expect(find.widgetWithText(AppBar, 'Meera'), findsOneWidget);
+      expect(find.text('Meera'), findsOneWidget);
       expect(find.byType(SnackBar), findsOneWidget);
     });
   });
@@ -491,18 +491,20 @@ void main() {
     expect(find.text('No app on this phone opens that'), findsOneWidget);
   });
 
-  testWidgets('Coming up: birthdays apart, no to-dos, and the server\'s own links',
+  testWidgets('Coming up: the week, birthdays apart, and the server\'s own links',
       (tester) async {
     final s = FakeServer()..answers['GET /v1/agenda'] = fixture('agenda_month');
     await _show(tester, const UpcomingScreen(), server: s);
     final agenda = fixture('agenda_month');
     expect(find.text('BIRTHDAYS & YEARLY DAYS'), findsOneWidget);
-    expect(find.text('birthday'), findsOneWidget);
-    for (final i in (agenda['items']! as List).cast<Json>()) {
-      if (i['is_loop'] == true || i['is_loop'] == 1) {
-        expect(find.text(i['text']! as String), findsNothing);
-      }
+    expect(find.textContaining('birthday · '), findsOneWidget);
+    // seven cells, a routine named once however many days it is on
+    for (final d in (agenda['strip']! as List).cast<Json>()) {
+      expect(find.text(d['num']! as String), findsOneWidget);
     }
+    expect(find.text('Take BP meds'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Later'), 200,
+        scrollable: find.byType(Scrollable).first);
     await tester.tap(find.text('Later'));
     await tester.pumpAndSettle();
     expect(_calls(s, 'GET', '/v1/agenda').last.query,

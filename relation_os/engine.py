@@ -2910,6 +2910,15 @@ class Engine:
         day = repeat_label(r["recurrence"], r["event_date"]) or date_label(r["event_date"])
         return ", ".join(x for x in (day, r["event_time"]) if x)
 
+    def said_label(self, ts: float, today: _dt.date | None = None) -> str:
+        """The day a fact was told, for a timeline's margin: "12 Jul", and
+        once the year is another, "Jul 2025"."""
+        day = _dt.datetime.fromtimestamp(ts, self._tzinfo()).date()
+        label = date_label(day.isoformat(), weekday=False)
+        if day.year == (today or self.today_date()).year:
+            return label
+        return f"{label.split(' ')[1]} {day.year}"
+
     def resolve_lookup(self, name: str, kind: str | None = "person",
                        note_vec: list[float] | None = None
                        ) -> tuple[str, int | None, list[int]]:
@@ -2989,11 +2998,15 @@ class Engine:
         # the user) neither reads well as "your knows" nor tells two duplicates
         # apart, so it yields to a real distinguishing fact.
         self_edge = self.con.execute(
-            "SELECT relation, entity_a FROM edge WHERE tenant_id=? "
-            "AND status='active' AND "
-            "((entity_a=? AND entity_b=?) OR (entity_a=? AND entity_b=?)) "
-            "LIMIT 1",
-            (self.tenant_id, pid, self.self_id, self.self_id, pid)).fetchone()
+            # Each end on its own index, like `_expand`: an OR over the two (or
+            # a bare tenant_id) reads every active edge of the tenant.
+            "SELECT relation, entity_a, rowid AS id FROM edge WHERE +tenant_id=? "
+            "AND entity_a=? AND entity_b=? AND +status='active' UNION ALL "
+            "SELECT relation, entity_a, rowid FROM edge WHERE +tenant_id=? "
+            "AND entity_a=? AND entity_b=? AND +status='active' "
+            "ORDER BY id LIMIT 1",
+            (self.tenant_id, pid, self.self_id,
+             self.tenant_id, self.self_id, pid)).fetchone()
         hint = None
         if self_edge and self_edge["relation"] not in _GENERIC_SELF_RELATIONS:
             hint = self._self_hint(self_edge)
@@ -3006,17 +3019,20 @@ class Engine:
                 "SELECT e.relation, pa.canonical_name na, pb.canonical_name nb, "
                 "e.entity_a FROM edge e "
                 "JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
-                "WHERE e.tenant_id=? AND e.status='active' "
-                "AND (e.entity_a=? OR e.entity_b=?) "
-                "AND e.relation NOT IN (%s) LIMIT 1"
+                "WHERE e.rowid IN (SELECT rowid FROM edge WHERE entity_a=? "
+                "UNION ALL SELECT rowid FROM edge WHERE tenant_id=? AND entity_b=?) "
+                "AND +e.tenant_id=? AND +e.status='active' "
+                "AND e.relation NOT IN (%s) ORDER BY e.rowid LIMIT 1"
                 % ",".join("?" * len(_GENERIC_SELF_RELATIONS)),
-                (self.tenant_id, pid, pid, *_GENERIC_SELF_RELATIONS)).fetchone()
+                (pid, self.tenant_id, pid, self.tenant_id,
+                 *_GENERIC_SELF_RELATIONS)).fetchone()
             if e:
                 rel = e["relation"].replace("_", " ")
                 # From the subject's side "works at Zoho"; from the object's
-                # "Doshak works at" — never "works at Doshak" for the org.
+                # "Doshak works there" — never "works at Doshak" for the org.
+                end = relation_label(e["relation"], False)
                 hint = (f"{rel} {e['nb']}" if e["entity_a"] == pid
-                        else f"{e['na']} {rel}")
+                        else f"{e['na']} {end if end.endswith(' there') else rel}")
         if hint is None and self_edge:          # last resort: "your knows" beats nothing
             hint = self._self_hint(self_edge)
         return {"id": pid, "name": p["canonical_name"], "kind": p["kind"],
@@ -3034,7 +3050,11 @@ class Engine:
                 rel = _INVERSE_RELATIONS[rel]
             else:
                 return _SELF_SUBJECT_HINTS.get(rel, f"you: {rel.replace('_', ' ')}")
-        return f"your {rel.replace('_', ' ')}"
+        # What they are to you: "your parent", "your client" — or, where that
+        # is a phrase, "reports to you".
+        end = relation_label(rel, False)
+        return (end.replace("to them", "to you") if end.endswith("to them")
+                else f"your {end}")
 
     def merge_entity(self, dup_id: int, target_id: int) -> None:
         """User confirmed a gray-zone match: fold dup into target. Facts,
@@ -3883,7 +3903,7 @@ class Engine:
     def _due_fact(f, days_until: int, on: str | None = None) -> dict:
         """A pushed fact; `on` = the occurrence a series is pushed for (its
         event_date in the push — and the day its ledger row is for)."""
-        return {"fact_id": f["id"], "text": f["text"],
+        return {"fact_id": f["id"], "text": f["text"], "title": headline(f["text"]),
                 "is_loop": bool(f["is_loop"]), "days_until": days_until,
                 "event_date": on or f["event_date"], "event_time": f["event_time"],
                 "recurrence": f["recurrence"]}
@@ -3916,7 +3936,7 @@ class Engine:
         occurrence — THE occurrence read, under `_timed` (pushes) and `agenda`
         (the calendar): one-shots by their date, series by `_series_days`, both
         seeks on fact_dated. `where` narrows by fact (f) or entity (p) columns."""
-        sel = ("SELECT f.*, p.canonical_name FROM fact f JOIN entity p "
+        sel = ("SELECT f.*, p.canonical_name, p.kind FROM fact f JOIN entity p "
                "ON p.id=f.entity_id WHERE f.tenant_id=? AND f.status='active' "
                f"AND f.event_date IS NOT NULL {where} ")
         head = (self.tenant_id, *args)
@@ -3974,7 +3994,8 @@ class Engine:
         moved is not either — its copy stands on the new day. Each entry
         carries its precomputed `label`, `repeat` and `when` (invariant 11)
         and, for a loop, `done` (a series occurrence ticked off; an active
-        one-shot is open by definition)."""
+        one-shot is open by definition); someone's yearly day also says what
+        you gave them last (`gift`)."""
         if not 1 <= days <= AGENDA_MAX_DAYS:
             raise ValueError(f"days must be 1..{AGENDA_MAX_DAYS}")
         today = self.today_date(now)
@@ -3988,12 +4009,39 @@ class Engine:
             if how != "moved":
                 out.append(self._occurrence(r, day, today, how == "done"))
         out.sort(key=lambda o: (o["date"], o["time"] or "99:99", o["fact_id"]))
-        return out[:AGENDA_CAP]
+        out = out[:AGENDA_CAP]
+        theirs = {r["id"] for r, _ in occ if r["kind"] == "person"
+                  and r["recurrence"] == "yearly" and not r["is_loop"]}
+        given = self._last_given({o["entity_id"] for o in out
+                                  if o["fact_id"] in theirs}, today)
+        for o in out:
+            if o["fact_id"] in theirs:
+                o["gift"] = given.get(o["entity_id"], "no gift noted yet")
+        return out
+
+    def _last_given(self, entity_ids, today: _dt.date) -> dict[int, str]:
+        """{entity: "last gift: a saree, 9mo ago"} — what the user last gave
+        each of them, so a birthday never gets the same thing twice. Seeks
+        gift's (tenant, entity, status) index."""
+        ids, out = sorted(entity_ids), {}
+        for i in range(0, len(ids), 400):
+            chunk = ids[i:i + 400]
+            for r in self.con.execute(
+                    "SELECT entity_id, item, event_date FROM gift WHERE tenant_id=? "
+                    f"AND entity_id IN ({','.join('?' * len(chunk))}) "
+                    "AND status='active' AND +direction='given' "
+                    "ORDER BY coalesce(event_date, ''), id",
+                    (self.tenant_id, *chunk)):
+                when = (f", {self.day_delta_phrase(r['event_date'], today)}"
+                        if r["event_date"] else "")
+                out[r["entity_id"]] = f"last gift: {r['item']}{when}"
+        return out
 
     def _occurrence(self, r, day: _dt.date, today: _dt.date, done: bool) -> dict:
         iso = day.isoformat()
         return {"fact_id": r["id"], "entity_id": r["entity_id"],
                 "entity": r["canonical_name"], "text": r["text"],
+                "title": headline(r["text"]),
                 "category": r["category"], "date": iso, "label": date_label(iso),
                 "time": r["event_time"], "when": self.day_delta_phrase(iso, today),
                 "is_loop": bool(r["is_loop"]), "recurrence": r["recurrence"],
@@ -4047,6 +4095,7 @@ class Engine:
             out.append({
                 "fact_id": r["id"], "entity_id": r["entity_id"],
                 "entity": r["canonical_name"], "text": r["text"],
+                "title": headline(r["text"]),
                 "time": r["event_time"], "recurrence": r["recurrence"],
                 "repeat": repeat_label(r["recurrence"], r["event_date"]),
                 "days": cells,
@@ -4587,7 +4636,8 @@ class Engine:
         RECENT_DAYS, latest first) or `overdue` (only people past their rhythm,
         furthest past first, with `overdue_days`). The two activity views are
         bounded sets — a year of touches, the opt-in rhythms — never the graph.
-        Counts and last touch are read for the returned page only."""
+        Counts, last touch and the hint that tells namesakes apart
+        (`describe_entity`) are read for the returned page only."""
         if view not in ENTITY_VIEWS:
             raise ValueError(f"view: one of {', '.join(ENTITY_VIEWS)}")
         if kind is not None and kind not in KINDS:
@@ -4642,6 +4692,7 @@ class Engine:
                 (self.tenant_id, *args)).fetchone()
             out.append({"id": r["id"], "canonical_name": r["canonical_name"],
                         "kind": r["kind"], "facts": facts, "open_loops": loops,
+                        "hint": self.describe_entity(r["id"])["hint"],
                         "last_touch": touches.get(r["id"]),
                         **extra.get(r["id"], {})})
         return {"entities": out, "total": total}
@@ -4661,6 +4712,8 @@ class Engine:
         return {
             "entity_id": entity_id, "name": row["canonical_name"],
             "kind": row["kind"], "every_days": row["touch_every_days"],
+            "hint": (None if entity_id == self.self_id
+                     else self.describe_entity(entity_id)["hint"]),
             "also": [n for n in self.alias_names(entity_id)
                      if n.casefold() != row["canonical_name"].casefold()],
             "touchable": row["kind"] in TOUCHABLE_KINDS,
@@ -4755,6 +4808,10 @@ class Engine:
             "p.kind FROM edge e JOIN entity p ON p.id=e.entity_a "
             "WHERE e.tenant_id=? AND e.entity_b=? AND +e.status='active'",
             (tid, sid))]
+        for r in rels:                  # "your child", "where you work"
+            r["hint"] = self._self_hint({
+                "relation": r["relation"],
+                "entity_a": sid if r["direction"] == "out" else r["entity_id"]})
         rels.sort(key=lambda r: (r["relation"] == "knows", r["relation"],
                                  r["name"], r["entity_id"]))
         lo = (today - _dt.timedelta(days=PROFILE_DAYS - 1)).isoformat()

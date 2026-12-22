@@ -3,6 +3,7 @@
     {
       "canonical_name": "Arjun Rao",
       "facts": 5,
+      "hint": "your friend",
       "id": 1,
       "kind": "person",
       "last_touch": null,
@@ -11,6 +12,7 @@
     {
       "canonical_name": "Meera",
       "facts": 1,
+      "hint": "called",
       "id": 2,
       "kind": "person",
       "last_touch": {

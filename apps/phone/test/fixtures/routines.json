@@ -52,7 +52,8 @@
       "recurrence": "monthly",
       "repeat": "monthly on the 24th",
       "text": "pay rent",
-      "time": "09:00"
+      "time": "09:00",
+      "title": "Pay rent"
     },
     {
       "days": [
@@ -111,7 +112,8 @@
       "recurrence": "daily",
       "repeat": "daily",
       "text": "take BP meds",
-      "time": "23:59"
+      "time": "23:59",
+      "title": "Take BP meds"
     }
   ]
 }

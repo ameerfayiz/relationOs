@@ -3,6 +3,7 @@
     {
       "canonical_name": "Meera",
       "facts": 1,
+      "hint": "called",
       "id": 2,
       "kind": "person",
       "last_touch": {

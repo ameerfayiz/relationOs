@@ -131,15 +131,8 @@ class _You extends StatelessWidget {
           const SectionLabel('Your people'),
           Wrap(spacing: 8, runSpacing: 8, children: [
             for (final r in profile.relationships)
-              ActionChip(
-                avatar: Avatar(r.name, size: 24),
-                label: Text(r.direction == 'out' ? '${r.relationWords} · ${r.name}'
-                    : '${r.name} · ${r.relationWords}', style: Txt.body),
-                backgroundColor: Palette.chip,
-                side: BorderSide.none,
-                shape: const StadiumBorder(),
-                onPressed: () => _open(context, r.entityId, r.name),
-              ),
+              TieChip(r.name, relation: r.hint,
+                  onTap: () => _open(context, r.entityId, r.name)),
           ]),
         ],
         if (pattern != null && pattern.touches > 0) ...[

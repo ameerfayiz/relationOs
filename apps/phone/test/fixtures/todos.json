@@ -9,7 +9,9 @@
       "fact_id": 7,
       "is_loop": true,
       "label": "daily, 23:59",
-      "text": "take BP meds"
+      "said": "22 Dec",
+      "text": "take BP meds",
+      "title": "Take BP meds"
     },
     {
       "category": "evt",
@@ -20,18 +22,22 @@
       "fact_id": 6,
       "is_loop": true,
       "label": "monthly on the 24th, 09:00",
-      "text": "pay rent"
+      "said": "22 Dec",
+      "text": "pay rent",
+      "title": "Pay rent"
     },
     {
       "category": "evt",
       "entity": "me",
       "entity_id": 0,
       "event_date": "2026-12-22",
-      "event_time": "05:45",
+      "event_time": "05:59",
       "fact_id": 5,
       "is_loop": true,
-      "label": "Tue 22 Dec, 05:45",
-      "text": "call the plumber"
+      "label": "Tue 22 Dec, 05:59",
+      "said": "22 Dec",
+      "text": "call the plumber",
+      "title": "Call the plumber"
     },
     {
       "category": "evt",
@@ -42,7 +48,9 @@
       "fact_id": 3,
       "is_loop": true,
       "label": null,
-      "text": "return his tripod"
+      "said": "22 Dec",
+      "text": "return his tripod",
+      "title": "Return his tripod"
     }
   ],
   "next_before": null,

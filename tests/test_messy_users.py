@@ -3843,7 +3843,7 @@ def test_a_chip_reads_each_edge_from_the_right_side():
     e.ingest("person: Nisha; edge: user parent Nisha")
     e.ingest("org: Zohi; person: Doshak; edge: Doshak works_at Zohi")
     assert e.describe_entity(_pid(e, "Nisha"))["hint"] == "your child"
-    assert e.describe_entity(_pid(e, "Zohi"))["hint"] == "Doshak works at"
+    assert e.describe_entity(_pid(e, "Zohi"))["hint"] == "Doshak works there"
 
 
 # ============ the list maker: "all my…", "how many…", "every thing I…" =========
@@ -9122,3 +9122,115 @@ def test_today_names_its_day_in_the_users_clock(tmp_path):
         label = c.get("/v1/due-briefings", headers=h).json()["label"]
         after = dt.datetime.now(ZoneInfo(zone)).date()
         assert label in {f"{d:%a} {d.day} {d:%b}" for d in (before, after)}
+
+
+# ---- the screen reader, part two: the lists behind Today. Every label a
+# screen shows is the server's — a strip's weekday, what two people are to
+# each other, what a birthday got last year — so no client computes one.
+
+def test_a_week_strip_names_its_days_and_crosses_a_new_year(tmp_path):
+    c = _client(tmp_path)
+    h = tenant_headers("7")
+    page = c.get("/v1/agenda?start=2026-12-28&days=31", headers=h).json()
+    assert [(d["dow"], d["num"]) for d in page["strip"]] == [
+        ("Mon", "28"), ("Tue", "29"), ("Wed", "30"), ("Thu", "31"),
+        ("Fri", "1"), ("Sat", "2"), ("Sun", "3")]
+    assert page["strip"][0]["date"] == page["start"]
+    assert len(c.get("/v1/agenda?days=3", headers=h).json()["strip"]) == 3
+
+
+def test_a_birthday_says_what_you_gave_last_and_only_theirs():
+    e = _utc_engine()
+    e.ingest("person: Mom; fam: birthday @1960-05-03 !yearly; "
+             "gift: saree @2025-05-03")
+    e.ingest("person: Mom; gift: earrings; gift: a pen @2025-12-01")
+    e.con.execute("UPDATE gift SET direction='received' WHERE item='a pen'")
+    e.ingest("person: Leena; fam: birthday @1996-05-04 !yearly")
+    e.ingest("person: me; fam: anniversary @2020-05-05 !yearly")
+    e.ingest("person: Leena; loop: renew her pass @2026-05-06 !yearly")
+    e.con.execute("UPDATE fact SET created_at=?", (_ts(2026, 4, 1),))
+    items = e.agenda(31, dt.date(2026, 5, 1), now=_ts(2026, 5, 1))
+    says = {(i["entity"], i["text"]): i.get("gift") for i in items}
+    assert says[("Mom", "birthday")] == "last gift: saree, 12mo ago"
+    assert says[("Leena", "birthday")] == "no gift noted yet"
+    assert says[("me", "anniversary")] is None
+    assert says[("Leena", "renew her pass")] is None
+    e.con.execute("UPDATE gift SET status='stale' WHERE item='saree'")   # taken back
+    (mom,) = [i for i in e.agenda(31, dt.date(2026, 5, 1), now=_ts(2026, 5, 1))
+              if i["entity"] == "Mom"]
+    assert mom["gift"] == "last gift: earrings"
+
+
+def test_the_gift_read_seeks_and_never_crosses_users():
+    from relation_os.db import ensure_tenant
+    from tests.conftest import identity
+    a = _utc_engine("1")
+    b = Engine(a.con, RuleExtractor(), ensure_tenant(a.con, identity("2")))
+    b.ingest("person: Mom; gift: saree")
+    mom = b.con.execute("SELECT id FROM entity WHERE canonical_name='Mom'").fetchone()[0]
+    assert a._last_given({mom}, dt.date(2026, 5, 1)) == {}
+    seen = []
+    a.con.set_trace_callback(seen.append)
+    a._last_given({mom}, dt.date(2026, 5, 1))
+    a.con.set_trace_callback(None)
+    (sql,) = [s for s in seen if "FROM gift" in s]
+    plan = " ".join(r[3] for r in a.con.execute("EXPLAIN QUERY PLAN " + sql))
+    assert "tenant_id=? AND entity_id=? AND status=?" in plan
+
+
+def test_ties_read_right_from_both_ends(tmp_path):
+    c = _client(tmp_path)
+    h = tenant_headers("7")
+    c.post("/v1/notes", headers=h, json={"text": (
+        "person: Nisha; person: Boss Ravi; org: Zoho; edge: me parent Nisha; "
+        "edge: Kiran reports_to me; edge: Nisha works_at Zoho; edge: me friend Boss Ravi")})
+    near = c.get("/v1/graph?person=Nisha", headers=h).json()["edges"]
+    ends = {(e["a_name"], e["a_is"], e["b_name"], e["b_is"]) for e in near}
+    assert ("me", "parent", "Nisha", "child") in ends
+    assert ("Nisha", "works there", "Zoho", "workplace") in ends
+    ties = {r["name"]: r["hint"] for r in
+            c.get("/v1/facts?person=me", headers=h).json()["profile"]["relationships"]}
+    assert ties == {"Nisha": "your child", "Kiran": "reports to you",
+                    "Boss Ravi": "your friend"}
+
+
+def test_a_list_row_and_a_page_say_who_they_are(tmp_path):
+    c = _client(tmp_path)
+    h = tenant_headers("7")
+    c.post("/v1/notes", headers=h, json={"text":
+           "person: Arjun; hea: knee surgery; edge: me friend Arjun"})
+    c.post("/v1/notes", headers=h, json={"text": "person: Sahal; int: photographer"})
+    c.post("/v1/notes", headers=h, json={"text": "person: Blank"})
+    rows = {r["canonical_name"]: r for r in c.get("/v1/entities", headers=h).json()["entities"]}
+    assert {n: r["hint"] for n, r in rows.items()} == {
+        "Arjun": "your friend", "Sahal": "photographer", "Blank": None}
+    card = c.get(f"/v1/facts?entity_id={rows['Arjun']['id']}", headers=h).json()
+    assert card["hint"] == "your friend"
+    assert card["facts"][0]["title"] == "Knee surgery"
+    assert c.get("/v1/facts?person=me", headers=h).json()["hint"] is None
+
+
+def test_a_timeline_margin_names_the_year_once_it_is_another():
+    e = _utc_engine()
+    today = dt.date(2026, 1, 2)
+    assert e.said_label(_ts(2026, 1, 1), today) == "1 Jan"
+    assert e.said_label(_ts(2025, 12, 31), today) == "Dec 2025"
+    e.tz_name = "Asia/Kolkata"                      # already the 1st there
+    assert e.said_label(_ts(2025, 12, 31, 20), today) == "1 Jan"
+
+
+def test_saying_who_someone_is_never_reads_the_whole_graph():
+    """A page of People asks it once a row, so it seeks by person."""
+    e = _utc_engine()
+    for text in ("person: Arjun; edge: me friend Arjun", "person: Kiran; edge: Kiran works_at Zoho",
+                 "person: Sahal; int: chess", "person: Nobody"):
+        e.ingest(text)
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    hints = [e.describe_entity(r["id"])["hint"] for r in
+             e.con.execute("SELECT id FROM entity WHERE kind!='self' ORDER BY id").fetchall()]
+    e.con.set_trace_callback(None)
+    assert {"your friend", "works at Zoho", "Kiran works there", "chess", None} == set(hints)
+    for sql in (s for s in seen if "FROM edge" in s):
+        plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert not [p for p in plan if "edge_tenant" in p or p.startswith("SCAN edge")], plan

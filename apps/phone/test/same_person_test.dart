@@ -9,6 +9,7 @@ import 'package:relationos/features/you/files.dart';
 import 'package:relationos/features/you/recap_screen.dart';
 import 'package:relationos/features/you/settings_screen.dart';
 import 'package:relationos/ui/theme.dart';
+import 'package:relationos/ui/widgets.dart';
 
 import 'support.dart';
 
@@ -92,7 +93,7 @@ void main() {
     final s = await _show(tester, const PeopleScreen(), pairs.server());
     expect(find.text('Are these two the same person?'), findsOneWidget);
     final people = (fixture('entities')['entities']! as List).length;
-    expect(find.byType(ListTile), findsNWidgets(people));
+    expect(find.byType(CardRow), findsNWidgets(people));
     await tester.tap(find.text('Are these two the same person?'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Two people'));
@@ -110,7 +111,7 @@ void main() {
   testWidgets('a server older than the app still lists people', (tester) async {
     await _show(tester, const PeopleScreen(),
         FakeServer()..answers['GET /v1/same-person'] = refused(404, 'Not Found'));
-    expect(find.byType(ListTile), findsWidgets);
+    expect(find.byType(CardRow), findsWidgets);
   });
 
   testWidgets('an import that was not sure goes straight to asking', (tester) async {

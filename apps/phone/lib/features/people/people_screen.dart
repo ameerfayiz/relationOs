@@ -53,12 +53,10 @@ class _PeopleScreenState extends State<PeopleScreen> {
     final api = Services.of(context).api;
     final header = Row(children: [
       const Expanded(child: Text('People', style: Txt.title)),
-      SegmentedButton<bool>(
-        segments: const [ButtonSegment(value: false, label: Text('List')),
-          ButtonSegment(value: true, label: Text('Map'))],
-        selected: {_map},
-        showSelectedIcon: false,
-        onSelectionChanged: (s) => setState(() => _map = s.first),
+      SizedBox(
+        width: 156,
+        child: Segments(options: const [(false, 'List'), (true, 'Map')], selected: _map,
+            onChanged: (map) => setState(() => _map = map)),
       ),
     ]);
     if (_map) {
@@ -99,12 +97,8 @@ class _PeopleScreenState extends State<PeopleScreen> {
                       builder: (_) => const NewCircleScreen()))),
             ])
           // Only people are called, met or overdue.
-          else if (_kind != 'thing') SegmentedButton<String>(
-            segments: [for (final (v, l) in _views) ButtonSegment(value: v, label: Text(l))],
-            selected: {_view},
-            showSelectedIcon: false,
-            onSelectionChanged: (s) => setState(() => _view = s.first),
-          ),
+          else if (_kind != 'thing') Segments(options: _views, selected: _view,
+              onChanged: (view) => setState(() => _view = view)),
         ]),
       ),
       Expanded(
@@ -189,30 +183,36 @@ class _PagedPeopleState extends State<_PagedPeople> {
             return ListView(children: [EmptyState(title: widget.emptyTitle,
                 body: 'Tell me about someone and they will appear here.')]);
           }
-          return ListView.builder(
+          final more = _rows.length < _total;
+          return CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
-            itemCount: _rows.length + (_rows.length < _total ? 1 : 0) + (_pairs > 0 ? 1 : 0),
-            itemBuilder: (context, at) {
-              if (at == 0 && _pairs > 0) {
-                return Padding(padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: SamePersonBanner(_pairs));
-              }
-              final i = at - (_pairs > 0 ? 1 : 0);
-              if (i == _rows.length) {
-                unawaited(_more());
-                return const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Center(child: Pip(mood: Mood.think, size: 40)),
-                );
-              }
-              return _PersonRow(_rows[i]);
-            },
+            slivers: [
+              if (_pairs > 0)
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  sliver: SliverToBoxAdapter(child: SamePersonBanner(_pairs)),
+                ),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
+                sliver: SliverRowCard(
+                  count: _rows.length + (more ? 1 : 0),
+                  row: (context, i) {
+                    if (i < _rows.length) return _PersonRow(_rows[i]);
+                    unawaited(_more());
+                    return const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Center(child: Pip(mood: Mood.think, size: 40)),
+                    );
+                  },
+                ),
+              ),
+            ],
           );
         },
       );
 }
 
+/// Who, what tells them apart, and how long since you talked.
 class _PersonRow extends StatelessWidget {
   const _PersonRow(this.row);
 
@@ -220,21 +220,23 @@ class _PersonRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final touch = row.lastTouch;
-    final sub = [
-      if (row.kind != 'person') row.kind,
-      if (row.overdueDays case final d?) '$d days past your rhythm',
-      if (touch != null) '${touch.channel} ${touch.ago}',
-      if (row.openLoops > 0) '${row.openLoops} open',
-    ].join(' · ');
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+    final ago = row.lastTouch?.ago;
+    final late = row.overdueDays;
+    return CardRow(
       leading: Avatar(row.name),
-      title: Text(row.name, style: Txt.strong),
-      subtitle: sub.isEmpty ? null : Text(sub, style: Txt.small),
-      trailing: const Icon(Icons.chevron_right_rounded, color: Palette.muted),
+      title: row.name,
+      detail: [
+        if (row.kind != 'person') row.kind,
+        ?row.hint,
+        if (late != null) '$late days past your rhythm',
+        if (row.openLoops > 0) '${row.openLoops} open',
+      ].join(' · '),
       onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => PersonScreen(row.id, row.name))),
+      trailing: [
+        if (late != null) Tag(ago ?? 'not yet', Palette.coral)
+        else if (ago != null) Text(ago, style: Txt.sub),
+      ],
     );
   }
 }

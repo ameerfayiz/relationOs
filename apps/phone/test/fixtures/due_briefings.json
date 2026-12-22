@@ -5,14 +5,15 @@
         {
           "days_until": 0,
           "event_date": "2026-12-22",
-          "event_time": "05:45",
+          "event_time": "05:59",
           "fact_id": 5,
           "is_loop": true,
           "recurrence": null,
-          "text": "call the plumber"
+          "text": "call the plumber",
+          "title": "Call the plumber"
         }
       ],
-      "detail": "call the plumber, today at 05:45",
+      "detail": "call the plumber, today at 05:59",
       "entity": "me",
       "entity_id": 0,
       "lead": "me — coming up",
@@ -28,7 +29,8 @@
           "fact_id": 2,
           "is_loop": false,
           "recurrence": null,
-          "text": "knee surgery"
+          "text": "knee surgery",
+          "title": "Knee surgery"
         }
       ],
       "detail": "knee surgery, in 2d",
@@ -43,14 +45,15 @@
         {
           "days_until": 0,
           "event_date": "2026-12-22",
-          "event_time": "05:45",
+          "event_time": "05:59",
           "fact_id": 5,
           "is_loop": true,
           "recurrence": null,
-          "text": "call the plumber"
+          "text": "call the plumber",
+          "title": "Call the plumber"
         }
       ],
-      "detail": "05:45",
+      "detail": "05:59",
       "entity": "me",
       "entity_id": 0,
       "lead": "call the plumber",
@@ -66,7 +69,8 @@
           "fact_id": 4,
           "is_loop": false,
           "recurrence": null,
-          "text": "called"
+          "text": "called",
+          "title": "Called"
         }
       ],
       "detail": "60 days · you aim for monthly",

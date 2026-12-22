@@ -198,9 +198,9 @@ void main() {
   testWidgets('Routines: the strip, done of due, and a chip only when today is open',
       (tester) async {
     final s = await _show(tester, const RoutinesScreen());
-    expect(find.text('take BP meds'), findsOneWidget);
-    expect(find.text('Done today'), findsOneWidget, reason: 'the rent is not due today');
-    await tester.tap(find.text('Done today'));
+    expect(find.text('Take BP meds'), findsOneWidget);
+    expect(find.text('Done for today'), findsOneWidget, reason: 'the rent is not due today');
+    await tester.tap(find.text('Done for today'));
     await tester.pumpAndSettle();
     expect(_last(s, 'POST', '/v1/loops/').path, '/v1/loops/7/resolve');
   });
@@ -208,7 +208,7 @@ void main() {
   testWidgets('People: the page from the server, and the search goes to it', (tester) async {
     final s = await _show(tester, const PeopleScreen());
     expect(find.text('Arjun Rao'), findsOneWidget);
-    expect(find.textContaining('call 9w ago'), findsOneWidget);
+    expect(find.text('9w ago'), findsOneWidget);
     await tester.enterText(find.byType(TextField), 'arj');
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpAndSettle();

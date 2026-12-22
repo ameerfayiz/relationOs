@@ -155,7 +155,7 @@ void main() {
 
   testWidgets('the week is one tap from Coming up', (tester) async {
     await _show(tester, const UpcomingScreen(), server: FakeServer());
-    await _open(tester, find.text('See the week'), WeekScreen);
+    await _open(tester, find.text('Week'), WeekScreen);
   });
 
   for (final (why, says) in [

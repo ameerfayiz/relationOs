@@ -22,7 +22,7 @@ class _TodosScreenState extends State<TodosScreen> {
   /// never leaves a stale page behind.
   int _pages = 1;
 
-  Future<(List<CardFact>, int, bool)> _load() async {
+  Future<(List<CardFact>, bool)> _load() async {
     final api = Services.of(context).api;
     final facts = <CardFact>[];
     int? before;
@@ -34,62 +34,78 @@ class _TodosScreenState extends State<TodosScreen> {
       before = page.nextBefore;
       if (before == null) break;
     }
-    return (facts, total, before != null);
+    if (mounted) setState(() => _total = total);
+    return (facts, before != null);
   }
+
+  /// How many, for the bar; null until the first answer.
+  int? _total;
 
   @override
   Widget build(BuildContext context) {
     final Services(:api, :composer) = Services.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('To-dos')),
-      body: Loader<(List<CardFact>, int, bool)>(
+      appBar: AppBar(title: const Text('To-dos'), actions: [
+        if (_total case final total? when total > 0)
+          Padding(
+            padding: const EdgeInsets.only(right: 16),
+            child: Tag('$total open', Palette.purple),
+          ),
+      ]),
+      body: Loader<(List<CardFact>, bool)>(
         key: ValueKey(_pages),
         load: _load,
         builder: (context, data, _) {
-          final (facts, total, more) = data;
-          return ListView(
+          final (facts, more) = data;
+          if (facts.isEmpty) {
+            return ListView(children: const [
+              EmptyState(title: 'Nothing open',
+                  body: 'Say “remind me to return Arjun\'s book” and it lands here.'),
+            ]);
+          }
+          return CustomScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 48),
-            children: [
-              if (facts.isEmpty)
-                const EmptyState(title: 'Nothing open',
-                    body: 'Say “remind me to return Arjun\'s book” and it lands here.')
-              else ...[
-                Row(children: [
-                  Expanded(child: Text('$total open', style: Txt.strong)),
-                  Pill('I finished something',
-                      onPressed: () => composer.start('I finished ')),
-                ]),
-                const SizedBox(height: 10),
-              ],
-              for (final f in facts)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Bubble(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    onTap: () => WhyScreen.open(context, f.factId),
-                    child: Row(children: [
-                      IconButton(
-                        tooltip: 'Done',
-                        icon: Icon(Icons.radio_button_unchecked_rounded,
-                            color: Palette.mint.ink),
-                        onPressed: () => act(context, () => api.resolveLoop(f.factId),
-                            done: '✓ done'),
-                      ),
-                      Expanded(
-                        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                          Text(f.text, style: Txt.strong),
-                          if ([
-                            if (f.entity != 'me') f.entity, ?f.label,
-                          ] case final sub when sub.isNotEmpty)
-                            Text(sub.join(' · '), style: Txt.small),
-                        ]),
-                      ),
-                    ]),
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                sliver: SliverToBoxAdapter(
+                  child: Notice(
+                    tone: Palette.purple,
+                    leading: const RoundIcon(Icons.mic_none_rounded, Palette.met,
+                        size: 44),
+                    title: 'I finished something',
+                    detail: 'Say it, and Pip offers to tick it off',
+                    onTap: () => composer.start('I finished '),
                   ),
                 ),
-              if (more)
-                Center(child: Pill('Show more', onPressed: () => setState(() => _pages++))),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                sliver: SliverRowCard(
+                  count: facts.length,
+                  row: (context, i) {
+                    final f = facts[i];
+                    return CardRow(
+                      leading: TickRing(onPressed: () => act(context,
+                          () => api.resolveLoop(f.factId), done: '✓ done')),
+                      title: f.title,
+                      detail: [
+                        if (f.entity != 'me') f.entity,
+                        if (f.label case final label?) label
+                        else if (f.said case final said?) 'since $said',
+                      ].join(' · '),
+                      onTap: () => WhyScreen.open(context, f.factId),
+                    );
+                  },
+                ),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 48),
+                sliver: SliverToBoxAdapter(
+                  child: !more ? null : Center(child: Pill('Show more',
+                      onPressed: () => setState(() => _pages++))),
+                ),
+              ),
             ],
           );
         },

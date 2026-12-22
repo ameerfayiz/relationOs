@@ -2,54 +2,66 @@
   "edges": [
     {
       "a": 0,
+      "a_is": "spouse",
       "a_name": "me",
       "attrs": null,
       "b": 5,
+      "b_is": "spouse",
       "b_name": "Disha",
       "edge_id": 6,
       "relation": "spouse"
     },
     {
       "a": 0,
+      "a_is": "friend",
       "a_name": "me",
       "attrs": null,
       "b": 2,
+      "b_is": "friend",
       "b_name": "Meera",
       "edge_id": 3,
       "relation": "friend"
     },
     {
       "a": 0,
+      "a_is": "friend",
       "a_name": "me",
       "attrs": null,
       "b": 1,
+      "b_is": "friend",
       "b_name": "Arjun Rao",
       "edge_id": 1,
       "relation": "friend"
     },
     {
       "a": 2,
+      "a_is": "member",
       "a_name": "Meera",
       "attrs": null,
       "b": 4,
+      "b_is": "circle",
       "b_name": "Book club",
       "edge_id": 5,
       "relation": "member_of"
     },
     {
       "a": 1,
+      "a_is": "member",
       "a_name": "Arjun Rao",
       "attrs": null,
       "b": 4,
+      "b_is": "circle",
       "b_name": "Book club",
       "edge_id": 4,
       "relation": "member_of"
     },
     {
       "a": 2,
+      "a_is": "works there",
       "a_name": "Meera",
       "attrs": null,
       "b": 3,
+      "b_is": "workplace",
       "b_name": "Zoho",
       "edge_id": 2,
       "relation": "works_at"
@@ -93,7 +105,7 @@
       "name": "Book club"
     },
     {
-      "hint": "Meera works at",
+      "hint": "Meera works there",
       "id": 3,
       "importance": 1.0,
       "kind": "org",

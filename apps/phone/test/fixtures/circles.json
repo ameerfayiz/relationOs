@@ -3,6 +3,7 @@
     {
       "canonical_name": "Book club",
       "facts": 0,
+      "hint": "Arjun Rao member of",
       "id": 4,
       "kind": "group",
       "last_touch": null,

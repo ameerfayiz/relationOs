@@ -2,9 +2,11 @@
   "edges": [
     {
       "a": 0,
+      "a_is": "friend",
       "a_name": "me",
       "attrs": null,
       "b": 1,
+      "b_is": "friend",
       "b_name": "Arjun Rao",
       "edge_id": 1,
       "relation": "friend"

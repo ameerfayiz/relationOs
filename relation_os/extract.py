@@ -1062,6 +1062,13 @@ def date_label(date_iso: str, weekday: bool = True) -> str:
     return f"{_WEEKDAYS[d.weekday()][:3]} {md}" if weekday else md
 
 
+def calendar_day(date_iso: str) -> dict:
+    """One cell of a calendar strip, its weekday and number precomputed:
+    {"date": "2026-07-24", "dow": "Fri", "num": "24"}."""
+    dow, num, _ = date_label(date_iso).split(" ")
+    return {"date": date_iso, "dow": dow, "num": num}
+
+
 def _ordinal(n: int) -> str:
     return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
 

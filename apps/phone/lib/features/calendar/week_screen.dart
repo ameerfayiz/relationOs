@@ -45,7 +45,6 @@ class _Week extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final api = Services.of(context).api;
     final days = <String, List<AgendaItem>>{};
     for (final i in agenda.items) {
       days.putIfAbsent(i.date, () => []).add(i);
@@ -67,39 +66,34 @@ class _Week extends StatelessWidget {
               body: 'Plans, birthdays and routines you tell me show up here.'),
         for (final MapEntry(key: _, value: items) in days.entries) ...[
           SectionLabel('${items.first.label} · ${items.first.when}'),
-          for (final i in items)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: Bubble(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                child: Row(children: [
-                  SizedBox(
-                    width: 52,
-                    child: Text(i.time ?? '', style: Txt.small),
-                  ),
-                  Expanded(
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(i.text, style: Txt.strong.copyWith(
-                          decoration: i.done == true ? TextDecoration.lineThrough : null)),
-                      Text([if (i.entity != 'me') i.entity, ?i.repeat].join(' · '),
-                          style: Txt.small),
-                    ]),
-                  ),
-                  if (i.done == true)
-                    Icon(Icons.check_circle_rounded, color: Palette.mint.ink)
-                  else if (agenda.canTick(i))
-                    IconButton(
-                      tooltip: 'Done',
-                      icon: Icon(Icons.check_circle_outline_rounded, color: Palette.mint.ink),
-                      onPressed: () => act(context, () => api.resolveLoop(i.factId),
-                          done: '✓ done'),
-                    )
-                  else if (i.isLoop && i.recurrence != null && i.date.compareTo(agenda.today) < 0)
-                    Icon(Icons.close_rounded, color: Palette.coral.ink, semanticLabel: 'missed'),
-                ]),
-              ),
-            ),
+          RowCard([for (final i in items) _row(context, i)]),
         ],
+      ],
+    );
+  }
+
+  Widget _row(BuildContext context, AgendaItem i) {
+    final api = Services.of(context).api;
+    final mine = i.entity == 'me';
+    final missed = i.isLoop && i.done != true && i.recurrence != null
+        && i.date.compareTo(agenda.today) < 0;
+    return CardRow(
+      leading: mine
+          ? RoundIcon(i.isLoop ? Icons.check_rounded : Icons.event_rounded,
+              i.isLoop ? Palette.purple : Palette.blue, size: 38)
+          : Avatar(i.entity, size: 38),
+      title: i.title,
+      struck: i.done == true,
+      detail: [?i.time, if (!mine) i.entity,
+        if (i.recurrence != 'yearly') ?i.repeat].join(' · '),
+      trailing: [
+        if (i.done == true)
+          Icon(Icons.check_circle_rounded, color: Palette.mint.ink, semanticLabel: 'done')
+        else if (agenda.canTick(i))
+          TickRing(onPressed: () => act(context, () => api.resolveLoop(i.factId),
+              done: '✓ done'))
+        else if (missed)
+          Icon(Icons.close_rounded, color: Palette.coral.ink, semanticLabel: 'missed'),
       ],
     );
   }

@@ -128,8 +128,9 @@ from .sessions import Session, SessionStore, clean_device
 from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
 from .engine import (AGENDA_MAX_DAYS, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
-                     IdempotencyConflict, check_client_key)
-from .extract import KINDS, ExtractionError, date_label, tag_transcript
+                     IdempotencyConflict, check_client_key, headline)
+from .extract import (KINDS, ExtractionError, calendar_day, date_label,
+                      relation_label, tag_transcript)
 from .llm import ProviderError
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
@@ -1322,8 +1323,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 page = f"LIMIT {limit + 1}"       # one more: is there a next page?
             rows = con.execute(
                 "SELECT f.id, f.entity_id, f.text, f.category, f.is_loop, "
-                "f.event_date, f.event_time, f.recurrence, p.canonical_name "
-                "FROM fact f JOIN entity p ON p.id=f.entity_id "
+                "f.event_date, f.event_time, f.recurrence, f.created_at, "
+                "p.canonical_name FROM fact f JOIN entity p ON p.id=f.entity_id "
                 "WHERE f.tenant_id=? AND f.status='active' " + where
                 + "ORDER BY f.id DESC " + page,
                 (eng.tenant_id, *args)).fetchall()
@@ -1334,7 +1335,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             # Scoped to one entity, the listing is that person's card: who it
             # is (the id a one-tap touch names), when you last talked, the
             # rhythm in force, the briefing, contact details and gifts.
-            card = {}
+            card, today = {}, eng.today_date()
             if entity_id is not None:
                 card = eng.card(entity_id)
                 card["last_touch"] = _touch_body(eng, card["last_touch"])
@@ -1343,6 +1344,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {**paging, **total, "facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
              "entity_id": r["entity_id"], "label": eng.fact_label(r),
+             "title": headline(r["text"]), "said": eng.said_label(r["created_at"], today),
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
              "event_date": r["event_date"], "event_time": r["event_time"]}
@@ -1363,7 +1365,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 raise HTTPException(404, str(exc)) from None
 
     def _edge_rows(edges) -> list[dict]:
-        """Graph edges as /graph answers them."""
+        """Graph edges as /graph answers them; `a_is`/`b_is` = what each end is
+        to the other ("child"/"parent"), to print beside its name as is."""
         out_edges = []
         for e in edges:
             try:
@@ -1375,6 +1378,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "a": e["entity_a"], "a_name": e["na"],
                 "relation": e["relation"],
                 "b": e["entity_b"], "b_name": e["nb"],
+                "a_is": relation_label(e["relation"], False),
+                "b_is": relation_label(e["relation"], True),
                 "attrs": attrs or None,
             })
         return out_edges
@@ -1669,13 +1674,16 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # Browsing is the server's arithmetic (invariant 11): `prev`/`next` are
         # the starts of the spans either side, `label` names this one, and
         # `today` says which day a routine's done tap would settle — a client
-        # follows them, never adds days to a date itself.
+        # follows them, never adds days to a date itself. `strip` is the span's
+        # first week, a cell a day.
         step = _dt.timedelta(days=days)
         end = first + _dt.timedelta(days=days - 1)
         return {"start": first.isoformat(), "end": end.isoformat(), "days": days,
                 "today": today.isoformat(),
                 "prev": (first - step).isoformat(), "next": (first + step).isoformat(),
                 "label": f"{date_label(first.isoformat())} – {date_label(end.isoformat())}",
+                "strip": [calendar_day((first + _dt.timedelta(days=i)).isoformat())
+                          for i in range(min(days, 7))],
                 "items": items}
 
     @api.get("/routines")

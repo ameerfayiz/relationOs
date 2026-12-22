@@ -5,14 +5,15 @@
         {
           "days_until": 0,
           "event_date": "2026-12-22",
-          "event_time": "06:50",
+          "event_time": "07:04",
           "fact_id": 13,
           "is_loop": true,
           "recurrence": null,
-          "text": "call the plumber"
+          "text": "call the plumber",
+          "title": "Call the plumber"
         }
       ],
-      "detail": "call the plumber, today at 06:50",
+      "detail": "call the plumber, today at 07:04",
       "entity": "me",
       "entity_id": 0,
       "lead": "me — coming up",
@@ -31,7 +32,8 @@
           "fact_id": 10,
           "is_loop": false,
           "recurrence": "yearly",
-          "text": "birthday"
+          "text": "birthday",
+          "title": "Birthday"
         }
       ],
       "detail": "birthday, in 2d",
