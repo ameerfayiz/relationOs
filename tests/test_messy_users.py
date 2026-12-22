@@ -7934,6 +7934,155 @@ def test_the_map_shows_your_ties_and_the_chain_to_someone_far():
     assert lone["nodes"][0]["hint"] == "golf"
 
 
+def _ways(chains):
+    return [[s["name"] for s in c] for c in chains]
+
+
+def test_every_way_you_reach_someone_is_shown_not_the_first_saved():
+    """Riswan and you share a workplace AND a college; the map lit up only
+    the one that happened to be saved first."""
+    e = make_engine()
+    _web(e, ["me works_at Voicestack", "me studied_at Mace College",
+             "Riswan studied_at Mace College", "Riswan works_at Voicestack"])
+    riswan = _pid(e, "Riswan")
+    m = e.neighborhood(riswan)
+    assert _ways(m["paths"]) == [["Voicestack", "Riswan"], ["Mace College", "Riswan"]]
+    assert [[s["relation"] for s in c] for c in m["paths"]] == [
+        ["workplace", "works there"], ["place of study", "studied there"]]
+    assert m["path"] == m["paths"][0] and m["more_paths"] is False
+    # Leading the place too is no other way there; a third way is.
+    _web(e, ["me leads Voicestack", "me friend Sahal", "Sahal friend Nihal",
+             "Nihal friend Riswan"])
+    assert _ways(e.neighborhood(riswan)["paths"]) == [
+        ["Voicestack", "Riswan"], ["Mace College", "Riswan"], ["Sahal", "Nihal", "Riswan"]]
+    # A friend's way to the same workplace tells nothing new.
+    _web(e, ["me friend Dilna", "Dilna works_at Voicestack"])
+    assert len(e.neighborhood(riswan)["paths"]) == 3
+    # Knowing them directly hides none of it.
+    _web(e, ["me friend Riswan"])
+    assert _ways(e.neighborhood(riswan)["paths"])[:3] == [
+        ["Riswan"], ["Voicestack", "Riswan"], ["Mace College", "Riswan"]]
+    # The question in the chat reads the same ways.
+    from relation_os.answer import Synthesizer
+    ctx = Synthesizer(e, None).prepare("how do I know Riswan?").context
+    assert ctx.count("PATH me") == 3
+    # What was taken back is no way.
+    college = e.con.execute("SELECT rowid FROM edge WHERE entity_a=? AND "
+                            "relation='studied_at'", (riswan,)).fetchone()[0]
+    e.con.execute("UPDATE edge SET status='stale' WHERE rowid=?", (college,))
+    assert ["Mace College", "Riswan"] not in _ways(e.neighborhood(riswan)["paths"])
+
+
+def test_more_ways_than_a_map_shows_says_so():
+    from relation_os.engine import GRAPH_PATHS
+    e = make_engine()
+    _web(e, [x for i in range(GRAPH_PATHS) for x in (f"me friend F{i}", f"F{i} friend Riswan")])
+    m = e.neighborhood(_pid(e, "Riswan"))
+    assert len(m["paths"]) == GRAPH_PATHS and m["more_paths"] is False
+    _web(e, ["me friend Extra", "Extra friend Riswan"])
+    m = e.neighborhood(_pid(e, "Riswan"))
+    assert len(m["paths"]) == GRAPH_PATHS and m["more_paths"] is True
+    assert e.neighborhood(e.self_id)["paths"] == []
+
+
+def _ways_by_the_book(beside, a, b, depth, limit, detour):
+    """`Engine.paths`' promise, spelled out over every simple chain there is."""
+    every, todo = [], [(a,)]
+    while todo:
+        chain = todo.pop()
+        if chain[-1] == b:
+            every.append(chain[1:])
+        elif len(chain) <= depth:
+            todo += [(*chain, n) for n in dict.fromkeys(beside[chain[-1]]) if n not in chain]
+    rank = {n: {m: i for i, m in enumerate(dict.fromkeys(near))} for n, near in beside.items()}
+    every.sort(key=lambda c: (len(c), [rank[x][y] for x, y in zip((a, *c), c)]))
+    out, used = [], set()
+    while every and len(out) < limit:
+        shortest = len(every[0])
+        if out and shortest > len(out[0]) + detour:
+            break
+        now = [c for c in every if len(c) == shortest]
+        out += now[:limit - len(out)]
+        used |= {n for c in now for n in c[:-1]}
+        every = [c for c in every if len(c) > shortest and not used & set(c)]
+    return out
+
+
+def test_the_ways_between_any_two_people_are_what_a_plain_search_finds():
+    """Random webs — cycles, two relations on one pair, islands — asked in
+    both directions at every depth."""
+    from random import Random
+
+    from relation_os.engine import PATH_DETOUR
+    several = longer = 0
+    for seed in range(40):
+        rng, e = Random(seed), make_engine()
+        e.ingest("person: me; int: chess")
+        n = rng.randint(4, 11)
+        ids = [e.self_id] + [e.con.execute(
+            "INSERT INTO entity(tenant_id,kind,canonical_name,created_at) VALUES(?,'person',?,0)",
+            (e.tenant_id, f"P{i}")).lastrowid for i in range(n)]
+        beside = {i: [] for i in ids}
+        for _ in range(rng.randint(n - 2, 2 * n)):
+            a, b = rng.sample(ids, 2)
+            stale = rng.random() < .1
+            done = e.con.execute(
+                "INSERT OR IGNORE INTO edge(tenant_id,entity_a,entity_b,relation,status,"
+                "source_note_id,created_at) VALUES(?,?,?,?,?,1,0)",
+                (e.tenant_id, a, b, rng.choice(["friend", "colleague", "knows"]),
+                 "stale" if stale else "active")).rowcount
+            if done and not stale:
+                beside[a].append(b)
+                beside[b].append(a)
+        for a in ids:
+            for b in ids:
+                depth, limit = rng.randint(1, 6), rng.randint(1, 6)
+                got = [tuple(x for _, _, x in c) for c in e.paths(a, b, depth, limit)]
+                want = [] if a == b else _ways_by_the_book(
+                    beside, a, b, depth, limit, PATH_DETOUR)
+                assert got == want, (seed, a, b, depth, limit)
+                several += len(got) > 1
+                longer += bool(got) and len(got[-1]) > len(got[0])
+    assert several > 500 and longer > 200
+
+
+def test_the_ways_to_someone_do_not_walk_the_hub_you_are():
+    """You know 5,000 people who all live in one city: finding Riswan, two
+    hops away over a workplace, reads a handful of nodes — not your address
+    book, and never the tenant's edges."""
+    e = make_engine()
+    e.ingest("person: me; int: chess")
+    def add(name, kind="person"):
+        return e.con.execute(
+            "INSERT INTO entity(tenant_id,kind,canonical_name,created_at) VALUES(?,?,?,0)",
+            (e.tenant_id, kind, name)).lastrowid
+    def tie(a, rel, b):
+        e.con.execute("INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,"
+                      "created_at) VALUES(?,?,?,?,1,0)", (e.tenant_id, a, b, rel))
+    city, work, riswan = add("Kochi", "place"), add("Voicestack", "org"), add("Riswan")
+    for i in range(5000):
+        f = add(f"F{i}")
+        tie(e.self_id, "friend", f)
+        tie(f, "located_in", city)
+    tie(e.self_id, "works_at", work)
+    tie(riswan, "works_at", work)
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    found = e.paths(e.self_id, riswan)
+    e.con.set_trace_callback(None)
+    assert [[n for _, _, n in c] for c in found] == [[work, riswan]]
+    assert len(traced) <= 12, len(traced)
+    for sql in traced:
+        plan = " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "edge_tenant" not in plan and "SCAN" not in plan, plan
+    # Two of 5,000 friends over the city: the first few ways, not all of them.
+    traced.clear()
+    e.con.set_trace_callback(traced.append)
+    assert len(e.paths(e.self_id, city)) == 3
+    e.con.set_trace_callback(None)
+    assert len(traced) <= 40, len(traced)
+
+
 def test_a_hub_s_map_is_bounded_and_keeps_its_own_ties():
     """300 friends who also know each other: the map holds a screenful, all of
     it the hub's own ties, says there is more, and reads by node."""

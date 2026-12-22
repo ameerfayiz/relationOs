@@ -33,7 +33,8 @@ Object? _graph(Graph g) => [
       for (final n in g.nodes) [n.id, n.name, n.kind, n.isYou, n.shown, n.hint],
       for (final e in g.edges) [e.edgeId, e.a, e.b, e.aName, e.bName, e.relation, e.relationWords,
         e.aIs, e.bIs],
-      for (final s in g.path ?? const <GraphStep>[]) [s.id, s.name, s.relation],
+      g.morePaths,
+      for (final way in g.paths) [for (final s in way) [s.id, s.name, s.relation]],
     ];
 
 Object? _agenda(Agenda a) => [

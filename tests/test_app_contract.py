@@ -281,6 +281,8 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert [e["archived"] for e in live["entities_archived"]["entities"]] == [True]
     assert live["graph_me"]["edges"] and live["graph_me"]["path"] is None
     assert len(live["graph_far"]["path"]) == 2      # you -> Meera -> Zoho
+    assert live["graph_far"]["paths"] == [live["graph_far"]["path"]]
+    assert live["graph_me"]["paths"] == [] and live["graph_me"]["more_paths"] is False
     assert live["todos"]["total"] == len(live["todos"]["facts"]) > 0
     assert any(i["recurrence"] == "yearly" for i in live["agenda_month"]["items"])
     assert {q["reason"] for q in live["same_person"]["questions"]} == {"identifier", "name"}

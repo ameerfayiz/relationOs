@@ -1509,8 +1509,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         including SELF as 'me' so friend-of-a-friend chains are visible. `person` (or a resolved
         `entity_id`) narrows this to just that entity's connected
         neighborhood (`Engine.neighborhood`, 1 hop — with a hint per node, the
-        `path` from you to them and `more` when some ties are left out: what a
-        map draws; a larger `depth` adds their people's own ties, and
+        `paths` from you to them (`path` = the shortest) and `more` when some
+        ties are left out: what a map draws; a larger `depth` adds their people's own ties, and
         theirs, while `limit` has room): "/graph arjun" is a
         lookup of Arjun's own graph, not a whole-tenant dump — the same
         distinction `GET /facts?person=` already draws.

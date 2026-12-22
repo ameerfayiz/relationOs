@@ -39,14 +39,15 @@ int _lookIndex(String kind) => switch (kind) {
 /// button to get that back.
 class MapCanvas extends StatefulWidget {
   const MapCanvas({super.key, required this.graph, required this.middle, required this.picked,
-      required this.path, required this.onPick, required this.onManage});
+      required this.paths, this.way = 0, required this.onPick, required this.onManage});
 
   final Graph graph;
   final int middle;
   final int? picked;
 
-  /// Everyone on the way from you to the picked one.
-  final Set<int> path;
+  /// The ways from you to the picked one; [way] is the one that stands out.
+  final List<List<GraphStep>> paths;
+  final int way;
   final void Function(GraphNode) onPick;
   final void Function(GraphNode) onManage;
 
@@ -99,8 +100,9 @@ class _MapCanvasState extends State<MapCanvas> with SingleTickerProviderStateMix
       _adopt();
       _scene.style(before.scaler, before.direction);
       before.dispose();
-    } else if (old.picked != widget.picked || old.path != widget.path) {
-      _scene.light(widget.picked, widget.path);
+    } else if (old.picked != widget.picked || old.way != widget.way ||
+        !identical(old.paths, widget.paths)) {
+      _light();
     }
   }
 
@@ -108,9 +110,12 @@ class _MapCanvasState extends State<MapCanvas> with SingleTickerProviderStateMix
     final nodes = widget.graph.nodes;
     _physics.adopt(widget.middle, [for (final n in nodes) n.id],
         [for (final e in widget.graph.edges) (e.a, e.b)]);
-    _scene = _Scene(nodes, _physics)..light(widget.picked, widget.path);
+    _scene = _Scene(nodes, _physics);
+    _light();
     _wake();
   }
+
+  void _light() => _scene.light(widget.picked, widget.paths, widget.way);
 
   @override
   void dispose() {
@@ -361,6 +366,7 @@ class _Scene {
   _Scene(this.nodes, this.physics)
       : looks = Uint8List.fromList([for (final n in nodes) _lookIndex(n.kind)]),
         lit = Uint8List(nodes.length),
+        ties = Uint8List(physics.ties),
         seen = Float32List(2 * nodes.length),
         order = List.generate(nodes.length, (i) => i) {
     _byWeight();
@@ -374,6 +380,9 @@ class _Scene {
   final Uint8List lit;
   static const plain = 0, faint = 1, near = 2, onPath = 3, chosen = 4;
 
+  /// Per tie: how it is drawn, an index into [_MapPainter._ties].
+  final Uint8List ties;
+
   /// Where each was last seen, x and y in turn.
   final Float32List seen;
 
@@ -386,18 +395,33 @@ class _Scene {
 
   ({double size, bool round, Tone tone}) look(int i) => _looks[looks[i]];
 
-  void light(int? picked, Set<int> path) {
+  void light(int? picked, List<List<GraphStep>> paths, int way) {
     final p = picked == null ? null : physics.indexOf(picked);
+    final you = nodes.indexWhere((n) => n.isYou);
     lit.fillRange(0, lit.length, p == null ? plain : faint);
-    if (p != null) {
-      for (var t = 0; t < physics.ties; t++) {
-        final a = physics.tieA(t), b = physics.tieB(t);
-        if (a == p) lit[b] = near;
-        if (b == p) lit[a] = near;
+    // Each hop of each way, the one that stands out last: it wins a shared hop.
+    final hops = <(int, int), int>{};
+    for (final (i, path) in [...paths.indexed.where((w) => w.$1 != way),
+        ...paths.indexed.where((w) => w.$1 == way)]) {
+      int? from = you < 0 ? null : you;
+      for (final step in path) {
+        final to = physics.indexOf(step.id);
+        if (from != null && to != null) {
+          hops[(math.min(from, to), math.max(from, to))] =
+              i == way ? _MapPainter._path : _MapPainter._otherPath;
+        }
+        from = to;
       }
     }
-    for (final id in path) {
-      if (physics.indexOf(id) case final i?) lit[i] = onPath;
+    for (var t = 0; t < physics.ties; t++) {
+      final a = physics.tieA(t), b = physics.tieB(t);
+      final own = p != null && (a == p || b == p);
+      if (own) lit[a == p ? b : a] = near;
+      ties[t] = hops[(math.min(a, b), math.max(a, b))] ??
+          (p == null ? _MapPainter._plain : own ? _MapPainter._near : _MapPainter._faded);
+    }
+    for (final (a, b) in hops.keys) {
+      lit[a] = lit[b] = onPath;
     }
     if (p != null) lit[p] = chosen;
     _byWeight();
@@ -461,10 +485,11 @@ class _MapPainter extends CustomPainter {
   static const _ties = [
     (color: Color(0xFFDCCFE8), width: 2.0),
     (color: Color(0xFFEFE9F4), width: 2.0),
-    (color: Color(0xFFB9A2EC), width: 3.0),
-    (color: Color(0xFF6B4FA8), width: 4.0),
+    (color: Color(0xFFD9CCF3), width: 2.0),
+    (color: Color(0xFFA88EE0), width: 3.5),
+    (color: Color(0xFF6B4FA8), width: 4.5),
   ];
-  static const _faded = 1, _near = 2, _path = 3;
+  static const _plain = 0, _faded = 1, _near = 2, _otherPath = 3, _path = 4;
 
   /// Below this a node is a dot, above [_lettered] it has its initials.
   static const _dot = 14.0, _lettered = 24.0;
@@ -497,7 +522,7 @@ class _MapPainter extends CustomPainter {
   }
 
   void _drawTies(Canvas canvas, Size size) {
-    final physics = scene.physics, seen = scene.seen, light = scene.lit;
+    final physics = scene.physics, seen = scene.seen;
     final thin = camera.scale.clamp(.35, 1.0);
     // Two triangles a tie, one batch a style.
     final corners = [for (final _ in _ties) Float32List(12 * physics.ties)];
@@ -509,10 +534,7 @@ class _MapPainter extends CustomPainter {
           math.max(ay, by) < 0 || math.min(ay, by) > size.height) {
         continue;
       }
-      final la = light[a], lb = light[b];
-      final style = la >= _Scene.onPath && lb >= _Scene.onPath ? _path
-          : la == _Scene.chosen || lb == _Scene.chosen ? _near
-          : la == _Scene.plain ? 0 : _faded;
+      final style = scene.ties[t];
       final dx = bx - ax, dy = by - ay;
       final long = math.sqrt(dx * dx + dy * dy);
       if (long < .01) continue;
@@ -534,7 +556,7 @@ class _MapPainter extends CustomPainter {
       to[k++] = by - ny;
       used[style] = k;
     }
-    for (final style in const [_faded, 0, _near, _path]) {
+    for (final style in const [_faded, _plain, _near, _otherPath, _path]) {
       if (used[style] == 0) continue;
       final batch = ui.Vertices.raw(
           ui.VertexMode.triangles, Float32List.sublistView(corners[style], 0, used[style]));
@@ -582,7 +604,7 @@ class _MapPainter extends CustomPainter {
               Radius.circular(math.max(0, corner - (half - r)))),
           paint..color = color);
       shape(half, light == _Scene.chosen ? _ties[_path].color
-          : light == _Scene.onPath ? _ties[_near].color : Palette.surface);
+          : light == _Scene.onPath ? _ties[_otherPath].color : Palette.surface);
       shape(half - rim, faint ? Color.lerp(Palette.surface, look.tone.wash, .5)! : look.tone.wash);
       if (faint || 2 * half < _lettered) continue;
       final text = scene.initials(i);
