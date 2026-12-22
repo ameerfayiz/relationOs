@@ -4,7 +4,7 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/semantics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -97,8 +97,48 @@ Graph _friends(int count, {bool more = false}) => Graph({
           {'edge_id': i, 'a': i < 30 ? 0 : i % 29 + 1, 'b': i, 'a_name': '', 'b_name': '',
             'relation': 'friend', 'attrs': null},
       ],
-      'path': null, 'more': more,
+      'path': null, 'paths': <Object>[], 'more_paths': false, 'more': more,
     });
+
+/// You and Riswan share a workplace and a college.
+Json _twoWays() {
+  const names = ['me', 'Voicestack', 'College', 'Riswan', 'Sahal'];
+  Json step(int id, String relation) => {'id': id, 'name': names[id], 'relation': relation};
+  final work = [step(1, 'workplace'), step(3, 'works there')];
+  return {
+    'nodes': [
+      for (final (i, name) in names.indexed)
+        {'id': i, 'name': name, 'kind': i == 0 ? 'self' : i < 3 ? 'org' : 'person',
+          'importance': 1.0, 'hint': null},
+    ],
+    'edges': [
+      for (final (i, (a, b)) in const [(0, 1), (3, 1), (0, 2), (3, 2), (0, 4)].indexed)
+        {'edge_id': i, 'a': a, 'b': b, 'a_name': names[a], 'b_name': names[b],
+          'relation': 'knows', 'attrs': null},
+    ],
+    'path': work,
+    'paths': [work, [step(2, 'place of study'), step(3, 'studied there')]],
+    'more_paths': false, 'more': false,
+  };
+}
+
+/// The colour of the tie half way between each two.
+Future<List<Color>> _between(WidgetTester tester, List<(String, String)> ties) async {
+  final view = tester.renderObject<RenderRepaintBoundary>(
+      find.ancestor(of: find.byType(MapCanvas), matching: find.byType(RepaintBoundary)).first);
+  final (width, bytes) = (await tester.runAsync(() async {
+    final image = await view.toImage();
+    return (image.width, (await image.toByteData())!);
+  }))!;
+  return [
+    for (final (a, b) in ties)
+      () {
+        final at = view.globalToLocal(Offset.lerp(_spot(tester, a), _spot(tester, b), .5)!);
+        final k = 4 * (at.dy.round() * width + at.dx.round());
+        return Color.fromARGB(255, bytes.getUint8(k), bytes.getUint8(k + 1), bytes.getUint8(k + 2));
+      }(),
+  ];
+}
 
 void main() {
   group('the map', () {
@@ -150,6 +190,55 @@ void main() {
       expect(find.widgetWithText(Column, 'Meera'), findsWidgets);
     });
 
+    testWidgets('every way there is listed and lit; a tap on one makes it stand out',
+        (tester) async {
+      final s = FakeServer()..answers['GET /v1/graph'] = _twoWays();
+      await _show(tester, const MapView(), server: s);
+      expect(find.textContaining('WAYS YOU REACH'), findsNothing);
+      await tester.tapAt(_spot(tester, 'Riswan'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 WAYS YOU REACH RISWAN'), findsOneWidget);
+      Future<List<Color>> hops() => _between(tester, const [
+            ('You', 'Voicestack'), ('Voicestack', 'Riswan'),
+            ('You', 'College'), ('College', 'Riswan'), ('You', 'Sahal'),
+          ]);
+      final first = await hops();
+      expect(first[0], first[1], reason: 'one way, one colour, end to end');
+      expect(first[2], first[3], reason: 'the college way was half lit');
+      expect({first[0], first[2], first[4]}, hasLength(3),
+          reason: 'the one standing out, the other way, and what is no way');
+      await tester.tap(find.textContaining('College · place of study', findRichText: true));
+      await tester.pumpAndSettle();
+      final then = await hops();
+      expect(then, [first[2], first[2], first[0], first[0], first[4]]);
+      // Someone else since: none of it is left.
+      s.answers['GET /v1/graph'] = {..._twoWays(), 'path': null, 'paths': <Object>[]};
+      await tester.tapAt(_spot(tester, 'Sahal'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('WAYS YOU REACH'), findsNothing);
+    });
+
+    testWidgets('more ways than are shown says so; one hop is a direct tie', (tester) async {
+      final s = FakeServer()..answers['GET /v1/graph'] = {..._twoWays(), 'more_paths': true};
+      await _show(tester, const MapView(), server: s);
+      await tester.tapAt(_spot(tester, 'Riswan'));
+      await tester.pumpAndSettle();
+      expect(find.text('2+ WAYS YOU REACH RISWAN'), findsOneWidget);
+      s.answers['GET /v1/graph'] = {..._twoWays(),
+        'paths': [[{'id': 4, 'name': 'Sahal', 'relation': 'friend'}]]};
+      await tester.tapAt(_spot(tester, 'Sahal'));
+      await tester.pumpAndSettle();
+      expect(find.text('DIRECTLY CONNECTED'), findsOneWidget);
+    });
+
+    testWidgets('a server older than the app still shows the one way it knows', (tester) async {
+      final old = {..._twoWays()}..remove('paths')..remove('more_paths');
+      await _show(tester, const MapView(), server: FakeServer()..answers['GET /v1/graph'] = old);
+      await tester.tapAt(_spot(tester, 'Riswan'));
+      await tester.pumpAndSettle();
+      expect(find.text('HOW YOU REACH RISWAN · 2 STEPS'), findsOneWidget);
+    });
+
     testWidgets('someone put in the middle, then back to you', (tester) async {
       final s = await _show(tester, const MapView(), server: _mapServer());
       await tester.tapAt(_spot(tester, 'Zoho'));
@@ -179,7 +268,8 @@ void main() {
       final alone = FakeServer()
         ..answers['GET /v1/graph'] = {
           'nodes': [{'id': 0, 'name': 'me', 'kind': 'self', 'importance': 1.0, 'hint': null}],
-          'edges': <Object>[], 'path': null, 'more': false,
+          'edges': <Object>[], 'path': null, 'paths': <Object>[],
+          'more_paths': false, 'more': false,
         };
       await _show(tester, const MapView(), server: alone);
       expect(find.text('Nobody on the map yet'), findsOneWidget);
@@ -284,7 +374,7 @@ void main() {
             if (!gone.contains(e['a']) && !gone.contains(e['b'])) e]};
       }
       Widget map(Json graph) => MaterialApp(home: Scaffold(body: MapCanvas(
-          graph: Graph(graph), middle: 0, picked: null, path: const {},
+          graph: Graph(graph), middle: 0, picked: null, paths: const [],
           onPick: (_) {}, onManage: (_) {})));
       await tester.pumpWidget(map(all));
       await tester.pumpAndSettle();
@@ -316,7 +406,7 @@ void main() {
       await tester.binding.setSurfaceSize(const Size(400, 700));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       Widget map(Graph graph) => MaterialApp(home: Scaffold(body: MapCanvas(
-          graph: graph, middle: 0, picked: null, path: const {},
+          graph: graph, middle: 0, picked: null, paths: const [],
           onPick: (_) {}, onManage: (_) {})));
       await tester.pumpWidget(map(_friends(60)));
       await tester.pump(const Duration(milliseconds: 16));

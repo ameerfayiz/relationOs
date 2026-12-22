@@ -12,6 +12,7 @@ import time
 import zoneinfo
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import NamedTuple
 
 from . import embed, er
@@ -112,6 +113,9 @@ CALENDAR_AHEAD_DAYS = 90
 # the last RECENT_DAYS, latest first; people past their rhythm, furthest first;
 # what the user put away.
 ENTITY_VIEWS = ("name", "recent", "overdue", "archived")
+PATHS = 3              # ways from one entity to another a question is answered with
+PATH_DETOUR = 2        # hops another way may be longer than the shortest
+GRAPH_PATHS = 5        # ways to someone a map shows
 GRAPH_EDGES = 20       # ties a neighborhood shows unless asked for more
 GRAPH_MAX_EDGES = 3000 # ... and the most it ever does (one answer, not the graph)
 GRAPH_DEPTH = 6        # hops a map may reach
@@ -2880,41 +2884,79 @@ class Engine:
                 adj[n] = [(nb, rel, fwd) for _, nb, rel, fwd in lst]
 
     def paths(self, a: int, b: int, max_depth: int = 4,
-              limit: int = 3) -> list[list[tuple[str, bool, int]]]:
-        """Shortest connection chains a -> b, as [(relation, forward, node), ...].
+              limit: int = PATHS) -> list[list[tuple[str, bool, int]]]:
+        """The ways a -> b, shortest first, as [(relation, forward, node), ...].
 
-        BFS over the undirected edge view; `forward` preserves the stored
-        direction so callers can render 'me -friend-> X' vs 'X <-parent- Y'.
-        Returns up to `limit` paths, all of minimal length; [] if unreachable
-        within max_depth. Deterministic — the LLM only phrases the result.
+        Every shortest chain, then longer ones for as long as each is another
+        way: through nobody an earlier one goes through (a friend's friend at
+        the company you both work at is no news) and at most PATH_DETOUR hops
+        longer. No two pass the same people — two relations between one pair
+        are one way. At most `limit`; [] if unreachable within max_depth.
+        `forward` preserves the stored direction so callers can render
+        'me -friend-> X' vs 'X <-parent- Y'. Deterministic — the LLM only
+        phrases the result.
         """
-        if a == b:
-            return []
-        adj: dict[int, list[tuple[int, str, bool]]] = {}
         found: list[list[tuple[str, bool, int]]] = []
-        frontier: list[tuple[int, list[tuple[str, bool, int]]]] = [(a, [])]
-        seen = {a}
-        for _ in range(max_depth):
-            nxt: list[tuple[int, list[tuple[str, bool, int]]]] = []
-            level_seen: set[int] = set()
-            self._expand((node for node, _ in frontier), adj)
-            for node, path in frontier:
-                for nb, rel, fwd in adj[node]:
-                    if nb in seen:
-                        continue
-                    p2 = path + [(rel, fwd, nb)]
-                    if nb == b:
-                        found.append(p2)
-                        if len(found) >= limit:
-                            return found
-                        continue
-                    level_seen.add(nb)
-                    nxt.append((nb, p2))
-            if found:               # all shortest paths found at this depth
-                return found
-            seen |= level_seen
-            frontier = nxt
+        adj: dict[int, list[tuple[int, str, bool]]] = {}
+        used: set[int] = set()
+        while a != b and len(found) < limit:
+            direct = bool(found) and len(found[0]) == 1
+            chains = self._shortest(a, b, max_depth, limit - len(found),
+                                    adj, used, direct)
+            if not chains:
+                break
+            if not found:
+                max_depth = min(max_depth, len(chains[0]) + PATH_DETOUR)
+            found += chains
+            used.update(n for chain in chains for _, _, n in chain[:-1])
         return found
+
+    def _shortest(self, a: int, b: int, max_depth: int, limit: int, adj,
+                  without: set[int], indirect: bool,
+                  ) -> list[list[tuple[str, bool, int]]]:
+        """The first `limit` shortest chains a -> b through nobody in
+        `without` (nor the tie a-b itself when `indirect`), in edge order.
+        Searched from both ends, the smaller ring first, so a hub at one end
+        is not walked to find someone two hops away; `adj` is `_expand`'s and
+        outlives the call."""
+        def steps(n: int):
+            for nb, rel, fwd in adj[n]:
+                if nb not in without and not (indirect and {n, nb} == {a, b}):
+                    yield nb, rel, fwd
+
+        ahead, back = [{a}], [{b}]        # who stands i hops from a, and from b
+        known_a, known_b = {a}, {b}
+        while not (meet := ahead[-1] & back[-1]):
+            if len(ahead) + len(back) - 2 >= max_depth:
+                return []
+            rings, known = ((ahead, known_a) if len(ahead[-1]) <= len(back[-1])
+                            else (back, known_b))
+            self._expand(rings[-1], adj)
+            ring = {nb for n in rings[-1] for nb, _, _ in steps(n)} - known
+            if not ring:
+                return []
+            known |= ring
+            rings.append(ring)
+        # Who may stand at each hop: only those with a way on to b, so the
+        # walk below never turns back and reads just the chains it returns.
+        hops = [meet]
+        for ring in ahead[-2::-1]:
+            hops.append({n for n in ring if any(nb in hops[-1] for nb, _, _ in steps(n))})
+        hops = hops[::-1] + back[-2::-1]
+
+        def walk(n: int, hop: int):
+            if hop == len(hops):
+                yield []
+                return
+            self._expand((n,), adj)
+            stood: set[int] = set()
+            for nb, rel, fwd in steps(n):
+                if nb in hops[hop] and nb not in stood:
+                    stood.add(nb)
+                    for rest in walk(nb, hop + 1):
+                        yield [(rel, fwd, nb), *rest]
+
+        return list(islice(walk(a, 1), limit))
 
     def edges_within(self, roots: list[int], depth: int = 2,
                      cap: int = 20, current: bool = False) -> list[sqlite3.Row]:
@@ -2959,10 +3001,11 @@ class Engine:
         to those people's own ties, never to an edge that hangs off nothing on
         the map; nothing put away is on it. Each node of a map of up to
         GRAPH_HINTS carries the hint a "which X?" chip would (a larger one
-        leaves it to whoever is asked about), and `path` is the shortest chain
-        from the note-taker, each step with what it is to the one before
-        (`relation_label`); None when nothing connects you within `paths`'
-        depth. Bounded whatever the graph's size."""
+        leaves it to whoever is asked about). `paths` are the ways there from
+        the note-taker, shortest first (`Engine.paths`, ≤GRAPH_PATHS;
+        `more_paths` when there are others), each step with what it is to the
+        one before (`relation_label`); `path` is the first, None when nothing
+        connects you. Bounded whatever the graph's size."""
         edges = self.edges_within([entity_id], depth=1, cap=limit + 1, current=True)
         drawn = {e["id"] for e in edges}
         near = {entity_id}
@@ -2978,18 +3021,18 @@ class Engine:
                     edges.append(e)
         more, edges = len(edges) > limit, edges[:limit]
         near = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
-        path = None
-        if entity_id != self.self_id:
-            for chain in self.paths(self.self_id, entity_id, limit=1):
-                path = [{**self._node(n), "relation": relation_label(rel, fwd)}
-                        for rel, fwd, n in chain]
+        paths = [[{**self._node(n), "relation": relation_label(rel, fwd)}
+                  for rel, fwd, n in chain]
+                 for chain in self.paths(self.self_id, entity_id, limit=GRAPH_PATHS + 1)]
         nodes = sorted((self._node(i) for i in near | {entity_id}),
                        key=lambda n: (n["kind"] != "self", n["kind"] != "person",
                                       n["name"]))
         for n in nodes:
             n["hint"] = (None if n["kind"] == "self" or len(nodes) > GRAPH_HINTS
                          else self.describe_entity(n["id"])["hint"])
-        return {"nodes": nodes, "edges": edges, "path": path, "more": more}
+        return {"nodes": nodes, "edges": edges, "more": more,
+                "path": paths[0] if paths else None, "paths": paths[:GRAPH_PATHS],
+                "more_paths": len(paths) > GRAPH_PATHS}
 
     def _node(self, entity_id: int) -> dict:
         r = self.entity(entity_id)

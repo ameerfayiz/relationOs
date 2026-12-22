@@ -13,6 +13,7 @@
     }
   ],
   "more": false,
+  "more_paths": false,
   "nodes": [
     {
       "hint": "your friend",
@@ -48,5 +49,25 @@
       "name": "Zoho",
       "relation": "workplace"
     }
+  ],
+  "paths": [
+    [
+      {
+        "id": 2,
+        "importance": 1.0,
+        "kind": "person",
+        "kind_word": null,
+        "name": "Meera",
+        "relation": "friend"
+      },
+      {
+        "id": 3,
+        "importance": 1.0,
+        "kind": "org",
+        "kind_word": "organisation",
+        "name": "Zoho",
+        "relation": "workplace"
+      }
+    ]
   ]
 }

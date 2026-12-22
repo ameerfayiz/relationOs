@@ -71,7 +71,11 @@ class _Map extends StatefulWidget {
 class _MapState extends State<_Map> {
   /// Someone else's map opens on how you reach them.
   late int? _picked = widget.center;
-  late List<GraphStep>? _path = widget.graph.path;
+
+  /// The ways to the picked one, whether there are others, and which stands out.
+  late List<List<GraphStep>> _paths = widget.graph.paths;
+  late bool _more = widget.graph.morePaths;
+  int _way = 0;
   bool _looking = false;
 
   /// What the server says of the picked one; a large map comes without hints.
@@ -83,8 +87,14 @@ class _MapState extends State<_Map> {
     if (identical(old.graph.raw, widget.graph.raw)) return;
     // The graph changed under the map: what was picked may be gone.
     _picked = widget.center;
-    _path = widget.graph.path;
+    _reached(widget.graph);
     _hint = null;
+  }
+
+  void _reached(Graph? about) {
+    _paths = about?.paths ?? const [];
+    _more = about?.morePaths ?? false;
+    _way = 0;
   }
 
   Future<void> _manage(GraphNode n) async {
@@ -96,7 +106,7 @@ class _MapState extends State<_Map> {
   Future<void> _pick(GraphNode n) async {
     setState(() {
       _picked = n.id;
-      _path = null;
+      _reached(null);
       _hint = n.hint;
       _looking = !n.isYou;
     });
@@ -110,7 +120,7 @@ class _MapState extends State<_Map> {
     // Another tap since: this answer is about someone no longer picked.
     if (!mounted || _picked != n.id) return;
     setState(() {
-      _path = about?.path;
+      _reached(about);
       _hint ??= about?.nodes.where((m) => m.id == n.id).firstOrNull?.hint;
       _looking = false;
     });
@@ -130,7 +140,10 @@ class _MapState extends State<_Map> {
         _Sheet(
           picked,
           hint: _hint ?? picked?.hint,
-          path: _path,
+          paths: _paths,
+          more: _more,
+          way: _way,
+          onWay: (i) => setState(() => _way = i),
           looking: _looking,
           onCenter: picked == null || picked.id == middle ? null
               : () => widget.onCenter(picked.isYou ? null : picked.id),
@@ -160,10 +173,8 @@ class _MapState extends State<_Map> {
                   graph: widget.graph,
                   middle: middle,
                   picked: picked?.id,
-                  path: {
-                    if (_path != null && you != null) you.id,
-                    for (final s in _path ?? const <GraphStep>[]) s.id,
-                  },
+                  paths: _paths,
+                  way: _way,
                   onPick: _pick,
                   onManage: _manage,
                 ),
@@ -184,19 +195,23 @@ class _MapState extends State<_Map> {
   }
 }
 
-/// Who is picked, and the way to them.
+/// Who is picked, and the ways to them: a tap on one makes it stand out.
 class _Sheet extends StatelessWidget {
-  const _Sheet(this.node, {required this.hint, required this.path, required this.looking, required this.onCenter});
+  const _Sheet(this.node, {required this.hint, required this.paths, required this.more,
+      required this.way, required this.onWay, required this.looking, required this.onCenter});
 
   final GraphNode? node;
   final String? hint;
-  final List<GraphStep>? path;
+  final List<List<GraphStep>> paths;
+  final bool more;
+  final int way;
+  final void Function(int) onWay;
   final bool looking;
   final VoidCallback? onCenter;
 
   @override
   Widget build(BuildContext context) {
-    final n = node, steps = path;
+    final n = node;
     if (n == null) {
       return const Bubble(
         child: Text('Tap anyone on the map to see how you are connected, or drag them about.', style: Txt.body),
@@ -217,20 +232,16 @@ class _Sheet extends StatelessWidget {
             Pill('Open', filled: true, onPressed: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(builder: (_) => PersonScreen(n.id, n.name)))),
         ]),
-        if (steps != null && steps.isNotEmpty) ...[
+        if (paths.isNotEmpty) ...[
           const SizedBox(height: 12),
-          Text(steps.length == 1 ? 'DIRECTLY CONNECTED'
-              : 'HOW YOU REACH ${n.name.toUpperCase()} · ${steps.length} STEPS',
-              style: Txt.label.copyWith(color: Palette.purple.ink)),
-          const SizedBox(height: 8),
-          Text.rich(TextSpan(style: Txt.strong, children: [
-            const TextSpan(text: 'You'),
-            for (final s in steps) ...[
-              TextSpan(text: ' → ', style: TextStyle(color: Palette.purple.ink)),
-              TextSpan(text: s.name),
-              TextSpan(text: ' · ${s.relation}', style: Txt.small),
-            ],
-          ])),
+          Text(switch (paths) {
+            [[_]] => 'DIRECTLY CONNECTED',
+            [final only] => 'HOW YOU REACH ${n.name.toUpperCase()} · ${only.length} STEPS',
+            _ => '${paths.length}${more ? '+' : ''} WAYS YOU REACH ${n.name.toUpperCase()}',
+          }, style: Txt.label.copyWith(color: Palette.purple.ink)),
+          const SizedBox(height: 4),
+          for (final (i, path) in paths.indexed)
+            _Way(path, on: i == way, onTap: paths.length == 1 ? null : () => onWay(i)),
         ] else if (!n.isYou && !looking) ...[
           const SizedBox(height: 10),
           const Text("I don't know how you two are connected yet.", style: Txt.small),
@@ -241,6 +252,50 @@ class _Sheet extends StatelessWidget {
               icon: Icons.center_focus_strong_rounded, onPressed: onCenter),
         ],
       ]),
+    );
+  }
+}
+
+/// One way from you to someone, step by step; [on] when it stands out on the map.
+class _Way extends StatelessWidget {
+  const _Way(this.path, {required this.on, required this.onTap});
+
+  final List<GraphStep> path;
+  final bool on;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Text.rich(TextSpan(style: Txt.strong, children: [
+      const TextSpan(text: 'You'),
+      for (final s in path) ...[
+        TextSpan(text: ' → ', style: TextStyle(color: Palette.purple.ink)),
+        TextSpan(text: s.name),
+        TextSpan(text: ' · ${s.relation}', style: Txt.small),
+      ],
+    ]));
+    if (onTap == null) return Padding(padding: const EdgeInsets.only(top: 4), child: words);
+    return Semantics(
+      button: true,
+      selected: on,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: Ink(
+            decoration: BoxDecoration(color: on ? Palette.purple.wash : null,
+                borderRadius: BorderRadius.circular(14)),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44, minWidth: double.infinity),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+                child: words,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

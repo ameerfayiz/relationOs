@@ -44,9 +44,9 @@ not a person. l:<channel> <when> on a P line = the last time the user was \
 in touch with them (precomputed) — answer "when did I last talk to/see X" \
 from it. E lines are relationships, read left to right ("A parent B" = \
 A is B's parent), with optional {{role=... since=... date=...}} attributes. \
-PATH lines are connection chains (starting at "me" when from the user, or \
-at a named person when answering how two people connect); use them as the \
-authoritative route — phrase that chain, do not invent a different one. \
+PATH lines are connection chains, shortest first (starting at "me" when from \
+the user, or at a named person when answering how two people connect); use them \
+as the authoritative routes — phrase those chains, do not invent a different one. \
 Also use them to explain who the user knows at an organization. C lines \
 are contact details the user was given. G lines are the gift log — \
 "given" means the user gave it, so never suggest re-gifting a given item. \

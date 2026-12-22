@@ -670,10 +670,16 @@ extension type const Graph(Json raw) {
   List<GraphNode> get nodes => [for (final n in _list(raw, 'nodes')) GraphNode(n)];
   List<GraphEdge> get edges => [for (final e in _list(raw, 'edges')) GraphEdge(e)];
 
-  /// The shortest chain from you to the one asked about; null for yourself,
-  /// and when nothing connects you.
-  List<GraphStep>? get path => raw['path'] == null ? null
-      : [for (final s in _list(raw, 'path')) GraphStep(s)];
+  /// The ways from you to the one asked about, shortest first; none for
+  /// yourself, and when nothing connects you. (A server older than this app
+  /// says only the first, as `path`.)
+  List<List<GraphStep>> get paths => [
+        for (final way in raw['paths'] as List? ?? [?raw['path']])
+          [for (final s in way as List) GraphStep(s as Json)],
+      ];
+
+  /// There are other ways than these.
+  bool get morePaths => raw['more_paths'] == true;
 
   /// Some ties are left out.
   bool get more => _bool(raw, 'more');

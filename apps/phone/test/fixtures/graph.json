@@ -13,6 +13,7 @@
     }
   ],
   "more": false,
+  "more_paths": false,
   "nodes": [
     {
       "hint": null,
@@ -40,5 +41,17 @@
       "name": "Arjun Rao",
       "relation": "friend"
     }
+  ],
+  "paths": [
+    [
+      {
+        "id": 1,
+        "importance": 1.0,
+        "kind": "person",
+        "kind_word": null,
+        "name": "Arjun Rao",
+        "relation": "friend"
+      }
+    ]
   ]
 }
