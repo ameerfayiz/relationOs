@@ -186,22 +186,26 @@ class Tag extends StatelessWidget {
 /// Someone tied to whoever the page is about, and what they are to them
 /// ("Nisha · daughter"); a tap opens their page.
 class TieChip extends StatelessWidget {
-  const TieChip(this.name, {super.key, this.relation, required this.onTap});
+  const TieChip(this.name, {super.key, this.relation, required this.onTap, this.onLongPress});
 
   final String name;
   final String? relation;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
     final tone = Avatar.toneOf(name);
-    return ActionChip(
-      onPressed: onTap,
-      backgroundColor: tone.wash,
-      side: BorderSide.none,
-      shape: const StadiumBorder(),
-      label: Text([name, ?relation].join(' · '),
-          style: Txt.row.copyWith(fontSize: 14, color: tone.ink)),
+    return GestureDetector(
+      onLongPress: onLongPress,
+      child: ActionChip(
+        onPressed: onTap,
+        backgroundColor: tone.wash,
+        side: BorderSide.none,
+        shape: const StadiumBorder(),
+        label: Text([name, ?relation].join(' · '),
+            style: Txt.row.copyWith(fontSize: 14, color: tone.ink)),
+      ),
     );
   }
 }
@@ -210,12 +214,13 @@ class TieChip extends StatelessWidget {
 /// [below] is what does not fit on the line.
 class CardRow extends StatelessWidget {
   const CardRow({super.key, required this.leading, required this.title, this.detail,
-      this.onTap, this.trailing = const [], this.below, this.struck = false});
+      this.onTap, this.onLongPress, this.trailing = const [], this.below, this.struck = false});
 
   final Widget leading;
   final String title;
   final String? detail;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final List<Widget> trailing;
   final Widget? below;
 
@@ -225,6 +230,7 @@ class CardRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => InkWell(
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -473,10 +479,14 @@ void showError(BuildContext context, Object error) {
     ..showSnackBar(SnackBar(content: Text(explain(error))));
 }
 
-void showDone(BuildContext context, String text) {
+void showDone(BuildContext context, String text, {VoidCallback? undo}) {
   ScaffoldMessenger.maybeOf(context)
     ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text)));
+    ..showSnackBar(SnackBar(
+      content: Text(text),
+      persist: false,
+      action: undo == null ? null : SnackBarAction(label: 'Undo', onPressed: undo),
+    ));
 }
 
 /// Ask before something that cannot be tapped back. False unless they said yes.

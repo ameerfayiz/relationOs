@@ -7,6 +7,7 @@ import '../../core/api/models.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../today/actions.dart';
+import 'manage.dart';
 import 'map_view.dart';
 import 'rename.dart';
 import 'why_screen.dart';
@@ -14,7 +15,7 @@ import 'why_screen.dart';
 /// One person (or thing, or circle): the card the server builds — the
 /// top-3 briefing, the rhythm, the last touch, contacts, gifts — their
 /// connections (`GET /graph`) and their timeline, newest first. The pencil
-/// renames it, whatever it is.
+/// renames it, whatever it is; ⋮ is what a long press on it offers elsewhere.
 class PersonScreen extends StatefulWidget {
   const PersonScreen(this.entityId, this.name, {super.key});
 
@@ -30,6 +31,18 @@ class PersonScreen extends StatefulWidget {
 class _PersonScreenState extends State<PersonScreen> {
   PersonCard? _card;
 
+  /// This page's card is gone: show the one that took its place, or go back.
+  void _leave(Gone? gone) {
+    if (gone == null || !mounted) return;
+    final navigator = Navigator.of(context);
+    if (gone.into case final id?) {
+      navigator.pushReplacement(MaterialPageRoute<void>(
+          builder: (_) => PersonScreen(id, gone.name)));
+    } else {
+      navigator.pop();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
@@ -40,12 +53,19 @@ class _PersonScreenState extends State<PersonScreen> {
         // Once the card is here the name stands large on the page itself.
         title: card == null ? Text(widget.name) : null,
         actions: [
-          if (card != null && card.kind != 'self')
+          if (card != null && card.kind != 'self') ...[
             IconButton(
               tooltip: 'Rename',
               icon: const Icon(Icons.edit_rounded),
-              onPressed: () => rename(context, card),
+              onPressed: () async => _leave(await rename(context, card.entityId, card.name)),
             ),
+            IconButton(
+              tooltip: 'More',
+              icon: const Icon(Icons.more_vert_rounded),
+              onPressed: () async => _leave(await manage(context, card.entityId, card.name,
+                  archived: card.archived)),
+            ),
+          ],
         ],
       ),
       body: Loader<(PersonCard, Graph, List<EntityRow>)>(
@@ -77,14 +97,17 @@ class _Card extends StatelessWidget {
 
   /// Everyone tied to them, as "Nisha · daughter": who, and what they are to
   /// whoever this page is about.
-  List<(int, String, String)> _ties() {
+  List<({int id, String name, String relation, bool you})> _ties() {
     final inside = {for (final m in members) m.id};
-    final shown = {for (final n in graph.nodes) n.id: n.shown};
+    final nodes = {for (final n in graph.nodes) n.id: n};
     return [
       for (final e in graph.edges)
-        if (e.a == card.entityId) (e.b, shown[e.b] ?? e.bName, e.bIs)
+        if (e.a == card.entityId)
+          (id: e.b, name: nodes[e.b]?.shown ?? e.bName, relation: e.bIs,
+              you: nodes[e.b]?.isYou ?? false)
         else if (e.b == card.entityId && !inside.contains(e.a))
-          (e.a, shown[e.a] ?? e.aName, e.aIs),
+          (id: e.a, name: nodes[e.a]?.shown ?? e.aName, relation: e.aIs,
+              you: nodes[e.a]?.isYou ?? false),
     ];
   }
 
@@ -97,6 +120,16 @@ class _Card extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 48),
       children: [
         _Who(card),
+        if (card.archived) ...[
+          const SizedBox(height: 14),
+          Notice(
+            leading: const RoundIcon(Icons.archive_rounded, Palette.yellow, size: 36),
+            title: 'Archived',
+            detail: 'Out of your lists, no reminders. Tap to bring back.',
+            tone: Palette.yellow,
+            onTap: () => setArchived(context, card.entityId, archived: false),
+          ),
+        ],
         if (card.touchable) ...[
           const SizedBox(height: 14),
           TouchTiles(card.entityId, card.name),
@@ -105,7 +138,8 @@ class _Card extends StatelessWidget {
           SectionLabel("Who's in · ${members.length}"),
           Wrap(spacing: 8, runSpacing: 8, children: [
             for (final m in members)
-              TieChip(m.name, onTap: () => _go(context, PersonScreen(m.id, m.name))),
+              TieChip(m.name, onTap: () => _go(context, PersonScreen(m.id, m.name)),
+                  onLongPress: () => manage(context, m.id, m.name)),
           ]),
         ],
         if (briefing.isNotEmpty) ...[
@@ -137,9 +171,10 @@ class _Card extends StatelessWidget {
         if (ties.isNotEmpty) ...[
           const SectionLabel('Connections'),
           Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final (id, name, relation) in ties)
-              TieChip(name, relation: relation,
-                  onTap: () => _go(context, PersonScreen(id, name))),
+            for (final t in ties)
+              TieChip(t.name, relation: t.relation,
+                  onTap: () => _go(context, PersonScreen(t.id, t.name)),
+                  onLongPress: t.you ? null : () => manage(context, t.id, t.name)),
           ]),
         ],
         const SizedBox(height: 14),

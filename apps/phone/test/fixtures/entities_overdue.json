@@ -1,6 +1,7 @@
 {
   "entities": [
     {
+      "archived": false,
       "canonical_name": "Meera",
       "facts": 1,
       "hint": "called",

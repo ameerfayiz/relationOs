@@ -104,6 +104,7 @@ def shared_participants_suffix(eng: Engine, fact_id: int) -> str:
         "SELECT p.id, p.canonical_name, fp.role FROM fact_participant fp "
         "JOIN fact f ON f.id=fp.fact_id JOIN entity p ON p.id=fp.entity_id "
         "WHERE fp.tenant_id=? AND fp.fact_id=? AND fp.entity_id!=f.entity_id "
+        "AND p.status<>'stale' "
         "ORDER BY p.id",
         (eng.tenant_id, fact_id)).fetchall()
     if not rows:
@@ -148,9 +149,7 @@ def slice_entity_id(eng: Engine, pid: int, k: int = 15) -> str:
     slice — relationships are facts too."""
     items = eng.briefing_by_id(pid, top=k)
     con = eng.con
-    p = con.execute(
-        "SELECT * FROM entity WHERE id=? AND tenant_id=?",
-        (pid, eng.tenant_id)).fetchone()
+    p = eng.entity(pid)
     if p is None:
         return f"(unknown person id: {pid})"
     aliases = ",".join(n for n in eng.alias_names(pid)

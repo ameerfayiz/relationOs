@@ -73,8 +73,7 @@ class V1Engine(Engine):
     (note `client_key`, v3; note `client_fingerprint`/`revises_note_id` and
     `tenant.generation`, v4; fact `interaction`, v6; pending_reference
     `extraction`, v10; er_log `note_id`, v13; alias `status` and its notes,
-    v17), which a v1 file does not
-    have. Each later
+    v17; entity `status`, v21), which a v1 file does not have. Each later
     migration that adds a column the engine touches extends this double, so the
     upgrade tests keep starting from data an old release could really have
     written."""
@@ -97,6 +96,14 @@ class V1Engine(Engine):
         return 0
 
     def _stamp_er_log(self, note_id, since):  # er_log.note_id is v13
+        pass
+
+    def entity(self, entity_id):               # entity.status is v21
+        return self.con.execute(
+            "SELECT *, 'active' AS status FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+
+    def _bring_back(self, entity_ids):
         pass
 
     def _new_note(self, transcript, ts, request=None, revises_note_id=None):

@@ -3694,15 +3694,16 @@ def test_an_older_file_upgrades_to_hold_things_and_keeps_every_row(tmp_path,
     con.execute("UPDATE entity SET touch_every_days=30, touch_every_since="
                 "'2026-01-01' WHERE canonical_name='Arjun'")
     con.commit()
-    before = [tuple(r) for r in con.execute("SELECT * FROM entity ORDER BY id")]
+    v10_row = ("SELECT id, tenant_id, canonical_name, kind, importance, created_at, "
+               "touch_every_days, touch_every_since FROM entity ORDER BY id")
+    before = [tuple(r) for r in con.execute(v10_row)]
     rows = {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             for t in ("alias", "fact", "edge")}
     con.close()
     monkeypatch.undo()
     db.upgrade_file(path)
     con = db.connect(path)
-    assert [tuple(r) for r in con.execute("SELECT * FROM entity ORDER BY id")
-            ] == before
+    assert [tuple(r) for r in con.execute(v10_row)] == before
     assert {t: con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             for t in rows} == rows
     assert list(con.execute("PRAGMA foreign_key_check")) == []
@@ -9239,3 +9240,514 @@ def test_saying_who_someone_is_never_reads_the_whole_graph():
     for sql in (s for s in seen if "FROM edge" in s):
         plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
         assert not [p for p in plan if "edge_tenant" in p or p.startswith("SCAN edge")], plan
+
+
+# ============ the tidier: long press → archive or delete, whatever it is =====
+#
+# One rule for every kind. Archived: in no list and never brought up, still
+# known when asked for by name, back by itself when something new is said.
+# Deleted: nobody any more — every read, by any route, answers as if it had
+# never been told, and the name said again is somebody new.
+
+_KINDS = ["person", "org", "place", "event", "group", "thing"]
+
+
+def _archive(c, eid, archived=True, headers=_H7):
+    return c.put(f"/v1/entities/{eid}/archived", json={"archived": archived}, headers=headers)
+
+
+def _forget(c, eid, key=None, headers=_H7):
+    return c.post(f"/v1/forget-entity/{eid}",
+                  headers={**headers, **({"Idempotency-Key": key} if key else {})})
+
+
+def _get(c, path, headers=_H7, **q):
+    r = c.get(f"/v1{path}", params=q, headers=headers)
+    assert r.status_code == 200, (path, r.text)
+    return r.json()
+
+
+def _lived_in(tmp_path, kind="person", name="Raju"):
+    """A graph where `name` has one of everything a user can store about it,
+    beside Meera, who has a memory of her own that mentions it. Today is real:
+    the routes read the clock."""
+    from relation_os import er
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    _db.set_tenant_tz(e.con, e.tenant_id, "UTC")
+    e.tz_name = "UTC"
+    now = _time.time()
+    day = lambda n: dt.datetime.fromtimestamp(now + n * 86400, dt.timezone.utc).date().isoformat()  # noqa: E731
+    eid = er.create_entity(e.con, name, kind, e.tenant_id)
+    e.con.commit()
+    clock = dt.datetime.fromtimestamp(now - 60, dt.timezone.utc).strftime("%H:%M")
+    minute = dt.datetime.fromtimestamp(now - 60, dt.timezone.utc).date().isoformat()
+    ext = Extraction(
+        entities=[EntityOut(name, kind), EntityOut("Meera", "person")],
+        facts=[FactOut(name, "collects brass lamps", "int"),
+               FactOut(name, "return the ladder", "wrk", is_loop=True),
+               FactOut(name, "ring the bell", "wrk", is_loop=True,
+                       event_date=minute, event_time=clock),
+               FactOut(name, "water the plants", "wrk", is_loop=True,
+                       event_date=day(0), recurrence="daily"),
+               FactOut(name, "anniversary", "evt", event_date=day(1)),
+               FactOut("Meera", "sang at the temple", "evt",
+                       participants=[FactParticipantOut(name)])],
+        edges=[EdgeOut(name, "knows", "Meera"), EdgeOut("user", "knows", name)],
+        contacts=[ContactOut(name, "phone", "+91 98950 11111")],
+        gifts=[GiftOut(name, "received", "a brass lamp")])
+    text = f"a long chat about {name}"
+    e.defer_or_ingest(text, prepared=e.prepare_note(text, now - 3600, extraction=ext,
+                                                    bindings={name: eid}))
+    assert e.con.execute("SELECT kind FROM entity WHERE id=?", (eid,)).fetchone()[0] == kind
+    return c, e, eid
+
+
+def _brought_up(c):
+    """Every surface that shows things nobody asked for by name → its text."""
+    return {
+        "people": json.dumps(_get(c, "/entities")),
+        "to-dos": json.dumps(_get(c, "/facts", open=True)),
+        "facts": json.dumps(_get(c, "/facts")),
+        "today": json.dumps(_get(c, "/due-briefings", within_days=3)),
+        "week": json.dumps(_get(c, "/agenda")),
+        "routines": json.dumps(_get(c, "/routines")),
+        "map": json.dumps(_get(c, "/graph", person="me", depth=2)),
+        "whole graph": json.dumps(_get(c, "/graph")),
+        "you": json.dumps(_get(c, "/facts", person="me")),
+        "same person?": json.dumps(_get(c, "/same-person")),
+        "review": json.dumps(_get(c, "/references")),
+    }
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_archived_is_out_of_every_list_and_comes_back_whole(tmp_path, kind):
+    c, e, eid = _lived_in(tmp_path, kind)
+    before = _brought_up(c)
+    # Meera's own memory ("sang at the temple with Raju") is not Raju's to hide.
+    shown = {k for k, text in before.items() if '"Raju"' in text}
+    assert shown >= {"people", "to-dos", "facts", "week", "routines", "map", "whole graph", "you"}
+    r = _archive(c, eid)
+    assert r.json() == {"entity_id": eid, "name": "Raju", "archived": True}
+    assert _archive(c, eid).json()["archived"]                # twice is once
+    for surface, text in _brought_up(c).items():
+        assert '"Raju"' not in text, surface
+        assert "ring the bell" not in text and "water the plants" not in text, surface
+    # Asked for by name, it is all still there.
+    card = _get(c, "/facts", person="raju")
+    assert card["entity_id"] == eid and card["archived"] and card["kind"] == kind
+    assert {"collects brass lamps", "return the ladder"} <= {f["text"] for f in card["facts"]}
+    assert card["contacts"] and card["gifts"]
+    assert {n["name"] for n in _get(c, "/graph", entity_id=eid)["nodes"]} == {"me", "Raju", "Meera"}
+    assert "collects brass lamps" in Synthesizer(e, None).context("what does Raju collect?", [])
+    [row] = _get(c, "/entities", q="raj")["entities"]
+    assert row["archived"] and row["id"] == eid
+    shelf = _get(c, "/entities", view="archived")
+    assert [x["id"] for x in shelf["entities"]] == [eid] and shelf["total"] == 1
+    assert _get(c, "/entities", view="archived", q="nobody")["total"] == 0
+    # Back: exactly as it was.
+    assert _archive(c, eid, False).json()["archived"] is False
+    after = _brought_up(c)
+    assert {k for k, text in after.items() if '"Raju"' in text} == shown
+    assert _get(c, "/entities", view="archived")["total"] == 0
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_deleted_is_nobody_on_every_route(tmp_path, kind):
+    c, e, eid = _lived_in(tmp_path, kind)
+    meera = _pid(e, "Meera")
+    r = _forget(c, eid).json()
+    assert (r["forgotten"], r["name"], r["kind"], r["facts"], r["ties"], r["replayed"]) == (
+        eid, "Raju", kind, 5, 2, False)
+    for surface, text in _brought_up(c).items():
+        assert '"Raju"' not in text, surface
+        assert "ring the bell" not in text and "brass lamp" not in text, surface
+    for path in ("/facts", "/graph"):
+        assert c.get(f"/v1{path}", params={"entity_id": eid}, headers=_H7).status_code == 404, path
+    assert c.get("/v1/facts?person=Raju", headers=_H7).status_code == 404
+    assert c.get("/v1/brief/Raju", headers=_H7).status_code == 404
+    assert _get(c, "/entities", q="raj")["total"] == 0
+    assert _get(c, "/entities", view="archived")["total"] == 0
+    for call in (lambda: _archive(c, eid), lambda: _archive(c, eid, False),
+                 lambda: _forget(c, eid), lambda: _rename(c, eid, "Raju 2"),
+                 lambda: c.put(f"/v1/entities/{eid}/cadence", json={"every_days": 7}, headers=_H7),
+                 lambda: c.post(f"/v1/entities/{eid}/touch", json={"channel": "call"}, headers=_H7)):
+        assert call().status_code == 404
+    assert c.post("/v1/confirm", json={"dup_id": eid, "target_id": meera},
+                  headers=_H7).status_code >= 400
+    context = Synthesizer(e, None).context("what does Raju collect?", [])
+    assert "brass lamp" not in context and "Raju" not in context, context
+    # Meera keeps what was said about her.
+    assert "sang at the temple" in {f["text"] for f in _get(c, "/facts", person="Meera")["facts"]}
+    # Nothing was destroyed (invariant 1), and the reason is on record (2).
+    con = e.con
+    assert con.execute("SELECT count(*) FROM fact WHERE entity_id=?", (eid,)).fetchone()[0] == 5
+    [why] = {r[0] for r in con.execute(
+        "SELECT retracted_note_id FROM edge WHERE status='stale' UNION "
+        "SELECT retracted_note_id FROM alias WHERE entity_id=?", (eid,))}
+    assert con.execute("SELECT raw_transcript FROM note WHERE id=?", (why,)).fetchone()[0] == "(deleted)"
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_the_name_said_again(tmp_path, kind):
+    """After an archive it is the same one, back in sight; after a delete it is
+    somebody new who holds nothing of the old one."""
+    c, e, eid = _lived_in(tmp_path, kind)
+
+    def said_again():
+        ext = Extraction(entities=[EntityOut("Raju", kind)],
+                         facts=[FactOut("Raju", "fix the gate", "wrk", is_loop=True)])
+        e.defer_or_ingest("Raju, the gate", prepared=e.prepare_note(
+            "Raju, the gate", _time.time(), extraction=ext))
+        return _get(c, "/facts", person="Raju", kind=kind)
+
+    _archive(c, eid)
+    card = said_again()
+    assert card["entity_id"] == eid and not card["archived"]
+    assert "fix the gate" in _brought_up(c)["to-dos"]     # never a silent reminder
+    _forget(c, eid)
+    card = said_again()
+    assert card["entity_id"] != eid
+    assert [f["text"] for f in card["facts"]] == ["fix the gate"]
+    assert not card["contacts"] and not card["gifts"]
+
+
+def test_what_else_brings_someone_back(tmp_path):
+    c, e, eid = _lived_in(tmp_path)
+
+    def back():
+        out = not _get(c, "/facts", entity_id=eid)["archived"]
+        _archive(c, eid)
+        return out
+
+    _archive(c, eid)
+    c.post(f"/v1/entities/{eid}/touch", json={"channel": "call"}, headers=_H7)
+    assert back(), "a call logged"
+    c.post("/v1/circles/tag", json={"members": ["Raju"], "circle": "neighbours"}, headers=_H7)
+    assert back(), "put in a circle"
+    c.post("/v1/notes", json={"text": "person: Meera; int: chess | with: Raju"}, headers=_H7)
+    assert back(), "mentioned beside someone"
+    # Merging someone current into someone archived: they are one, and current.
+    c.post("/v1/notes", json={"text": "person: Rajappan; int: chess"}, headers=_H7)
+    c.post("/v1/confirm", json={"dup_id": _pid(e, "Rajappan"), "target_id": eid}, headers=_H7)
+    assert back(), "joined by someone current"
+    # Settings, reads and an address book do not.
+    c.put(f"/v1/entities/{eid}/cadence", json={"every_days": 7}, headers=_H7)
+    _get(c, "/facts", person="Raju"), _get(c, "/brief/Raju")
+    c.post("/v1/import/contacts", headers=_H7,
+           files={"file": ("p.csv", "Name,Phone\nRaju,+91 98950 11111\n")})
+    assert _get(c, "/facts", entity_id=eid)["archived"]
+    assert _names(e).count("Raju") == 1
+
+
+def test_only_yours_and_never_yourself(tmp_path):
+    c, e, eid = _lived_in(tmp_path)
+    stranger = {"X-User-Id": "telegram:8"}
+    for bad in (e.self_id, 999_999, 2**63 - 1):
+        assert _archive(c, bad).status_code == 404 and _forget(c, bad).status_code == 404
+    assert _archive(c, eid, headers=stranger).status_code == 404
+    assert _forget(c, eid, headers=stranger).status_code == 404
+    assert _archive(c, 2**70).status_code == 422 and _forget(c, 2**70).status_code == 422
+    assert c.put(f"/v1/entities/{eid}/archived", json={}, headers=_H7).status_code == 422
+    assert '"Raju"' in _brought_up(c)["people"]
+
+
+def test_a_lost_reply_to_a_delete(tmp_path):
+    c, e, eid = _lived_in(tmp_path)
+    first = _forget(c, eid, key="del-1").json()
+    c.post("/v1/notes", json={"text": "person: Raju; int: chess"}, headers=_H7)
+    again = _forget(c, eid, key="del-1").json()       # the retry must not take the new one
+    assert again == {**first, "replayed": True}
+    assert _get(c, "/facts", person="Raju")["facts"]
+    other = _pid(e, "Meera")
+    assert _forget(c, other, key="del-1").status_code == 422
+    assert _get(c, "/facts", person="Meera")["facts"]
+
+
+def test_no_push_for_someone_put_away_and_one_the_moment_they_are_back(tmp_path):
+    e = _utc_engine()
+    t = _ts(2026, 5, 1, 9)
+    e.ingest("person: Raju; loop: ring the bell @2026-05-01 10:00")
+    e.con.execute("UPDATE fact SET created_at=?", (t,))
+    eid = _pid(e, "Raju")
+    e.archive_entity(eid, True)
+    e.claim_due(OPEN, now=t)
+    assert _push_at(e) > _ts(2026, 5, 1, 10, 5)      # nothing of theirs is waited for
+    assert e.claim_due(OPEN, now=_ts(2026, 5, 1, 10, 1)) == []
+    e.archive_entity(eid, False)
+    assert _push_at(e) == 0                           # the roster looks again at once
+    items = e.claim_due(OPEN, now=_ts(2026, 5, 1, 10, 2))
+    assert ("reminder", "Raju") in {(i["reason"], i["entity"]) for i in items}
+    e.forget_entity(eid)
+    assert e.claim_due(OPEN, now=_ts(2026, 5, 1, 10, 2) + LEASE_S + 1) == []
+
+
+def test_a_circle_put_away_stops_nudging_and_keeps_its_rhythm(tmp_path):
+    e = _utc_engine()
+    t = _ts(2026, 5, 1, 9)
+    e.defer_or_ingest(tag_transcript(["Arjun", "Meera"], "college"),
+                      prepared=e.prepare_note(tag_transcript(["Arjun", "Meera"], "college"),
+                                              t - 90 * 86400))
+    gid = _pid(e, "college")
+    e.set_cadence(gid, 30, now=t - 90 * 86400)
+    late = lambda: {i.entity for i in e.due_items(now=t) if i.reason == "overdue"}  # noqa: E731
+    assert late() == {"Arjun", "Meera"}
+    e.archive_entity(gid, True)
+    assert late() == set()
+    e.archive_entity(gid, False)
+    e.archive_entity(_pid(e, "Arjun"), True)
+    assert late() == {"Meera"}
+    e.archive_entity(_pid(e, "Arjun"), False)
+    e.forget_entity(gid)
+    assert late() == set() and _pid(e, "Arjun")       # the circle went, its people stay
+
+
+def test_a_question_about_someone_deleted_meanwhile(tmp_path):
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    for text in ("person: Arjun; int: chess", "person: another Arjun; int: golf"):
+        r = c.post("/v1/notes", json={"text": text}, headers=_H7).json()
+    [ref] = r["pending_references"]                   # "another Arjun" is asked about
+    c.post(f"/v1/references/{ref['id']}/select", json={"candidate_id": None}, headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: fever"}, headers=_H7)
+    [q] = _get(c, "/references")["references"]
+    one, two = [x["id"] for x in q["candidates"]]
+    _forget(c, one)
+    [q] = _get(c, "/references")["references"]
+    assert [x["id"] for x in q["candidates"]] == [two]
+    assert c.post(f"/v1/references/{q['id']}/select", json={"candidate_id": one},
+                  headers=_H7).status_code >= 400
+    assert c.post(f"/v1/references/{q['id']}/select", json={"candidate_id": two},
+                  headers=_H7).status_code == 200
+    assert "fever" in {f["text"] for f in _get(c, "/facts", entity_id=two)["facts"]}
+
+
+def test_same_person_questions_drop_with_either_one(tmp_path):
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    c.post("/v1/notes", json={"text": "person: Mom; contact: phone +91 90000 11111"}, headers=_H7)
+    _csv(c, [("Amma", "+91 90000 11111")])
+    assert len(_pairs(c)) == 1
+    amma = _pid(e, "Amma")
+    _archive(c, amma)
+    assert _pairs(c) == []
+    _archive(c, amma, False)
+    assert len(_pairs(c)) == 1
+    _forget(c, amma)
+    assert _pairs(c) == []
+
+
+def test_the_words_of_a_deleted_mechanic_answer_nothing(tmp_path):
+    """A note that only tied someone (no fact) used to stand for ever as "your
+    own words" once the tie was gone."""
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    _tell(e, "Raju from Kaloor fixes bikes", _x([("Raju", "person")], [("user", "knows", "Raju")]))
+    _tell(e, "the Kaloor market was loud", _x())
+    said = lambda current: [r["snippet"] for r in e.search_notes("Kaloor", 5, current=current)]  # noqa: E731
+    assert len(said(True)) == 2
+    _archive(c, _pid(e, "Raju"))
+    assert len(said(True)) == 2                       # archived is still remembered
+    _forget(c, _pid(e, "Raju"))
+    assert said(True) == ["the Kaloor market was loud"]
+    assert len(said(False)) == 2                      # a search finds every word you wrote
+
+
+def test_a_note_about_two_does_not_retell_the_deleted_one(tmp_path):
+    """"Raju owes me 500, and Meera sang": with Raju deleted, Meera's fact
+    stands, but the note's words would answer "who owes me money?" with Raju."""
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    _tell(e, "Raju owes me 500, and Meera sang", _x(
+        [("Raju", "person"), ("Meera", "person")],
+        facts=[("Raju", "owes me money"), ("Meera", "sang")]))
+    _tell(e, "Meera sang again with Raju, wearing 500 beads", _x(
+        [("Meera", "person"), ("Raju", "person")], facts=[("Meera", "sang again")],
+        edges=[("Meera", "knows", "Raju")]))
+    assert "Raju owes" in Synthesizer(e, None).context("who has my 500?", [])
+    _forget(c, _pid(e, "Raju"))
+    assert "Raju" not in Synthesizer(e, None).context("who has my 500?", [])
+    assert "sang again" in Synthesizer(e, None).context("what did Meera do?", [])
+
+
+def test_the_photo_goes_with_them(tmp_path):
+    c, e, eid = _lived_in(tmp_path)
+    mid = c.post("/v1/media", data={"person": "Raju"}, headers=_H7,
+                 files={"file": ("a.jpg", b"jpg")}).json()["media_id"]
+    assert c.get(f"/v1/media/file/{mid}", headers=_H7).status_code == 200
+    _archive(c, eid)
+    assert c.get(f"/v1/media/file/{mid}", headers=_H7).status_code == 200
+    _forget(c, eid)
+    assert c.get(f"/v1/media/file/{mid}", headers=_H7).status_code == 404
+
+
+def test_both_survive_a_backup_and_a_bad_one_is_refused(tmp_path):
+    c, e, eid = _lived_in(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Leena; int: chess"}, headers=_H7)
+    _archive(c, eid)
+    _forget(c, _pid(e, "Leena"))
+    dump = c.get("/v1/export", headers=_H7).json()
+
+    def restore(change=lambda d: None):
+        d = copy.deepcopy(dump)
+        change(d)
+        return c.post("/v1/import/graph", headers=_H7,
+                      files={"file": ("g.json", json.dumps(d))})
+
+    assert restore().status_code == 200
+    assert [x["canonical_name"] for x in _get(c, "/entities", view="archived")["entities"]] == ["Raju"]
+    assert c.get("/v1/facts?person=Leena", headers=_H7).status_code == 404
+
+    def of(d, name):
+        return next(x for x in d["entities"] if x["canonical_name"] == name)
+
+    # A dump from before statuses: everyone is current.
+    def older(d):
+        for x in d["entities"]:
+            x.pop("status")
+    assert restore(older).status_code == 200
+    assert _get(c, "/entities", view="archived")["total"] == 0
+    # Edited by hand: a deleted one whose names and facts say otherwise.
+    def half(d):
+        gone = of(d, "Leena")["id"]
+        for table in ("aliases", "facts"):
+            for x in d[table]:
+                if x["entity_id"] == gone:
+                    x["status"] = "active"
+    assert restore(half).status_code == 200
+    assert c.get("/v1/facts?person=Leena", headers=_H7).status_code == 404
+    assert "chess" not in json.dumps(_get(c, "/facts"))
+    kept = c.get("/v1/export", headers=_H7).json()
+    assert restore(lambda d: of(d, "Raju").update(status="hidden")).status_code >= 400
+    assert restore(lambda d: of(d, "me").update(status="archived")).status_code >= 400
+    assert c.get("/v1/export", headers=_H7).json()["entities"] == kept["entities"]
+
+
+def test_a_v20_file_upgraded_has_everyone_current(tmp_path, monkeypatch):
+    path = str(tmp_path / "v20.db")
+    with monkeypatch.context() as m:
+        m.setattr(_db, "MIGRATIONS", _db.MIGRATIONS[:20])
+        m.setattr(_db, "SCHEMA_VERSION", 20)
+        con = _db.connect(path)
+        tid = _db.ensure_tenant(con, _db.Identity("telegram", "7"))
+        con.execute("INSERT INTO entity(tenant_id, canonical_name, kind, importance, created_at)"
+                    " VALUES(?, 'Raju', 'person', .5, 1)", (tid,))
+        con.commit()
+        con.close()
+    with pytest.raises(_db.SchemaError):
+        _db.connect(path)
+    _db.upgrade_file(path)
+    con = _db.connect(path)
+    assert [tuple(r) for r in con.execute(
+        "SELECT canonical_name, status FROM entity ORDER BY id")] == [
+            ("me", "active"), ("Raju", "active")]
+    e = make_engine("7", con=con)
+    e.archive_entity(_pid(e, "Raju"), True)
+    assert e.list_entities(view="archived")["total"] == 1
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_random_tidying_against_a_plain_list(seed):
+    """People, companies and things told about, put away, brought back,
+    deleted, mentioned again, renamed and joined for 60 steps, beside a plain
+    dictionary of what each should be."""
+    rng = random.Random(f"tidier:{seed}")
+    e = make_engine(str(700 + seed))
+    kinds = {n: k for n, k in zip(
+        ["Arjun", "Meera", "Zoho", "Lakeside", "Toolbox", "Kochi", "Quizclub", "Bharath"],
+        ["person", "person", "org", "place", "thing", "place", "group", "person"])}
+    truth: dict[int, dict] = {}                       # id -> name, kind, state, facts
+    n = 0
+    for step in range(60):
+        live = [i for i, x in truth.items() if x["state"] != "gone"]
+        op = rng.choice(["tell", "tell", "tell", "archive", "back", "delete", "rename", "join"])
+        if op == "tell" or not live:
+            name = rng.choice(list(kinds))
+            n += 1
+            fact = f"note number {n} zq{n}"
+            r = _tell(e, f"{name} {fact}", _x([(name, kinds[name])], facts=[(name, fact)]))
+            assert not r["pending_reference"], (step, name)
+            [eid] = _held(e, name)
+            if eid in truth:
+                truth[eid]["state"] = "active"
+                truth[eid]["facts"].add(fact)
+            else:
+                assert name not in {truth[i]["name"] for i in live}
+                truth[eid] = dict(name=name, kind=kinds[name], state="active", facts={fact})
+        else:
+            eid = rng.choice(live)
+            if op in ("archive", "back"):
+                e.archive_entity(eid, op == "archive")
+                truth[eid]["state"] = "archived" if op == "archive" else "active"
+            elif op == "delete":
+                e.forget_entity(eid)
+                truth[eid]["state"] = "gone"
+            elif op == "rename":
+                e.rename_entity(eid, truth[eid]["name"])            # same name: nothing
+            else:
+                same = [i for i in live if i != eid and truth[i]["kind"] == truth[eid]["kind"]]
+                if same and rng.random() < .3:
+                    into = same[0]
+                    e.merge_entity(eid, into)
+                    gone = truth.pop(eid)
+                    truth[into]["facts"] |= gone["facts"]
+                    if gone["state"] == "active":
+                        truth[into]["state"] = "active"
+                    kinds.pop(gone["name"], None)
+                    kinds.setdefault("Nisha" + str(step), "person")
+        want = lambda state: {i for i, x in truth.items() if x["state"] == state}  # noqa: E731
+        assert {r["id"] for r in e.list_entities(limit=100)["entities"]} == want("active"), (step, op)
+        assert {r["id"] for r in e.list_entities(view="archived", limit=100)["entities"]
+                } == want("archived"), (step, op)
+        for i, x in truth.items():
+            if x["state"] == "gone":
+                assert e.entity(i) is None and e.active_facts(i) == []
+                with pytest.raises(LookupError):
+                    e.card(i)
+            else:
+                assert {f["text"] for f in e.active_facts(i)} == x["facts"]
+    states = {x["state"] for x in truth.values()}
+    assert "gone" in states
+
+
+def _held(e, name):
+    """Who goes by this name and was not deleted."""
+    return [r[0] for r in e.con.execute(
+        "SELECT id FROM entity WHERE tenant_id=? AND canonical_name=? AND status<>'stale'",
+        (e.tenant_id, name))]
+
+
+def test_putting_away_and_deleting_cost_one_entity_not_the_graph():
+    e = make_engine()
+    e.ingest("person: Raju; int: chess; contact: phone +91 98950 11111; "
+             "edge: Raju works_at Zoho; edge: user friend Raju")
+    eid = _pid(e, "Raju")
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    e.archive_entity(eid, True)
+    e.list_entities(view="archived")
+    e.search_notes("chess", 2, current=True)
+    e.forget_entity(eid)
+    e.con.set_trace_callback(None)
+    checked = 0
+    for sql in seen:
+        if not sql.lstrip().upper().startswith(("SELECT", "UPDATE", "DELETE")):
+            continue
+        plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
+        checked += 1
+        assert not [p for p in plan if p.startswith("SCAN") and "note_fts" not in p
+                    and "VIRTUAL" not in p and "CONSTANT" not in p], (sql, plan)
+        assert not [p for p in plan if "edge_tenant" in p or "INDEX fact_tenant " in p and "rowid=?" not in p], (sql, plan)
+    assert checked > 8
+
+
+def test_the_page_puts_away_and_asks_before_deleting():
+    from pathlib import Path
+    js = (Path(__file__).parent.parent / "relation_os/webapp/app.js").read_text()
+    chips = js[js.index("function shelfChips"):js.index("function renameForm")]
+    for part in ('"PUT", `/entities/${card.entity_id}/archived`', "archived: !card.archived",
+                 '"POST", `/forget-entity/${card.entity_id}`', "newKey()", "hidden: true",
+                 "yes, delete", "cannot be undone"):
+        assert part in chips, part
+    assert 'if (card.kind !== "self") nodes.push(...shelfChips(card))' in js
+    assert '["archived", "Archived"]' in js

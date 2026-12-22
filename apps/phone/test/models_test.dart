@@ -53,7 +53,7 @@ Object? _renamed(RenameResult r) => [
     ];
 
 Object? _card(PersonCard c) => [
-      c.entityId, c.name, c.kind, c.hint, c.also, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
+      c.entityId, c.name, c.kind, c.hint, c.also, c.archived, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
       c.ambiguous, c.briefingFacts.length,
       c.rhythm?.everyDays, c.rhythm?.phrase, c.rhythm?.circle,
       c.lastTouch?.date, c.lastTouch?.channel, c.lastTouch?.ago,
@@ -74,7 +74,7 @@ Object? _card(PersonCard c) => [
 Object? _entities(EntityPage p) => [
       p.total,
       for (final e in p.entities)
-        [e.id, e.name, e.kind, e.facts, e.openLoops, e.overdueDays, e.hint,
+        [e.id, e.name, e.kind, e.facts, e.openLoops, e.overdueDays, e.hint, e.archived,
           e.lastTouch?.date, e.lastTouch?.channel, e.lastTouch?.ago],
     ];
 
@@ -123,6 +123,9 @@ final Map<String, Object? Function(Json)> readers = {
   },
   'entities': (j) => _entities(EntityPage(j)),
   'entities_overdue': (j) => _entities(EntityPage(j)),
+  'entities_archived': (j) => _entities(EntityPage(j)),
+  'archive': (j) => [ArchiveResult(j).name, ArchiveResult(j).archived],
+  'forget_entity': (j) => ForgetResult(j).name,
   'card': (j) => _card(PersonCard(j)),
   'card_org': (j) => _card(PersonCard(j)),
   'card_me': (j) => _card(PersonCard(j)),

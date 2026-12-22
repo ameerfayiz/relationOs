@@ -10,12 +10,14 @@ import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import 'circle_screen.dart';
+import 'manage.dart';
 import 'map_view.dart';
 import 'person_screen.dart';
 import 'same_person_screen.dart';
 
 /// Everyone, a page at a time (`GET /entities`): by name, the ones you
-/// talked to lately, or the ones past their rhythm; typing narrows by name.
+/// talked to lately, the ones past their rhythm, or what was put away; typing
+/// narrows by name.
 class PeopleScreen extends StatefulWidget {
   const PeopleScreen({super.key});
 
@@ -66,6 +68,7 @@ class _PeopleScreenState extends State<PeopleScreen> {
       ]);
     }
     final circles = _kind == 'group';
+    final shelf = _view == 'archived';
     return Column(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
@@ -82,13 +85,20 @@ class _PeopleScreenState extends State<PeopleScreen> {
           const SizedBox(height: 10),
           Wrap(spacing: 8, children: [
             for (final (kind, label) in _kinds)
-              Pill(label, filled: _kind == kind, onPressed: () => setState(() {
+              Pill(label, filled: _kind == kind && !shelf, onPressed: () => setState(() {
                     _kind = kind;
                     _view = 'name';
                   })),
+            Pill('Archived', filled: shelf, onPressed: () => setState(() {
+                  _kind = null;
+                  _view = 'archived';
+                })),
           ]),
           const SizedBox(height: 10),
-          if (circles)
+          if (shelf)
+            const Text('Out of your lists, and I never bring them up. I still remember.',
+                style: Txt.small)
+          else if (circles)
             Row(children: [
               const Expanded(child: Text('A rhythm on a circle reaches everyone in it.',
                   style: Txt.small)),
@@ -109,8 +119,10 @@ class _PeopleScreenState extends State<PeopleScreen> {
           load: (offset) => api.entities(
               q: _query.isEmpty ? null : _query, kind: _kind, view: _view, limit: _page, offset: offset),
           emptyTitle: _query.isNotEmpty ? 'Nobody called “$_query” yet'
-              : circles ? 'No circles yet' : _kind == 'thing' ? 'No things yet'
+              : shelf ? 'Nothing archived' : circles ? 'No circles yet' : _kind == 'thing' ? 'No things yet'
               : _view == 'overdue' ? 'Nobody is overdue' : 'No one here yet',
+          emptyBody: shelf ? 'Long-press anyone or anything to archive or delete it.'
+              : 'Tell me about someone and they will appear here.',
         ),
       ),
     ]);
@@ -120,13 +132,14 @@ class _PeopleScreenState extends State<PeopleScreen> {
 /// A list that fetches the next page when the user reaches the end.
 class _PagedPeople extends StatefulWidget {
   const _PagedPeople({super.key, required this.load, required this.emptyTitle,
-      required this.asks});
+      required this.emptyBody, required this.asks});
 
   /// Also say when pairs wait to be told apart.
   final bool asks;
 
   final Future<EntityPage> Function(int offset) load;
   final String emptyTitle;
+  final String emptyBody;
 
   @override
   State<_PagedPeople> createState() => _PagedPeopleState();
@@ -159,11 +172,15 @@ class _PagedPeopleState extends State<_PagedPeople> {
     return page;
   }
 
+  /// Asked for by the last row as it comes into view — while the list is being
+  /// laid out, so the flag (drawn nowhere) is no setState. A page that fails is
+  /// asked for again when that row next comes into view, not at once for ever.
   Future<void> _more() async {
     if (_loadingMore || _rows.length >= _total) return;
-    setState(() => _loadingMore = true);
+    _loadingMore = true;
     try {
       final page = await widget.load(_rows.length);
+      if (!mounted) return;
       setState(() {
         _rows.addAll(page.entities);
         _total = page.total;
@@ -171,7 +188,7 @@ class _PagedPeopleState extends State<_PagedPeople> {
     } on Object catch (e) {
       if (mounted) showError(context, e);
     } finally {
-      if (mounted) setState(() => _loadingMore = false);
+      _loadingMore = false;
     }
   }
 
@@ -181,7 +198,7 @@ class _PagedPeopleState extends State<_PagedPeople> {
         builder: (context, _, _) {
           if (_rows.isEmpty) {
             return ListView(children: [EmptyState(title: widget.emptyTitle,
-                body: 'Tell me about someone and they will appear here.')]);
+                body: widget.emptyBody)]);
           }
           final more = _rows.length < _total;
           return CustomScrollView(
@@ -233,8 +250,11 @@ class _PersonRow extends StatelessWidget {
       ].join(' · '),
       onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (_) => PersonScreen(row.id, row.name))),
+      onLongPress: () => manage(context, row.id, row.name, archived: row.archived),
       trailing: [
-        if (late != null) Tag(ago ?? 'not yet', Palette.coral)
+        if (row.archived) QuietButton('Bring back',
+            onPressed: () => setArchived(context, row.id, archived: false))
+        else if (late != null) Tag(ago ?? 'not yet', Palette.coral)
         else if (ago != null) Text(ago, style: Txt.sub),
       ],
     );

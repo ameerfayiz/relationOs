@@ -6,6 +6,7 @@ import '../../app/services.dart';
 import '../../core/api/models.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
+import 'manage.dart';
 import 'map_layout.dart';
 import 'person_screen.dart';
 
@@ -82,6 +83,12 @@ class _MapState extends State<_Map> {
     _path = widget.graph.path;
   }
 
+  Future<void> _manage(GraphNode n) async {
+    final gone = await manage(context, n.id, n.name);
+    // Whoever the map stood on is no more.
+    if (gone != null && mounted && n.id == widget.center) widget.onCenter(gone.into);
+  }
+
   Future<void> _pick(GraphNode n) async {
     setState(() {
       _picked = n.id;
@@ -136,6 +143,7 @@ class _MapState extends State<_Map> {
                   for (final s in _path ?? const <GraphStep>[]) s.id,
                 },
                 onPick: _pick,
+                onManage: _manage,
               ),
             ),
           ),
@@ -174,13 +182,14 @@ class _MapState extends State<_Map> {
 
 class _Canvas extends StatefulWidget {
   const _Canvas({super.key, required this.graph, required this.middle, required this.picked,
-      required this.path, required this.onPick});
+      required this.path, required this.onPick, required this.onManage});
 
   final Graph graph;
   final int middle;
   final int? picked;
   final Set<int> path;
   final void Function(GraphNode) onPick;
+  final void Function(GraphNode) onManage;
 
   @override
   State<_Canvas> createState() => _CanvasState();
@@ -255,6 +264,7 @@ class _CanvasState extends State<_Canvas> {
                     onPath: widget.path.contains(n.id),
                     faint: picked != null && !near.contains(n.id),
                     onTap: () => widget.onPick(n),
+                    onLongPress: n.isYou ? null : () => widget.onManage(n),
                   ),
                 ),
           ]),
@@ -295,13 +305,14 @@ class _Edges extends CustomPainter {
 
 class _Node extends StatelessWidget {
   const _Node(this.node, {required this.picked, required this.onPath, required this.faint,
-      required this.onTap});
+      required this.onTap, required this.onLongPress});
 
   final GraphNode node;
   final bool picked;
   final bool onPath;
   final bool faint;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -313,9 +324,11 @@ class _Node extends StatelessWidget {
       label: [node.shown, ?node.hint].join(', '),
       excludeSemantics: true,
       onTap: onTap,
+      onLongPress: onLongPress,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Opacity(
           opacity: faint ? .35 : 1,
           child: Column(mainAxisSize: MainAxisSize.min, children: [

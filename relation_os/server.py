@@ -44,6 +44,8 @@ Endpoints (all under /v1):
   GET  /notes?q=...[&limit=]                    -> search your own words
   POST /forget/{fact_id}                        -> retract one fact by id
   POST /forget-edge/{edge_id}                   -> retract one edge by id
+  POST /forget-entity/{entity_id}               -> forget someone or something whole
+  PUT  /entities/{entity_id}/archived           -> put them away, or bring them back
   POST /confirm          {"dup_id": 2, "target_id": 1}
   GET  /ask?q=...&person=...&top=5
   GET  /brief/{person}
@@ -229,6 +231,10 @@ class NameIn(BaseModel):
     name: str = Field(max_length=120)
     keep_old: bool = True            # the old name still finds them
     distinct: bool = False           # yes, another one of that name
+
+
+class ArchivedIn(BaseModel):
+    archived: bool
 
 
 class ConfirmIn(BaseModel):
@@ -747,6 +753,21 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
 
+    @api.put("/entities/{entity_id}/archived")
+    def archive(
+            entity_id: SqlInt, body: ArchivedIn,
+            caller: db.Identity = CALLER,
+    ):
+        """Put someone or something away, or bring it back
+        (`Engine.archive_entity`): in no list and never brought up, still
+        known by name. `GET /entities?view=archived` is the shelf."""
+        with lock:
+            eng = _require_tenant(caller)
+            try:
+                return eng.archive_entity(entity_id, body.archived)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+
     @api.post("/circles/tag")
     def tag(
             body: TagIn,
@@ -954,6 +975,28 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             "text": f"{names['na']} -{names['relation']}-> {names['nb']}",
         }
 
+    @api.post("/forget-entity/{entity_id}")
+    def forget_entity(
+            entity_id: SqlInt,
+            caller: db.Identity = CALLER,
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """Forget a person, place or thing and everything believed about it
+        (`Engine.forget_entity`) — status flips, never DELETE. The client must
+        have asked: there is no way back but telling it again. 404 for the
+        note-taker."""
+        eng, req, replay = _replay(caller, idempotency_key, "forget-entity",
+                                   str(entity_id))
+        with _relock(eng):
+            # Again under the write lock: a retry may have raced the original.
+            replay = replay or eng.replay_note(req)
+            if replay is not None:
+                return _replayed(eng, replay)[1]
+            try:
+                return {**eng.forget_entity(entity_id, req), "replayed": False}
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+
     @api.post("/notes/audio")
     async def add_audio_note(
             file: UploadFile = File(...),
@@ -1016,7 +1059,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         with lock:
             eng = _require_tenant(caller)
             r = con.execute(
-                "SELECT local_path FROM media WHERE id=? AND tenant_id=?",
+                "SELECT m.local_path FROM media m JOIN entity p ON p.id=m.entity_id "
+                "WHERE m.id=? AND m.tenant_id=? AND p.status<>'stale'",
                 (media_id, eng.tenant_id)).fetchone()
         # A stored path is data (a restored dump carries it verbatim): serve it
         # only if it is a file in this tenant's own media directory.
@@ -1198,7 +1242,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         a name-prefix search, `circle` a group's members, `view` the order:
         `name` (people first, by name — ending in id, because names are not
         unique and pages must not reshuffle mid-walk), `recent` (people you
-        talked to this year, latest first) or `overdue` (past their rhythm);
+        talked to this year, latest first), `overdue` (past their rhythm) or
+        `archived` (what you put away — in no other view, though `q` finds it);
         `kind` keeps one entity kind (`thing`: what you told me about; 422 for
         a kind there is not). Each row carries its last touch, its distance
         precomputed."""
@@ -1290,7 +1335,9 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         name_vec = (eng.embedder.embed(person)
                     if person is not None and entity_id is None else None)
         with _relock(eng):
-            where, args = "", ()
+            # Everything at once is a list, and a list leaves out what was put away.
+            where, args = ("" if entity_id is not None or person is not None
+                           else "AND p.status='active' "), ()
             if entity_id is None and person is not None:
                 decision, pid, cands = eng.resolve_lookup(person, kind,
                                                           note_vec=name_vec)
@@ -1302,8 +1349,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     raise HTTPException(404, f"unknown person: {person}")
                 entity_id = pid
             if entity_id is not None:
-                if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
-                               (entity_id, eng.tenant_id)).fetchone() is None:
+                if eng.entity(entity_id) is None:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
                 held, args = eng.facts_held([entity_id])
                 where = f"AND {held} "
@@ -1311,8 +1357,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             if open:        # seeks fact_open; within one entity, their facts
                 where += f"AND {'+' if entity_id is not None else ''}f.is_loop=1 "
                 total = {"total": con.execute(
-                    "SELECT COUNT(*) FROM fact f WHERE f.tenant_id=? "
-                    "AND f.status='active' " + where,
+                    "SELECT COUNT(*) FROM fact f JOIN entity p ON p.id=f.entity_id "
+                    "WHERE f.tenant_id=? AND f.status='active' " + where,
                     (eng.tenant_id, *args)).fetchone()[0]}
             if before is not None:
                 where += "AND f.id < ? "
@@ -1393,8 +1439,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         """Nodes + active edges for inspection.
 
-        Unscoped, this is the full tenant dump — including SELF as 'me' so
-        friend-of-a-friend chains are visible. `person` (or a resolved
+        Unscoped, this is the whole tenant but for what was put away —
+        including SELF as 'me' so friend-of-a-friend chains are visible. `person` (or a resolved
         `entity_id`) narrows this to just that entity's connected
         neighborhood (`Engine.neighborhood`, 1 hop — with a hint per node, the
         `path` from you to them and `more` when some ties are left out: what a
@@ -1429,15 +1475,15 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     raise HTTPException(404, f"unknown person: {person}")
                 entity_id = pid
             if entity_id is not None:
-                if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
-                               (entity_id, eng.tenant_id)).fetchone() is None:
+                if eng.entity(entity_id) is None:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
                 near = eng.neighborhood(entity_id, depth)
                 return {**near, "edges": _edge_rows(near["edges"])}
             else:
                 nodes = con.execute(
                     "SELECT id, canonical_name, kind, importance FROM entity "
-                    "WHERE tenant_id=? ORDER BY kind='self' DESC, kind='person' DESC, "
+                    "WHERE tenant_id=? AND status='active' "
+                    "ORDER BY kind='self' DESC, kind='person' DESC, "
                     "canonical_name",
                     (eng.tenant_id,)).fetchall()
                 edges = con.execute(
@@ -1447,6 +1493,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     "JOIN entity pa ON pa.id=e.entity_a "
                     "JOIN entity pb ON pb.id=e.entity_b "
                     "WHERE e.tenant_id=? AND e.status='active' "
+                    "AND pa.status='active' AND pb.status='active' "
                     "ORDER BY e.entity_a, e.relation, e.entity_b",
                     (eng.tenant_id,)).fetchall()
         return {

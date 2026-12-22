@@ -5,42 +5,38 @@ import '../../core/api/models.dart';
 import '../../core/keys.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
-import 'person_screen.dart';
+import 'manage.dart';
 
-/// Rename anyone or anything from its page (`PUT /entities/{id}/name`). The
-/// server says when the name is somebody else's already; only the user knows
-/// whether they are one, so that is asked before anything is written.
-Future<void> rename(BuildContext context, PersonCard card) async {
+/// Rename anyone or anything (`PUT /entities/{id}/name`). The server says when
+/// the name is somebody else's already; only the user knows whether they are
+/// one, so that is asked before anything is written — and once they are
+/// joined, this one is [Gone].
+Future<Gone?> rename(BuildContext context, int id, String name) async {
   final asked = await showDialog<({String name, bool keepOld})>(
-      context: context, builder: (_) => _RenameDialog(card.name));
-  if (asked == null || !context.mounted) return;
+      context: context, builder: (_) => _RenameDialog(name));
+  if (asked == null || !context.mounted) return null;
   final api = Services.of(context).api;
   Future<RenameResult?> send({bool distinct = false}) {
     final key = newActionKey();
-    return act(context, () => api.rename(card.entityId, asked.name,
+    return act(context, () => api.rename(id, asked.name,
         keepOld: asked.keepOld, distinct: distinct, key: key));
   }
 
   var result = await send();
-  if (result == null || !context.mounted) return;
+  if (result == null || !context.mounted) return null;
   if (!result.renamed) {
     final same = await _whose(context, asked.name, result.candidates);
-    if (same == null || !context.mounted) return;
-    if (same.id case final id?) {
-      final navigator = Navigator.of(context);
-      // This page's card is gone once they are one: show the one that stays.
-      final joined = await act(context, () => api.merge(card.entityId, id),
+    if (same == null || !context.mounted) return null;
+    if (same.id case final other?) {
+      final joined = await act(context, () => api.merge(id, other),
           done: '✓ joined with ${asked.name}');
-      if (joined != null) {
-        await navigator.pushReplacement(MaterialPageRoute<void>(
-            builder: (_) => PersonScreen(id, asked.name)));
-      }
-      return;
+      return joined == null ? null : (into: other, name: asked.name);
     }
     result = await send(distinct: true);
-    if (result == null || !context.mounted) return;
+    if (result == null || !context.mounted) return null;
   }
   showDone(context, '✓ ${result.entity.name}');
+  return null;
 }
 
 /// The one they mean, `(id: null)` for somebody new, null for never mind.
