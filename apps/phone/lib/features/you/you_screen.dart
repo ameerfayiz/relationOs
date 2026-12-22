@@ -16,14 +16,26 @@ class YouScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final api = Services.of(context).api;
-    return Loader<(PersonCard, SessionPage)>(
+    final Services(:api, :account) = Services.of(context);
+    final you = Loader<(PersonCard, SessionPage)>(
       load: () async {
         final (me, sessions) = await (api.me(), api.sessions()).wait;
         return (me, sessions);
       },
       builder: (context, data, _) => _You(data.$1, data.$2),
     );
+    final server = account.dev?.last?.server;
+    if (server == null) return you;
+    // Outside the Loader: a server that moved is exactly when this is needed.
+    return Column(children: [
+      ListTile(
+        leading: Icon(Icons.wifi_rounded, color: Palette.purple.ink),
+        title: const Text('Debug server', style: Txt.strong),
+        subtitle: Text('$server', style: Txt.small),
+        trailing: Pill('Change', onPressed: account.signOut),
+      ),
+      Expanded(child: you),
+    ]);
   }
 }
 
@@ -113,43 +125,45 @@ class _You extends StatelessWidget {
               onTap: () => _open(context, s.entityId, s.name),
             ),
         ],
-        const SectionLabel('Telegram'),
-        Bubble(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(linked ? 'Linked — the bot and this app share your memories.'
-                : 'Use the bot too? Link it, and both open the same memories.',
-                style: Txt.body),
-            const SizedBox(height: 10),
-            if (!linked && services.telegramBot != null)
-              Pill('Link Telegram', icon: Icons.link_rounded, filled: true,
-                  onPressed: () => _link(context)),
-            if (linked)
-              Pill('Unlink Telegram', tone: Palette.coral, onPressed: () => act(context,
-                  () => services.api.unlink('telegram'), done: 'Telegram unlinked')),
-          ]),
-        ),
-        const SectionLabel('Signed in'),
-        for (final s in sessions.sessions)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(s.current ? Icons.smartphone_rounded : Icons.devices_other_rounded,
-                color: Palette.purple.ink),
-            title: Text(s.current ? '${s.device} (this one)' : s.device, style: Txt.strong),
-            subtitle: Text('${s.provider} · active ${s.active}', style: Txt.small),
-            trailing: s.current
-                ? null
-                : IconButton(
-                    tooltip: 'Sign out ${s.device}',
-                    icon: const Icon(Icons.logout_rounded),
-                    onPressed: () => act(context, () => services.api.endSession(s.id),
-                        done: '${s.device} signed out'),
-                  ),
+        if (services.account.dev == null) ...[
+          const SectionLabel('Telegram'),
+          Bubble(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(linked ? 'Linked — the bot and this app share your memories.'
+                  : 'Use the bot too? Link it, and both open the same memories.',
+                  style: Txt.body),
+              const SizedBox(height: 10),
+              if (!linked && services.telegramBot != null)
+                Pill('Link Telegram', icon: Icons.link_rounded, filled: true,
+                    onPressed: () => _link(context)),
+              if (linked)
+                Pill('Unlink Telegram', tone: Palette.coral, onPressed: () => act(context,
+                    () => services.api.unlink('telegram'), done: 'Telegram unlinked')),
+            ]),
           ),
-        const SizedBox(height: 16),
-        Center(
-          child: Pill('Sign out', icon: Icons.logout_rounded, tone: Palette.coral,
-              onPressed: services.account.signOut),
-        ),
+          const SectionLabel('Signed in'),
+          for (final s in sessions.sessions)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(s.current ? Icons.smartphone_rounded : Icons.devices_other_rounded,
+                  color: Palette.purple.ink),
+              title: Text(s.current ? '${s.device} (this one)' : s.device, style: Txt.strong),
+              subtitle: Text('${s.provider} · active ${s.active}', style: Txt.small),
+              trailing: s.current
+                  ? null
+                  : IconButton(
+                      tooltip: 'Sign out ${s.device}',
+                      icon: const Icon(Icons.logout_rounded),
+                      onPressed: () => act(context, () => services.api.endSession(s.id),
+                          done: '${s.device} signed out'),
+                    ),
+            ),
+          const SizedBox(height: 16),
+          Center(
+            child: Pill('Sign out', icon: Icons.logout_rounded, tone: Palette.coral,
+                onPressed: services.account.signOut),
+          ),
+        ],
         const SizedBox(height: 12),
         const Center(
           child: Text('I only remember what you told me. Nothing here was guessed.',

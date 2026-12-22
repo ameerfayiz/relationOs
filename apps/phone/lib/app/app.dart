@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../core/auth/account.dart';
+import '../features/dev/server_screen.dart';
 import '../features/sign_in/sign_in_screen.dart';
 import '../ui/pip.dart';
 import '../ui/theme.dart';
@@ -31,7 +32,10 @@ class _Gate extends StatelessWidget {
       listenable: services.account,
       builder: (context, _) => switch (services.account.state) {
         AccountState.starting => const Scaffold(body: Center(child: Pip(size: 96))),
-        AccountState.signedOut => const SignInScreen(),
+        AccountState.signedOut => switch (services.account.dev) {
+            null => const SignInScreen(),
+            final dev => ServerScreen(dev: dev),
+          },
         AccountState.signedIn => const Shell(),
       },
     );

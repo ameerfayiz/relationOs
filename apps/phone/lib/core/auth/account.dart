@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../api/api_client.dart';
 import '../api/relation_api.dart';
+import 'dev_server.dart';
 import 'id_token.dart';
 import 'session.dart';
 
@@ -10,13 +11,15 @@ enum AccountState { starting, signedOut, signedIn }
 /// Who is using the app: signed in with a session of the server's, or not.
 ///
 /// Sign-in is the server's flow (`POST /auth/sign-in` with a provider's ID
-/// token); this class sequences it and remembers the outcome. With no
-/// [session] (the development credential) the app is always signed in.
+/// token); this class sequences it and remembers the outcome. A debug build
+/// has a [dev] server instead of a [session]: "signed in" is then "connected
+/// to it". With neither (a fixed development user) it is always signed in.
 class Account extends ChangeNotifier {
   Account({
     required this.api,
     required this._anonymous,
     this.session,
+    this.dev,
     this.idTokens,
     this.device = 'Android phone',
     this._deviceTimezone,
@@ -26,6 +29,7 @@ class Account extends ChangeNotifier {
 
   final RelationApi api;
   final SessionCredential? session;
+  final DevServer? dev;
   final IdTokenSource? idTokens;
   final String device;
   final ApiClient _anonymous;
@@ -36,8 +40,7 @@ class Account extends ChangeNotifier {
 
   /// Restore the stored session at launch.
   Future<void> start() async {
-    final s = session;
-    final signedIn = s == null || await s.restore();
+    final signedIn = await (session?.restore() ?? dev?.restore() ?? Future.value(true));
     _set(signedIn ? AccountState.signedIn : AccountState.signedOut);
     if (signedIn) await _syncTimezone();
   }
@@ -59,9 +62,23 @@ class Account extends ChangeNotifier {
     await _syncTimezone();
   }
 
+  /// Debug builds: use the server the user typed. Throws the `ApiException`
+  /// when it does not answer; the state then stays as it was.
+  Future<void> connect(DevConnection connection) async {
+    await dev!.connect(connection);
+    _set(AccountState.signedIn);
+    await _syncTimezone();
+  }
+
   /// End this device's session. The server is told when it can be reached;
   /// the tokens are dropped here either way.
   Future<void> signOut() async {
+    final d = dev;
+    if (d != null) {
+      await d.disconnect();
+      _set(AccountState.signedOut);
+      return;
+    }
     final s = session;
     if (s == null) return;
     try {

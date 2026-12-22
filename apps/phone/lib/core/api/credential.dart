@@ -23,16 +23,21 @@ final class NoCredential implements Credential {
 }
 
 /// Development only: `X-User-Id: <provider>:<subject>`, the Mini App's
-/// `?user=` twin. A server accepts it only with `allow_unauthenticated` on a
-/// loopback bind; the app adds nothing to make it work anywhere else, and a
-/// release build never constructs it (see `AppConfig`).
+/// `?user=` twin. A server accepts it with `allow_unauthenticated` on a
+/// loopback bind, or beside the server's own [token], which its owner types
+/// into a debug build — it is never compiled in, and a release build never
+/// constructs this (see `AppConfig`).
 final class DevCredential implements Credential {
-  const DevCredential(this.userId);
+  const DevCredential(this.userId, {this.token = ''});
 
   final String userId;
+  final String token;
 
   @override
-  Future<Map<String, String>> headers() async => {'X-User-Id': userId};
+  Future<Map<String, String>> headers() async => {
+        'X-User-Id': userId,
+        if (token.isNotEmpty) 'X-Internal-Token': token,
+      };
 
   @override
   Future<bool> renew() async => false;

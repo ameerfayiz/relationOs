@@ -19,26 +19,33 @@ typedef Json = Map<String, Object?>;
 class ApiClient {
   ApiClient({
     required Uri server,
+    required Credential credential,
+    http.Client? client,
+    Duration timeout = const Duration(seconds: 30),
+  }) : this.following(() => server,
+            credential: credential, client: client, timeout: timeout);
+
+  /// A client whose server is asked for at each request: the debug build's,
+  /// which the user can change while the app runs.
+  ApiClient.following(
+    this._server, {
     required this._credential,
     http.Client? client,
     this.timeout = const Duration(seconds: 30),
-  })  : _server = server,
-        _base = server.replace(path: _join(server.path, apiPrefix)),
-        _http = client ?? http.Client();
+  }) : _http = client ?? http.Client();
 
   /// The server's versioned prefix (`server.API_PREFIX`).
   static const apiPrefix = '/v1';
   static const idempotencyHeader = 'Idempotency-Key';
 
-  final Uri _server;
-  final Uri _base;
+  final Uri Function() _server;
   final Credential _credential;
   final http.Client _http;
   final Duration timeout;
 
   /// The same server with another credential (sign-in needs none).
-  ApiClient withCredential(Credential credential) => ApiClient(
-        server: _server,
+  ApiClient withCredential(Credential credential) => ApiClient.following(
+        _server,
         credential: credential,
         client: _http,
         timeout: timeout,
@@ -120,8 +127,9 @@ class ApiClient {
       for (final e in query.entries)
         if (e.value != null) e.key: '${e.value}',
     };
-    return _base.replace(
-        path: _join(_base.path, path), queryParameters: q.isEmpty ? null : q);
+    final server = _server();
+    return server.replace(
+        path: _join(_join(server.path, apiPrefix), path), queryParameters: q.isEmpty ? null : q);
   }
 
   static String _join(String a, String b) =>

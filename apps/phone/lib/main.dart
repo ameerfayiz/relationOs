@@ -12,6 +12,7 @@ import 'core/api/api_client.dart';
 import 'core/api/credential.dart';
 import 'core/api/relation_api.dart';
 import 'core/auth/account.dart';
+import 'core/auth/dev_server.dart';
 import 'core/auth/id_token.dart';
 import 'core/auth/secret_store.dart';
 import 'core/auth/session.dart';
@@ -34,11 +35,14 @@ Future<void> main() async {
   final config = AppConfig.fromEnvironment();
   final files = await getApplicationSupportDirectory();
 
-  final anonymous = ApiClient(server: config.server, credential: const NoCredential());
-  final session = config.devUser == null
+  final server = config.server;
+  final dev = server == null ? DevServer(store: SecureSecretStore()) : null;
+  final anonymous = ApiClient.following(() => server ?? dev!.server,
+      credential: const NoCredential());
+  final session = dev == null && config.devUser == null
       ? SessionCredential(store: SecureSecretStore(), anonymous: anonymous)
       : null;
-  final Credential credential = session ?? DevCredential(config.devUser!);
+  final Credential credential = dev ?? session ?? DevCredential(config.devUser!);
   final api = RelationApi(anonymous.withCredential(credential));
 
   final changes = Changes();
@@ -51,6 +55,7 @@ Future<void> main() async {
     api: api,
     anonymous: anonymous,
     session: session,
+    dev: dev,
     idTokens: config.googleClientId == null ? null : GoogleIdTokenSource(config.googleClientId!),
     deviceTimezone: () async => (await FlutterTimezone.getLocalTimezone()).identifier,
   );
