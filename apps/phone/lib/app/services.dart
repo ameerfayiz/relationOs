@@ -40,7 +40,7 @@ class Services extends InheritedWidget {
   final AppLock lock;
 
   /// The Telegram bot's username, for the account-linking deep link
-  /// (`t.me/<bot>?start=link_<code>`); null hides "Link Telegram".
+  /// (`t.me/<bot>?start=link_<code>`); null = the user sends the bot the code.
   final String? telegramBot;
 
   static Services of(BuildContext context) {

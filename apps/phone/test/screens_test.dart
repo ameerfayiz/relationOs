@@ -3,6 +3,7 @@
 // App use, a write carries a fresh key, and nothing is decided on the phone.
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relationos/features/calendar/routines_screen.dart';
@@ -17,11 +18,11 @@ import 'package:relationos/ui/theme.dart';
 
 import 'support.dart';
 
-Future<FakeServer> _show(WidgetTester tester, Widget screen, {FakeServer? server}) async {
+Future<FakeServer> _show(WidgetTester tester, Widget screen, {FakeServer? server, String? telegramBot = 'relationos_bot'}) async {
   final s = server ?? FakeServer();
   await tester.binding.setSurfaceSize(const Size(430, 2400));
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  await tester.pumpWidget(services(s,
+  await tester.pumpWidget(services(s, telegramBot: telegramBot,
       child: MaterialApp(
         theme: buildTheme(),
         builder: (context, child) => MediaQuery(
@@ -242,6 +243,30 @@ void main() {
     await tester.tap(find.text('Link Telegram'));
     await tester.pumpAndSettle();
     expect(find.text(fixture('auth_link')['match']! as String), findsOneWidget);
+  });
+
+  testWidgets('You: a build not told the bot\'s name still links — by the code',
+      (tester) async {
+    final copied = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text']);
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+    await _show(tester, const YouScreen(), telegramBot: null, server: FakeServer()
+      ..answers['GET /v1/facts'] = fixture('card_me')
+      ..answers['POST /v1/auth/link'] = fixture('auth_link'));
+    await tester.tap(find.text('Link Telegram'));
+    await tester.pumpAndSettle();
+    final command = '/link ${fixture('auth_link')['code']}';
+    expect(find.text(command), findsOneWidget);
+    expect(find.text(fixture('auth_link')['match']! as String), findsOneWidget);
+    await tester.tap(find.text('Copy'));
+    await tester.pumpAndSettle();
+    expect(copied, [command]);
+    expect(tester.takeException(), isNull);
   });
 
   test('the app computes no dates: every date and distance is the server\'s', () {

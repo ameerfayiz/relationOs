@@ -154,10 +154,31 @@ void main() {
     expect(find.text('Today'), findsWidgets);
     expect(server.seen.last.headers['X-User-Id'], 'dev:me');
 
+    // No sign-in to link here: You says how to open the bot's memories.
+    server.answers['GET /v1/facts'] =
+        (Seen r) => fixture(r.query['open'] == 'true' ? 'todos' : 'card_me');
+    changes.bump();
+    await tester.tap(find.text('You'));
+    await settle();
+    expect(find.text('Link Telegram'), findsNothing);
+    expect(find.textContaining('What you saved as dev:me stays there'), findsOneWidget);
+    await tester.tap(find.text('Use my Telegram'));
+    await settle();
+    await tester.enterText(find.byKey(const Key('user')), 'telegram:42');
+    server.answers['GET /v1/auth/sessions'] = {
+      'sessions': <Object?>[], 'providers': ['telegram'],
+    };
+    await connect('192.168.1.5', _token);
+    expect(server.seen.last.headers['X-User-Id'], 'telegram:42');
+    await tester.tap(find.text('You'));
+    await settle();
+    expect(find.textContaining('Linked — the bot'), findsOneWidget);
+    expect(find.text('Unlink Telegram'), findsNothing, reason: 'nothing was linked');
+
     // The laptop's address changed: You cannot load, the way out still shows.
     server.answers['GET /v1/facts'] = 503;
     changes.bump();
-    await tester.tap(find.text('You'));
+    await tester.tap(find.text('You').last);
     await settle();
     expect(find.text('http://192.168.1.5:8321'), findsOneWidget);
     await tester.tap(find.text('Change'));

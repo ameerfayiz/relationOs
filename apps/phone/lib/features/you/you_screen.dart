@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -62,6 +63,7 @@ class _You extends StatelessWidget {
     final summary = me.summary;
     final pattern = profile?.pattern;
     final linked = sessions.providers.contains('telegram');
+    final dev = services.account.dev;
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
@@ -175,22 +177,31 @@ class _You extends StatelessWidget {
               ),
           ]),
         ],
-        if (services.account.dev == null) ...[
-          const SectionLabel('Telegram'),
-          Bubble(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(linked ? 'Linked — the bot and this app share your memories.'
-                  : 'Use the bot too? Link it, and both open the same memories.',
-                  style: Txt.body),
+        const SectionLabel('Telegram'),
+        Bubble(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(linked ? 'Linked — the bot and this app share your memories.'
+                : dev == null
+                    ? 'Use the bot too? Link it, and both open the same memories.'
+                    : 'This test app has no sign-in to link. To open the bot\'s memories '
+                        'here, connect again as telegram:<your id> — send the bot '
+                        '/devices to see it. What you saved as ${dev.last?.userId} stays there.',
+                style: Txt.body),
+            if (!linked) ...[
               const SizedBox(height: 10),
-              if (!linked && services.telegramBot != null)
-                Pill('Link Telegram', icon: Icons.link_rounded, filled: true,
-                    onPressed: () => _link(context)),
-              if (linked)
-                Pill('Unlink Telegram', tone: Palette.coral, onPressed: () => act(context,
-                    () => services.api.unlink('telegram'), done: 'Telegram unlinked')),
-            ]),
-          ),
+              dev == null
+                  ? Pill('Link Telegram', icon: Icons.link_rounded, filled: true,
+                      onPressed: () => _link(context))
+                  : Pill('Use my Telegram', icon: Icons.link_rounded, filled: true,
+                      onPressed: services.account.signOut),
+            ] else if (dev == null) ...[
+              const SizedBox(height: 10),
+              Pill('Unlink Telegram', tone: Palette.coral, onPressed: () => act(context,
+                  () => services.api.unlink('telegram'), done: 'Telegram unlinked')),
+            ],
+          ]),
+        ),
+        if (dev == null) ...[
           const SectionLabel('Signed in'),
           for (final s in sessions.sessions)
             ListTile(
@@ -230,12 +241,21 @@ class _You extends StatelessWidget {
     final services = Services.of(context);
     final code = await act(context, services.api.startLink);
     if (code == null || !context.mounted) return;
-    final url = Uri.https('t.me', '/${services.telegramBot}', {'start': 'link_${code.code}'});
+    // A build that was not told the bot's name still links: the same code,
+    // sent to the bot by hand.
+    final bot = services.telegramBot;
+    final command = '/link ${code.code}';
     await showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Link Telegram'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
+          if (bot == null) ...[
+            const Text('Send this to your relationOs bot:', style: Txt.body),
+            const SizedBox(height: 8),
+            SelectableText(command, style: Txt.strong),
+            const SizedBox(height: 12),
+          ],
           const Text('Telegram will ask you to confirm. Check it shows this number:',
               style: Txt.body),
           const SizedBox(height: 12),
@@ -247,10 +267,13 @@ class _You extends StatelessWidget {
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
           FilledButton(
             onPressed: () async {
-              await launchUrl(url, mode: LaunchMode.externalApplication);
+              await (bot == null
+                  ? Clipboard.setData(ClipboardData(text: command))
+                  : launchUrl(Uri.https('t.me', '/$bot', {'start': 'link_${code.code}'}),
+                      mode: LaunchMode.externalApplication));
               if (context.mounted) Navigator.pop(context);
             },
-            child: const Text('Open Telegram'),
+            child: Text(bot == null ? 'Copy' : 'Open Telegram'),
           ),
         ],
       ),
