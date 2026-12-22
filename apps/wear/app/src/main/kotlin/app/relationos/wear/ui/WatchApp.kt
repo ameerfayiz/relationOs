@@ -2,16 +2,19 @@ package app.relationos.wear.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.navigation.SwipeDismissableNavHost
 import androidx.wear.compose.navigation.composable
 import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
+import app.relationos.wear.R
 import app.relationos.wear.WatchModel
 
 /** Routes. Items and questions are addressed by their place in today. */
 private object Route {
     const val HOME = "home"
+    const val LISTEN = "listen"
     const val ITEM = "item/{at}"
     const val WHICH = "which/{at}"
     const val RESULT = "result"
@@ -33,6 +36,10 @@ fun WatchApp(model: WatchModel) {
         popUpTo(Route.HOME)
     }
 
+    val said: (String) -> Unit = { model.say(it); showResult() }
+    val sheet = rememberSpeechSheet(stringResource(R.string.listening_prompt), said)
+    val talk = rememberTalk(listen = { nav.navigate(Route.LISTEN) }, sheet = sheet)
+
     RelationTheme {
         AppScaffold {
             SwipeDismissableNavHost(navController = nav, startDestination = Route.HOME) {
@@ -40,10 +47,17 @@ fun WatchApp(model: WatchModel) {
                     HomeScreen(
                         today = today,
                         kept = pending.size,
-                        onTalk = { model.say(it); showResult() },
+                        onTalk = talk,
                         onItem = { nav.navigate(Route.item(it)) },
                         onQuestion = { nav.navigate(Route.which(it)) },
                         onShow = { model.show(it); showResult() },
+                    )
+                }
+                composable(Route.LISTEN) {
+                    ListenScreen(
+                        onHeard = said,
+                        onSilence = { nav.popBackStack(Route.HOME, inclusive = false) },
+                        onTrouble = { nav.popBackStack(Route.HOME, inclusive = false); sheet() },
                     )
                 }
                 composable(Route.ITEM) { entry ->

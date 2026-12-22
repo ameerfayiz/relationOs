@@ -6,6 +6,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- Talking to Pip (SpeechLink): asked for on the first tap. The sound
+         goes to Android's recognizer; the app gets only the words. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <!-- The app lock (DeviceLock). -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
     <!-- allowBackup off: the session's refresh token must never leave the
@@ -68,6 +72,10 @@
 
          In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
     <queries>
+        <!-- SpeechLink: is there a speech recognizer? -->
+        <intent>
+            <action android:name="android.speech.RecognitionService"/>
+        </intent>
         <!-- url_launcher: open t.me to link the Telegram bot. -->
         <intent>
             <action android:name="android.intent.action.VIEW"/>

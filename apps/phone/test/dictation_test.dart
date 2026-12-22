@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:relationos/app/shell.dart';
 import 'package:relationos/features/talk/conversation.dart';
 import 'package:relationos/features/talk/dictation.dart';
+import 'package:relationos/features/talk/listening_screen.dart';
 import 'package:relationos/ui/theme.dart';
 
 import 'support.dart';
@@ -76,27 +77,118 @@ void main() {
     expect(find.byType(Conversation), findsOneWidget);
   });
 
-  testWidgets('a phone without a recognizer: says so and opens the keyboard', (tester) async {
-    await _open(tester, FakeDictation(const [], false));
+  testWidgets('the words show on the listening screen as they are heard', (tester) async {
+    final ears = LiveDictation();
+    final s = await _open(tester, ears);
     await _tap(tester, 'Talk to Pip');
-    expect(find.textContaining('no speech recognizer'), findsOneWidget);
+    expect(find.text('ONE MOMENT'), findsOneWidget, reason: 'Android may be asking first');
+    ears.hear!('');
+    await tester.pumpAndSettle();
+    expect(find.text('LISTENING'), findsOneWidget);
+    for (final sofar in ['met Arjun', 'met Arjun for lunch']) {
+      ears.hear!(sofar);
+      await tester.pumpAndSettle();
+      expect(find.textContaining(sofar, findRichText: true), findsOneWidget);
+    }
+    await _tap(tester, 'Stop');
+    expect(ears.stops, 1);
+    ears.end('Met Arjun for lunch.');
+    await tester.pumpAndSettle();
+    expect(find.byType(ListeningScreen), findsNothing);
+    expect(_typed(tester), 'Met Arjun for lunch.');
+    expect(_sent(s), isEmpty);
+  });
+
+  testWidgets('typing instead keeps the words so far and closes the microphone', (tester) async {
+    final ears = LiveDictation();
+    await _open(tester, ears);
+    await _tap(tester, 'Talk to Pip');
+    ears.hear!('met Arjun');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Or type it here…'));
+    await tester.pumpAndSettle();
+    expect(ears.open, isFalse);
+    expect(_typed(tester), 'met Arjun');
     expect(tester.widget<TextField>(_box).focusNode!.hasFocus, isTrue);
   });
 
-  testWidgets('the platform channel: words trimmed, silence is null, a failure is typed',
+  testWidgets('leaving forgets this take only, however the screen is left', (tester) async {
+    final ears = LiveDictation();
+    await _open(tester, ears);
+    await _tap(tester, 'Talk to Pip');
+    ears.end('met Leena');
+    await tester.pumpAndSettle();
+    final leave = [
+      () => tester.tap(find.byTooltip('Close')),
+      () => tester.binding.handlePopRoute(),
+      () async => Navigator.of(tester.element(find.byType(ListeningScreen)))
+          .popUntil((route) => route.isFirst),
+    ];
+    for (final go in leave) {
+      await _tap(tester, 'Talk to Pip');
+      ears.hear!('scrap that');
+      await go();
+      ears.hear!('scrap that please');       // a late word finds nobody
+      await tester.pumpAndSettle();
+      expect(ears.open, isFalse);
+      expect(find.byType(Shell), findsOneWidget);
+      expect(_typed(tester), 'met Leena');
+    }
+  });
+
+  testWidgets('a long story on a small phone, in big letters: it fits and shows its end',
+      (tester) async {
+    final ears = LiveDictation();
+    await _open(tester, ears);
+    await tester.binding.setSurfaceSize(const Size(320, 568));
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _tap(tester, 'Talk to Pip');
+    ears.hear!(List.filled(80, 'and his daughter got into med school').join(' '));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final scroll = tester.widget<SingleChildScrollView>(find.descendant(
+        of: find.byType(ListeningScreen), matching: find.byType(SingleChildScrollView)));
+    expect(scroll.reverse, isTrue);
+    expect(tester.getRect(find.byTooltip('Stop')).bottom, lessThan(568));
+  });
+
+  for (final trouble in DictationTrouble.values) {
+    testWidgets('${trouble.name}: says so and opens the keyboard', (tester) async {
+      await _open(tester, FakeDictation(const [], trouble));
+      await _tap(tester, 'Talk to Pip');
+      expect(find.text(trouble.message), findsOneWidget);
+      expect(tester.widget<TextField>(_box).focusNode!.hasFocus, isTrue);
+    });
+  }
+
+  testWidgets('the platform channel: live words, trimmed; silence is null; trouble is typed',
       (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
-    addTearDown(() => messenger.setMockMethodCallHandler(SystemDictation.channel, null));
-    void answer(Object? Function() f) =>
-        messenger.setMockMethodCallHandler(SystemDictation.channel, (call) async => f());
+    const channel = SystemDictation.channel;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final live = <String>[];
+    void answer(Object? Function() f) => messenger.setMockMethodCallHandler(channel, (call) async {
+          await messenger.handlePlatformMessage(channel.name,
+              channel.codec.encodeMethodCall(const MethodCall('words', 'met')), (_) {});
+          return f();
+        });
     const dictation = SystemDictation();
     answer(() => ' met Arjun ');
-    expect(await dictation.listen(), 'met Arjun');
+    expect(await dictation.listen(live.add), 'met Arjun');
+    expect(live, ['met']);
     answer(() => null);
-    expect(await dictation.listen(), isNull);
+    expect(await dictation.listen(live.add), isNull);
     answer(() => ' ');
-    expect(await dictation.listen(), isNull);
-    answer(() => throw PlatformException(code: 'unavailable'));
-    await expectLater(dictation.listen(), throwsA(isA<DictationUnavailable>()));
+    expect(await dictation.listen(live.add), isNull);
+    for (final (code, trouble) in [
+      ('unavailable', DictationTrouble.unavailable),
+      ('refused', DictationTrouble.refused),
+      ('failed', DictationTrouble.failed),
+      ('something new', DictationTrouble.failed),
+    ]) {
+      answer(() => throw PlatformException(code: code));
+      await expectLater(dictation.listen(live.add), throwsA(trouble));
+    }
   });
 }

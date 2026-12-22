@@ -3,9 +3,17 @@
 
     <uses-feature android:name="android.hardware.type.watch" />
     <!-- No INTERNET: the watch talks only to the phone (apps/protocol). -->
+    <!-- Talking to Pip (ListenScreen): asked for on the first tap. The sound
+         goes to the watch's recognizer; the app gets only the words. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
-    <!-- The speech recognizer the talk button opens (package visibility). -->
+    <!-- The speech recognizer, ours to listen with or as its own screen
+         (package visibility). -->
     <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
         </intent>

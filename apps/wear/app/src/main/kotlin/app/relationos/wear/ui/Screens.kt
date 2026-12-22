@@ -75,15 +75,14 @@ private fun Centered(text: String, style: androidx.compose.ui.text.TextStyle = M
 fun HomeScreen(
     today: Today?,
     kept: Int,
-    onTalk: (String) -> Unit,
+    onTalk: () -> Unit,
     onItem: (Int) -> Unit,
     onQuestion: (Int) -> Unit,
     onShow: (Shelf) -> Unit,
 ) {
-    val talk = rememberTalk(stringResource(R.string.listening_prompt), onTalk)
     val questions = today?.questions.orEmpty()
     val items = today?.items.orEmpty()
-    Scroll(edge = stringResource(R.string.talk), onEdge = talk) {
+    Scroll(edge = stringResource(R.string.talk), onEdge = onTalk) {
         item {
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                 Pip(if (questions.isNotEmpty()) Mood.ALERT else Mood.IDLE)

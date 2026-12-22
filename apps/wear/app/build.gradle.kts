@@ -28,6 +28,9 @@ android {
         }
     }
 
+    // Android's recognizer, one source for the phone and the watch.
+    sourceSets.getByName("main").kotlin.directories.add("../../speech")
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
