@@ -25,7 +25,7 @@ from .extract import (CATEGORIES, CHANNELS, FUNCTIONAL_RELATIONS, INTERACTION_TE
                       is_self_mention, name_fact, normalize_event, normalize_extraction,
                       nearest_occurrence, normalize_interaction, normalize_relation,
                       date_label, occurrence_before, occurrence_from, occurrences,
-                      repeat_label, role_relation, role_walk, synthetic_extraction)
+                      relation_label, repeat_label, role_relation, role_walk, synthetic_extraction)
 
 RRF_K = 60
 NOTE_TOP_K = 2          # raw-note snippets a synthesis context carries
@@ -92,6 +92,8 @@ CALENDAR_AHEAD_DAYS = 90
 # The People list's views (list_entities): by name; people you talked to in
 # the last RECENT_DAYS, latest first; people past their rhythm, furthest first.
 ENTITY_VIEWS = ("name", "recent", "overdue")
+GRAPH_EDGES = 20       # ties one map shows (a screen, not the graph)
+HISTORY_CAP = 20       # versions of one fact its history reads back
 LIST_TOP_K = 20        # rows a list question's listing block shows (the total is counted)
 RECENT_DAYS = 365
 LOOP_OFFER_CAP = 3     # open loops a save receipt offers to tick off (invariant 4's glance)
@@ -2472,7 +2474,8 @@ class Engine:
         neighborhood that answers 'whom do I know from <org>' (person->org is
         hop 1, that person's family/friends are hop 2). Rows carry `id`
         (edge.rowid, the same id GET /graph and /delete-edge use) so a
-        person-scoped graph view can reference an edge, not just phrase it."""
+        person-scoped graph view can reference an edge, not just phrase it.
+        Past `cap`, the roots' own edges stay, newest first."""
         adj: dict[int, list[tuple[int, str, bool]]] = {}
         reach = set(roots)
         frontier = set(roots)
@@ -2483,13 +2486,87 @@ class Engine:
         if not reach:
             return []
         ph = ",".join("?" * len(reach))
+        rph = ",".join("?" * len(roots))
         return self.con.execute(
             f"SELECT e.rowid AS id, e.*, pa.canonical_name na, pa.kind ka, "
             f"pb.canonical_name nb, pb.kind kb FROM edge e "
             f"JOIN entity pa ON pa.id=e.entity_a JOIN entity pb ON pb.id=e.entity_b "
             f"WHERE e.tenant_id=? AND e.status='active' "
-            f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) LIMIT {int(cap)}",
-            (self.tenant_id, *reach, *reach)).fetchall()
+            f"AND e.entity_a IN ({ph}) AND e.entity_b IN ({ph}) "
+            f"ORDER BY (e.entity_a IN ({rph}) OR e.entity_b IN ({rph})) DESC, "
+            f"e.rowid DESC LIMIT {int(cap)}",
+            (self.tenant_id, *reach, *reach, *roots, *roots)).fetchall()
+
+    def neighborhood(self, entity_id: int) -> dict:
+        """The map around one entity: its ties and those among whoever it is
+        tied to (`edges_within`, 1 hop, ≤GRAPH_EDGES; `more` when some are not
+        shown), each node with the hint a "which X?" chip would carry, and
+        `path` — the shortest chain from the note-taker, each step with what it
+        is to the one before (`relation_label`); None when nothing connects you
+        within `paths`' depth. Bounded whatever the graph's size."""
+        edges = self.edges_within([entity_id], depth=1, cap=GRAPH_EDGES + 1)
+        more, edges = len(edges) > GRAPH_EDGES, edges[:GRAPH_EDGES]
+        near = {i for e in edges for i in (e["entity_a"], e["entity_b"])}
+        path = None
+        if entity_id != self.self_id:
+            for chain in self.paths(self.self_id, entity_id, limit=1):
+                path = [{**self._node(n), "relation": relation_label(rel, fwd)}
+                        for rel, fwd, n in chain]
+        nodes = sorted((self._node(i) for i in {entity_id, *near}),
+                       key=lambda n: (n["kind"] != "self", n["kind"] != "person",
+                                      n["name"]))
+        for n in nodes:
+            n["hint"] = (None if n["kind"] == "self"
+                         else self.describe_entity(n["id"])["hint"])
+        return {"nodes": nodes, "edges": edges, "path": path, "more": more}
+
+    def _node(self, entity_id: int) -> dict:
+        r = self.con.execute(
+            "SELECT id, canonical_name, kind, importance FROM entity "
+            "WHERE id=? AND tenant_id=?", (entity_id, self.tenant_id)).fetchone()
+        return {"id": r["id"], "name": r["canonical_name"], "kind": r["kind"],
+                "importance": r["importance"]}
+
+    def fact_history(self, fact_id: int) -> dict:
+        """Why a fact is believed (invariants 1 and 2, read back): the fact and
+        its `sources`, newest first — the note each version came from, in the
+        user's own words, down the `supersedes_fact_id` chain. LookupError for
+        a fact that is not this tenant's. One primary-key read per version."""
+        out, sources, seen = None, [], set()
+        nxt: int | None = fact_id
+        while nxt is not None and nxt not in seen and len(sources) < HISTORY_CAP:
+            seen.add(nxt)
+            r = self.con.execute(
+                "SELECT f.*, p.canonical_name, n.raw_transcript, "
+                "n.created_at AS said_at FROM fact f "
+                "JOIN entity p ON p.id=f.entity_id "
+                "LEFT JOIN note n ON n.id=f.source_note_id "
+                "WHERE f.id=? AND f.tenant_id=?", (nxt, self.tenant_id)).fetchone()
+            if r is None:
+                if out is None:
+                    raise LookupError(f"unknown fact: {fact_id}")
+                break
+            out = out or {"fact_id": r["id"], "entity_id": r["entity_id"],
+                          "entity": r["canonical_name"], "text": r["text"],
+                          "label": self.fact_label(r), "status": r["status"],
+                          "sources": sources}
+            at = r["said_at"] if r["said_at"] is not None else r["created_at"]
+            said = _dt.datetime.fromtimestamp(at, self._tzinfo())
+            sources.append({
+                "text": r["text"], "label": self.fact_label(r),
+                "words": r["raw_transcript"], "ago": self.age_phrase(at),
+                "said": f"{date_label(said.date().isoformat())}, {said:%H:%M}"})
+            nxt = r["supersedes_fact_id"]
+        return out
+
+    @staticmethod
+    def fact_label(r) -> str | None:
+        """When a fact happens, to show as is ("Mon 10 Aug, 09:00", "every
+        Mon"); None when undated."""
+        if not r["event_date"]:
+            return None
+        day = repeat_label(r["recurrence"], r["event_date"]) or date_label(r["event_date"])
+        return ", ".join(x for x in (day, r["event_time"]) if x)
 
     def resolve_lookup(self, name: str, kind: str | None = "person",
                        note_vec: list[float] | None = None

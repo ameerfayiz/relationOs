@@ -3,11 +3,6 @@
     {
       "days": [
         {
-          "date": "2026-12-15",
-          "label": "Tue 15 Dec",
-          "state": null
-        },
-        {
           "date": "2026-12-16",
           "label": "Wed 16 Dec",
           "state": null
@@ -35,6 +30,11 @@
         {
           "date": "2026-12-21",
           "label": "Mon 21 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-22",
+          "label": "Tue 22 Dec",
           "state": null
         }
       ],
@@ -45,22 +45,17 @@
       "fact_id": 6,
       "last": null,
       "next": {
-        "date": "2026-12-23",
-        "label": "Wed 23 Dec",
+        "date": "2026-12-24",
+        "label": "Thu 24 Dec",
         "when": "in 2d"
       },
       "recurrence": "monthly",
-      "repeat": "monthly on the 23rd",
+      "repeat": "monthly on the 24th",
       "text": "pay rent",
       "time": "09:00"
     },
     {
       "days": [
-        {
-          "date": "2026-12-15",
-          "label": "Tue 15 Dec",
-          "state": null
-        },
         {
           "date": "2026-12-16",
           "label": "Wed 16 Dec",
@@ -89,6 +84,11 @@
         {
           "date": "2026-12-21",
           "label": "Mon 21 Dec",
+          "state": null
+        },
+        {
+          "date": "2026-12-22",
+          "label": "Tue 22 Dec",
           "state": "open"
         }
       ],
@@ -98,14 +98,14 @@
       "entity_id": 0,
       "fact_id": 7,
       "last": {
-        "date": "2026-12-21",
+        "date": "2026-12-22",
         "done": false,
-        "label": "Mon 21 Dec",
+        "label": "Tue 22 Dec",
         "when": "today"
       },
       "next": {
-        "date": "2026-12-22",
-        "label": "Tue 22 Dec",
+        "date": "2026-12-23",
+        "label": "Wed 23 Dec",
         "when": "tomorrow"
       },
       "recurrence": "daily",

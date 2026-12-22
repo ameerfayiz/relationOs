@@ -1,0 +1,53 @@
+{
+  "edges": [
+    {
+      "a": 2,
+      "a_name": "Meera",
+      "attrs": null,
+      "b": 3,
+      "b_name": "Zoho",
+      "edge_id": 2,
+      "relation": "works_at"
+    }
+  ],
+  "more": false,
+  "nodes": [
+    {
+      "hint": "birthday",
+      "id": 2,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Meera"
+    },
+    {
+      "hint": "Meera works at",
+      "id": 3,
+      "importance": 1.0,
+      "kind": "org",
+      "name": "Zoho"
+    }
+  ],
+  "path": [
+    {
+      "id": 1,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Arjun Rao",
+      "relation": "friend"
+    },
+    {
+      "id": 2,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Meera",
+      "relation": "friend"
+    },
+    {
+      "id": 3,
+      "importance": 1.0,
+      "kind": "org",
+      "name": "Zoho",
+      "relation": "workplace"
+    }
+  ]
+}

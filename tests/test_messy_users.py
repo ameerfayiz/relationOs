@@ -7896,3 +7896,115 @@ def test_reading_and_retiring_names_seeks_its_indexes():
             assert not ("SCAN" in row[3] and ("alias" in row[3] or "fact" in row[3])
                         and "INDEX" not in row[3]), (sql, row[3])
             assert "alias_tenant (" not in row[3], sql
+
+
+# ============ the map reader: "how do I know her?", on a screen ==============
+# The designed map, to-do list and "why do you think this?" read the graph the
+# person tapped into — bounded, tenant-scoped, computed by the server.
+
+def _web(e, edges):
+    e.ingest("; ".join(["person: me"] + [f"edge: {x}" for x in edges]))
+
+
+def test_the_map_shows_your_ties_and_the_chain_to_someone_far():
+    e = make_engine()
+    _web(e, ["me friend Arjun", "Arjun colleague Vikram", "Vikram works_at Zoho",
+             "Leena parent Arjun"])
+    m = e.neighborhood(e.self_id)
+    assert {n["name"] for n in m["nodes"]} == {"me", "Arjun"}
+    assert m["path"] is None and m["more"] is False
+    far = e.neighborhood(_pid(e, "Zoho"))
+    assert [(s["name"], s["relation"]) for s in far["path"]] == [
+        ("Arjun", "friend"), ("Vikram", "colleague"), ("Zoho", "workplace")]
+    # read from the other side of the same kind of edge
+    assert [s["relation"] for s in e.neighborhood(_pid(e, "Leena"))["path"]] \
+        == ["friend", "parent"]
+    e.ingest("person: Stranger; int: golf")
+    lone = e.neighborhood(_pid(e, "Stranger"))
+    assert [n["name"] for n in lone["nodes"]] == ["Stranger"] and lone["path"] is None
+    assert lone["nodes"][0]["hint"] == "golf"
+
+
+def test_a_hub_s_map_is_bounded_and_keeps_its_own_ties():
+    """300 friends who also know each other: the map holds a screenful, all of
+    it the hub's own ties, says there is more, and reads by node."""
+    from relation_os.engine import GRAPH_EDGES
+    e = make_engine()
+    from relation_os import er
+    e.ingest("person: me; int: chess")
+    pids = [er.create_entity(e.con, f"Friend {i}", "person", e.tenant_id)
+            for i in range(300)]
+    rows = [(e.self_id, p) for p in pids] + list(zip(pids, pids[1:]))
+    e.con.executemany(
+        "INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,"
+        "created_at) VALUES(?,?,?,'friend',1,0)", [(e.tenant_id, a, b) for a, b in rows])
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    m = e.neighborhood(e.self_id)
+    e.con.set_trace_callback(None)
+    assert len(m["edges"]) == GRAPH_EDGES and m["more"] is True
+    assert all(e.self_id in (x["entity_a"], x["entity_b"]) for x in m["edges"])
+    assert len(m["nodes"]) == GRAPH_EDGES + 1
+    assert len(traced) < 12 * GRAPH_EDGES
+
+
+def test_every_directed_relation_has_a_name_for_both_ends():
+    from relation_os.extract import (RELATION_ENDS, RELATIONS, ROLE_WALK,
+                                     relation_label)
+    assert set(RELATION_ENDS) == {r for r in RELATIONS if ROLE_WALK[r] != "either"}
+    assert relation_label("friend", True) == relation_label("friend", False) == "friend"
+    assert relation_label("plays_chess_with", True) == "plays chess with"
+
+
+def test_why_reads_back_every_version_in_the_users_own_words(tmp_path):
+    c = _client(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery @2031-08-03"},
+           headers=_H7)
+    r = c.post("/v1/correct", json={
+        "text": "person: Arjun; hea: knee surgery @2031-08-10"}, headers=_H7).json()
+    fid = r["facts"][0]["id"]
+    why = c.get(f"/v1/facts/{fid}", headers=_H7).json()
+    assert (why["entity"], why["text"], why["label"]) == (
+        "Arjun", "knee surgery", "Sun 10 Aug")
+    assert [s["label"] for s in why["sources"]] == ["Sun 10 Aug", "Sun 3 Aug"]
+    assert [s["words"] for s in why["sources"]] == [
+        "person: Arjun; hea: knee surgery @2031-08-10",
+        "person: Arjun; hea: knee surgery @2031-08-03"]
+    assert all(s["said"] and s["ago"] for s in why["sources"])
+    other = {"X-User-Id": "telegram:8"}
+    for bad in (f"/v1/facts/{fid}", "/v1/facts/999999"):
+        assert c.get(bad, headers=other).status_code == 404
+    assert c.get("/v1/facts/nope", headers=_H7).status_code == 422
+    # forgotten since: still answerable, and says so
+    c.post(f"/v1/forget/{fid}", headers=_H7)
+    assert c.get(f"/v1/facts/{fid}", headers=_H7).json()["status"] == "stale"
+
+
+def test_the_to_do_list_is_every_open_loop_paged_and_nothing_else(tmp_path):
+    c = _client(tmp_path)
+    for i in range(7):
+        c.post("/v1/notes", json={"text": f"person: Rahul; loop: errand {i}"}, headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Rahul; int: chess"}, headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Zed; loop: not yours"},
+           headers={"X-User-Id": "telegram:8"})
+    seen, before = [], None
+    while True:
+        q = {"open": True, "limit": 3, **({"before": before} if before else {})}
+        page = c.get("/v1/facts", params=q, headers=_H7).json()
+        assert page["total"] == 7
+        seen += [f["text"] for f in page["facts"]]
+        before = page["next_before"]
+        if before is None:
+            break
+    assert seen == [f"errand {i}" for i in reversed(range(7))]
+    first = c.get("/v1/facts", params={"open": True, "limit": 1}, headers=_H7).json()
+    c.post(f"/v1/loops/{first['facts'][0]['fact_id']}/resolve", headers=_H7)
+    assert c.get("/v1/facts", params={"open": True}, headers=_H7).json()["total"] == 6
+
+
+def test_the_offline_classifier_knows_a_denied_name_from_a_note():
+    from relation_os.intent import RuleIntentClassifier
+    kind = {t: RuleIntentClassifier().classify(t).kind for t in (
+        "Raju is not my name", "Bunty is not Rajeev's name",
+        "don't call him tonight, he's in surgery", "Arjun is not coming")}
+    assert list(kind.values()) == ["correction", "correction", "note", "note"]

@@ -1,0 +1,15 @@
+{
+  "entities": [
+    {
+      "canonical_name": "Book club",
+      "facts": 0,
+      "id": 4,
+      "kind": "group",
+      "last_touch": null,
+      "open_loops": 0
+    }
+  ],
+  "limit": 50,
+  "offset": 0,
+  "total": 1
+}

@@ -16,6 +16,7 @@ import json
 import re
 from dataclasses import dataclass
 
+from .correct import detect_name_denial
 from .extract import CATEGORIES, KINDS as ENTITY_KINDS, ListSelector
 
 # Kinds are a closed set: adding one means teaching every router about it.
@@ -112,7 +113,8 @@ class RuleIntentClassifier:
         if self._is_question(s, low):
             return Intent(QUESTION, s, listing=self._listing(low))
         # a correction retracts something already stored; check before NOTE
-        if (self._CONTRAST.search(low) or self._REATTR.search(low)
+        if (("name" in low and detect_name_denial(s))   # "Raju is not my name"
+                or self._CONTRAST.search(low) or self._REATTR.search(low)
                 or self._WASNT.search(low) or any(
                 low.startswith(c) or f", {c}" in low or f" {c}" in low
                 for c in self._CORRECTS)):
