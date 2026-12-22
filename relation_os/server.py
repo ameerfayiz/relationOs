@@ -1637,11 +1637,14 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         """What's due for this tenant — a PURE read (no ledger, no clock
         gates), so a manual peek never consumes a push. Each item names its
         `reason` (date | reminder | followup | overdue | suggest) and a
-        precomputed `lead`; a suggestion carries the `every_days` offered."""
+        precomputed `lead`, and the same as a card's `title` and `detail`; a
+        suggestion carries the `every_days` offered. `label` names the
+        tenant's today."""
         with lock:
             eng = _require_tenant(caller)
-            return {"due": [i.as_dict() for i in eng.due_items(
-                within_days=cfg.briefing.within_days)]}
+            return {"label": date_label(eng.today_date().isoformat()),
+                    "due": [i.as_dict() for i in eng.due_items(
+                        within_days=cfg.briefing.within_days)]}
 
     @api.get("/agenda")
     def agenda(

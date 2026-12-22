@@ -58,7 +58,7 @@ class FakeServer {
     'GET /v1/due-briefings': fixture('due_briefings'),
     'GET /v1/references': fixture('references'),
     'GET /v1/entities': fixture('entities'),
-    'GET /v1/facts': fixture('card'),
+    'GET /v1/facts': (Seen r) => fixture(r.query['open'] == 'true' ? 'todos' : 'card'),
     'GET /v1/graph': fixture('graph'),
     'GET /v1/agenda': fixture('agenda'),
     'GET /v1/routines': fixture('routines'),

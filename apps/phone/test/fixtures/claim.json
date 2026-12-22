@@ -5,20 +5,22 @@
         {
           "days_until": 0,
           "event_date": "2026-12-22",
-          "event_time": "05:47",
+          "event_time": "06:50",
           "fact_id": 13,
           "is_loop": true,
           "recurrence": null,
           "text": "call the plumber"
         }
       ],
+      "detail": "call the plumber, today at 06:50",
       "entity": "me",
       "entity_id": 0,
       "lead": "me — coming up",
       "ledger_ids": [
         3
       ],
-      "reason": "date"
+      "reason": "date",
+      "title": "You"
     },
     {
       "briefing": [
@@ -32,13 +34,15 @@
           "text": "birthday"
         }
       ],
+      "detail": "birthday, in 2d",
       "entity": "Meera",
       "entity_id": 2,
       "lead": "Meera — coming up",
       "ledger_ids": [
         4
       ],
-      "reason": "date"
+      "reason": "date",
+      "title": "Meera"
     }
   ],
   "next_in": 600

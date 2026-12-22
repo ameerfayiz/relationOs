@@ -7,11 +7,20 @@ import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../people/person_screen.dart';
+import '../today/actions.dart';
 
 /// Pip's week: what the last seven days left behind (`GET /recap`, counted
 /// by the server), and who is worth a word next.
-class RecapScreen extends StatelessWidget {
+class RecapScreen extends StatefulWidget {
   const RecapScreen({super.key});
+
+  @override
+  State<RecapScreen> createState() => _RecapScreenState();
+}
+
+class _RecapScreenState extends State<RecapScreen> {
+  /// Ideas the user said no to here; the server offers each once anyway.
+  final Set<int> _declined = {};
 
   static String _n(int n, String one, String many) => '$n ${n == 1 ? one : many}';
 
@@ -24,10 +33,15 @@ class RecapScreen extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text("Pip's week")),
       body: Loader<(Recap, DuePage)>(
-        load: () async => (await api.recap(), await api.due()),
+        load: () => (api.recap(), api.due()).wait,
         builder: (context, data, _) {
           final (r, due) = data;
-          final reach = TodayDigest(due.due).reach;
+          final today = TodayDigest(due.due);
+          final ideas = [for (final i in today.ideas) if (!_declined.contains(i.entityId)) i];
+          final (asks, slipping) = (
+            [for (final i in today.reach) if (i.reason == 'followup') i],
+            [for (final i in today.reach) if (i.reason != 'followup') i],
+          );
           return ListView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 48),
@@ -78,6 +92,22 @@ class RecapScreen extends StatelessWidget {
                   ]),
                 ),
               ],
+              for (final i in ideas) Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: _Offer('An idea', i, Palette.yellow, actions: [
+                  if (i.everyDays case final days?)
+                    Pill('Yes, please', filled: true, tone: Palette.plain,
+                        onPressed: () => act(context, () => api.setCadence(i.entityId, days),
+                            done: "I'll nudge you")),
+                  Pill('No thanks', tone: Palette.plain,
+                      onPressed: () => setState(() => _declined.add(i.entityId))),
+                ]),
+              ),
+              for (final i in asks) Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: _Offer('Follow up', i, Palette.coral,
+                    actions: [TouchChips(i.entityId, i.entity)]),
+              ),
               const SectionLabel('You got done'),
               Row(children: [
                 _Count(r.done, 'ticked off', Palette.mint),
@@ -86,16 +116,17 @@ class RecapScreen extends StatelessWidget {
                 const SizedBox(width: 10),
                 _Count(r.missed, 'slipped by', Palette.yellow),
               ]),
-              if (reach.isNotEmpty) ...[
+              if (slipping.isNotEmpty) ...[
                 const SectionLabel('Worth a word'),
-                for (final i in reach)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Avatar(i.entity),
-                    title: Text(i.entity, style: Txt.strong),
-                    subtitle: Text(i.lead, style: Txt.small),
-                    onTap: () => _person(context, i.entityId, i.entity),
-                  ),
+                RowCard([
+                  for (final i in slipping)
+                    CardRow(
+                      leading: Avatar(i.entity, size: 42),
+                      title: i.title,
+                      detail: i.detail,
+                      onTap: () => _person(context, i.entityId, i.entity),
+                    ),
+                ]),
               ],
             ],
           );
@@ -103,6 +134,30 @@ class RecapScreen extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Something Pip noticed, and what can be done about it.
+class _Offer extends StatelessWidget {
+  const _Offer(this.label, this.item, this.tone, {required this.actions});
+
+  final String label;
+  final DueItem item;
+  final Tone tone;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) => Bubble(
+        tone: tone,
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label.toUpperCase(), style: Txt.label.copyWith(fontSize: 12, color: tone.ink)),
+          const SizedBox(height: 6),
+          Text(item.title, style: Txt.row),
+          Text(item.detail, style: Txt.small.copyWith(color: tone.ink)),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, runSpacing: 8, children: actions),
+        ]),
+      );
 }
 
 class _Count extends StatelessWidget {

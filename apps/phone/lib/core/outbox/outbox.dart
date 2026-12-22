@@ -151,6 +151,10 @@ class Outbox extends ChangeNotifier {
   List<Capture> get waiting => [for (final c in _queue) if (c.failure == null) c];
   List<Capture> get failed => [for (final c in _queue) if (c.failure != null) c];
 
+  /// Why the queue is held up — the last answer its oldest capture got; null
+  /// when nothing waits, or nothing was tried yet.
+  ApiException? get holdUp => waiting.isEmpty ? null : _lastError[waiting.first.key];
+
   Future<void> load() async {
     _queue
       ..clear()
@@ -237,6 +241,7 @@ class Outbox extends ChangeNotifier {
     for (final c in waiting) {
       _finish(c, Waiting(e));
     }
+    notifyListeners();
   }
 
   void _finish(Capture capture, Delivery outcome) {

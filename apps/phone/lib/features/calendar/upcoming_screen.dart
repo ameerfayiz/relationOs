@@ -5,6 +5,7 @@ import '../../core/api/models.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../people/person_screen.dart';
+import 'week_screen.dart';
 
 /// The month ahead (`GET /agenda`, its longest span): birthdays and other
 /// yearly days first, then what is happening in people's lives. To-dos and
@@ -24,7 +25,13 @@ class _UpcomingScreenState extends State<UpcomingScreen> {
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
     return Scaffold(
-      appBar: AppBar(title: const Text('Coming up')),
+      appBar: AppBar(title: const Text('Coming up'), actions: [
+        Padding(
+          padding: const EdgeInsets.only(right: 16),
+          child: Pill('See the week', onPressed: () => Navigator.of(context)
+              .push(MaterialPageRoute<void>(builder: (_) => const WeekScreen()))),
+        ),
+      ]),
       body: Loader<Agenda>(
         key: ValueKey(_start),
         load: () => api.agenda(start: _start, days: 31),
