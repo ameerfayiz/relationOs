@@ -32,9 +32,11 @@ services:
     volumes:
       - *config
       - data:/data
-    # Not published: the bot reaches it on the compose network. For a UI or a
-    # TLS reverse proxy on this host, publish it to loopback only:
-    # ports: ["127.0.0.1:8321:8321"]
+    # Published on every interface, so a phone on the same network reaches it.
+    # Plain HTTP: on a host the internet can reach, publish to loopback only —
+    # "127.0.0.1:8321:8321" — and put a TLS reverse proxy in front (Docker's
+    # published ports bypass ufw).
+    ports: ["8321:8321"]
     healthcheck:
       # 8321 is server.port in the config `init-config --docker` writes.
       test: ["CMD", "python", "-c",
