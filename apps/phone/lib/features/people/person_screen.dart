@@ -216,7 +216,7 @@ class _Who extends StatelessWidget {
       null => card.touchable ? 'no conversation logged yet' : null,
     };
     final status = [?rhythm, ?touch].join(' · ');
-    final about = [if (card.kind != 'person' && !self) card.kind, ?card.hint].join(' · ');
+    final about = [?card.kindWord, ?card.hint].join(' · ');
     return Column(children: [
       Avatar(card.name, size: 84),
       const SizedBox(height: 8),

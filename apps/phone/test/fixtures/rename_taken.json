@@ -4,6 +4,7 @@
       "hint": "your spouse",
       "id": 5,
       "kind": "person",
+      "kind_word": null,
       "name": "Disha"
     }
   ],
@@ -11,6 +12,7 @@
     "hint": "your friend",
     "id": 2,
     "kind": "person",
+    "kind_word": null,
     "name": "Meera"
   },
   "note_id": null,

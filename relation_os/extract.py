@@ -47,6 +47,10 @@ from typing import NamedTuple
 # unknown (a role phrase's base, an explicit alias): people first.
 KIND_ORDER = ("person", "org", "place", "group", "event", "thing")
 KINDS = set(KIND_ORDER)
+# What a kind is called where people read it; None needs no word (a person's
+# name says so, and "you" is you).
+KIND_WORDS = {"org": "organisation", "place": "place", "group": "circle",
+              "event": "event", "thing": "thing"}
 
 EDGE_ATTRS = {"role", "since", "date"}      # whitelisted edge attribute keys
 CHANNELS = {"phone", "email", "handle"}     # contact channels; else 'other'
@@ -221,10 +225,13 @@ RELATIONS = {
     "leads": {"leader", "leader_of", "head", "head_of", "ceo", "ceo_of",
               "founder", "founder_of", "president", "president_of", "mla",
               "mla_of", "represents"},
-    "located_in": {"based_in", "lives_in", "from", "hometown", "home_town",
-                   "located", "located_at", "situated_in", "situated_at",
-                   "based_at", "based_out_of", "headquartered_in", "lives_at",
-                   "resides_in", "stays_in"},
+    "located_in": {"based_in", "lives_in", "located", "located_at",
+                   "situated_in", "situated_at", "based_at", "based_out_of",
+                   "headquartered_in", "lives_at", "resides_in", "stays_in"},
+    # Where someone is FROM is not where they are: as one relation, "lives in
+    # Bangalore" retired "from Kochi" (and asked which Arjun was meant).
+    "hometown": {"home_town", "from", "comes_from", "hails_from", "native_of",
+                 "native_place", "native", "grew_up_in", "originally_from"},
     # Business / professional relations. reports_to is functional (one line
     # manager); the rest are multi-valued (a person has many clients, backers, …).
     "reports_to": {"reports_to", "reporting_to", "reports", "manager", "boss",
@@ -261,13 +268,14 @@ _REL_LOOKUP.update({canon: canon for canon in RELATIONS})
 # conflicting value is also the strongest same-name-different-person signal the
 # text can carry). Lives here with RELATIONS because functional-ness is a
 # property of the vocabulary; correct.py re-exports it for its callers.
-FUNCTIONAL_RELATIONS = {"works_at", "spouse", "located_in", "leads", "reports_to"}
+FUNCTIONAL_RELATIONS = {"works_at", "spouse", "located_in", "hometown", "leads",
+                        "reports_to"}
 
 # One-value relations whose values NEST: a place lies inside a bigger place, so
 # "in Trivandrum" after "in Technopark" (Technopark located_in Trivandrum) is
 # the same answer at a coarser grain — not a move, not a namesake. The engine
 # reads containment from the graph's own located_in chain (`Engine._contradicts`).
-NESTED_RELATIONS = {"located_in"}
+NESTED_RELATIONS = {"located_in", "hometown"}
 
 # The far end of a relation that never ends in a person ("A works_at B": B is
 # an org; "A owns B": B is a thing — a car, or a bakery the note DECLARES an
@@ -276,7 +284,7 @@ NESTED_RELATIONS = {"located_in"}
 # or a club; recommended: a book or a doctor), are absent — no kind is better
 # than a guessed one.
 RELATION_OBJECT_KINDS = {"works_at": "org", "studied_at": "org", "leads": "org",
-                         "located_in": "place", "owns": "thing",
+                         "located_in": "place", "hometown": "place", "owns": "thing",
                          "created": "thing"}
 
 # Possessive role phrases ("Disha's dad", "Zoho's employee") → graph relation.
@@ -303,6 +311,7 @@ ROLE_WALK = {
     "member_of": "subject",
     "leads": "subject",
     "located_in": "object",      # "Kochi's resident" rare; "person's city" → place
+    "hometown": "object",        # "Arjun's hometown" → the place
     # Business relations. "X's <role>" walks to the role-holder:
     "reports_to": "object",      # "X's manager/boss" → the person X reports to (entity_b)
     "manages": "subject",        # "X's account manager" → the person who manages X (entity_a)
@@ -325,6 +334,7 @@ RELATION_ENDS = {
     "studied_at": ("place of study", "studied there"),
     "member_of": ("circle", "member"), "leads": ("led by them", "leads it"),
     "located_in": ("location", "located there"),
+    "hometown": ("hometown", "from there"),
     "reports_to": ("manager", "reports to them"),
     "manages": ("managed by them", "manager"),
     "client_of": ("supplier", "client"), "vendor_of": ("customer", "supplier"),
@@ -345,7 +355,6 @@ def relation_label(relation: str, forward: bool) -> str:
 _ROLE_WALK_OVERRIDE = {
     "employer": "object", "company": "object", "workplace": "object",
     "school": "object", "college": "object",
-    "hometown": "object", "home_town": "object",
 }
 
 
@@ -380,7 +389,7 @@ def role_walk(role: str, relation: str) -> str:
 #   KIN = several may share it and the word's sense tells them apart (Dad is not
 #   Mom, my school is not my college).
 # * any other noun ("my doctor", "my bike"): nothing but the words themselves.
-SOLE_ROLES = frozenset({"spouse", "reports_to", "works_at"})
+SOLE_ROLES = frozenset({"spouse", "reports_to", "works_at", "hometown"})
 KIN_ROLES = frozenset({"parent", "child", "sibling", "studied_at"})
 DEFINITE_ROLES = SOLE_ROLES | KIN_ROLES
 _ROLE_SENSE = {w: sense for sense, said in {
@@ -1623,7 +1632,7 @@ def _type_relation_objects(ext: "Extraction") -> None:
     for e in ext.edges:
         rel = normalize_relation(e.relation)
         kind = RELATION_OBJECT_KINDS.get(rel)
-        near = () if rel in NESTED_RELATIONS else ((e.a, None),)
+        near = () if rel == "located_in" else ((e.a, None),)
         for name, typed in (*near, (e.b, kind)):
             key = _casefold_name(name)
             if typed is None:
@@ -1672,9 +1681,22 @@ def _link_bare_roles(ext: "Extraction") -> None:
         role = own_role(ent.mention)
         if role is None and role_relation(ent.mention) in _SELF_ROLES:
             role = ent.mention                       # "Boss", "Buddy"
+        _restate_place(ext, ent.mention, role)
         if (role is not None and ent.kind == own_kind(role)
                 and not any(_casefold_name(ent.mention) in pair for pair in linked)):
             ext.edges.append(_own_role_edge(ent.mention, role))
+
+
+def _restate_place(ext: "Extraction", name: str, role: str | None) -> None:
+    """A place the note calls mine by a role ("my hometown") is tied to me by
+    THAT relation: written as `located_in` it says I live there, and retires
+    where I do."""
+    rel = role and role_relation(role)
+    if rel in NESTED_RELATIONS:
+        for e in ext.edges:
+            if (is_self_mention(e.a) and _casefold_name(e.b) == _casefold_name(name)
+                    and normalize_relation(e.relation) in NESTED_RELATIONS):
+                e.relation = rel
 
 
 def _own_role_edge(name: str, role: str) -> EdgeOut:
@@ -1890,6 +1912,7 @@ def _name_descriptions(ext: "Extraction", transcript: str) -> None:
         kind = own_kind(role) if role else kinds.get(name, "person")
         if me not in declared:
             ext.entities.append(EntityOut(name, kind))
+        _restate_place(ext, name, role)
         if role and not any(
                 normalize_relation(e.relation) in DEFINITE_ROLES
                 and (is_self_mention(e.a) and _casefold_name(e.b) == me

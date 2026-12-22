@@ -1,0 +1,32 @@
+// One release key for both apps: the phone and the watch share an
+// applicationId, and the Data Layer connects only apps signed alike. The key
+// stays with you: apps/key.properties and the keystore are git-ignored
+// (apps/README.md, "Release signing"). Without them a release build is signed
+// with the debug key: it runs on your own devices, and no store accepts it.
+def keyFile = new File(buildscript.sourceFile.parentFile, "key.properties")
+if (keyFile.exists()) {
+    def key = new Properties()
+    keyFile.withInputStream { key.load(it) }
+    def missing = ["storeFile", "storePassword", "keyAlias", "keyPassword"].findAll { !key[it] }
+    if (missing) throw new GradleException("${keyFile}: missing ${missing.join(', ')}")
+    def store = new File(keyFile.parentFile, key.storeFile)
+    if (new File(key.storeFile).absolute) store = new File(key.storeFile)
+    if (!store.exists()) throw new GradleException("${keyFile}: no keystore at ${store}")
+    android {
+        signingConfigs {
+            release {
+                storeFile = store
+                storePassword = key.storePassword
+                keyAlias = key.keyAlias
+                keyPassword = key.keyPassword
+            }
+        }
+        buildTypes.release.signingConfig = signingConfigs.release
+    }
+} else {
+    android.buildTypes.release.signingConfig = android.signingConfigs.debug
+    gradle.taskGraph.whenReady { graph ->
+        if (graph.allTasks.any { it.project == project && it.name == "packageRelease" })
+            logger.warn("signed with the DEBUG key: no ${keyFile} (apps/README.md, Release signing)")
+    }
+}

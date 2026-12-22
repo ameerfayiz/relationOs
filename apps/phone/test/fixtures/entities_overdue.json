@@ -7,6 +7,7 @@
       "hint": "called",
       "id": 2,
       "kind": "person",
+      "kind_word": null,
       "last_touch": {
         "ago": "9w ago",
         "channel": "call",

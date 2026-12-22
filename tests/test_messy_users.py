@@ -2828,14 +2828,15 @@ def test_a_messy_calendar_export_parses_to_the_people_who_were_there():
         _vevent("Dentist", ":20260419T090000Z", _ME),           # only me
         _vevent("Ancient", ":20200101T090000Z", _ARJUN))
     got = imp_mod.ics_events(text, UTC, dt.date(2026, 4, 20), 365, 90)
-    assert [(e["summary"], e["date"], e["time"], e["yearly"], e["online"],
+    assert [(e["summary"], e["date"], e["time"], e["recurrence"], e["online"],
              [a["email"] or a["name"] for a in e["attendees"]])
             for e in got["events"]] == [
-        ("Q3 planning, budget", "2026-04-15", "11:30", False, True, ["arjun@x.com"]),
-        ("Lunch", "2026-04-16", None, False, False, ["arjun@x.com"]),
-        ("Long title", "2026-04-17", "09:00", False, False, ["arjun@x.com"]),
-        ("Arjun bday", "1990-03-01", None, True, False, ["arjun@x.com"])]
-    assert got["skipped"] == {"cancelled": 1, "repeating": 1, "out of range": 1,
+        ("Q3 planning, budget", "2026-04-15", "11:30", None, True, ["arjun@x.com"]),
+        ("Lunch", "2026-04-16", None, None, False, ["arjun@x.com"]),
+        ("Long title", "2026-04-17", "09:00", None, False, ["arjun@x.com"]),
+        ("Standup", "2026-04-01", "04:00", "weekly", False, ["arjun@x.com"]),
+        ("Arjun bday", "1990-03-01", None, "yearly", False, ["arjun@x.com"])]
+    assert got["skipped"] == {"cancelled": 1, "repeating": 0, "out of range": 1,
                               "no one else": 1}
     assert got["events"][0]["attendees"][0]["name"] == "Rao: Arjun"
 
@@ -2905,7 +2906,7 @@ def test_the_bot_imports_a_calendar_and_renders_a_meeting(tmp_path, monkeypatch)
     c = _client(tmp_path)
     bot = _bot_on(c, monkeypatch)
     text = _ics(_vevent("Coffee", f":{(dt.date.today() - dt.timedelta(days=2)).strftime('%Y%m%d')}T090000",
-                        _ARJUN, "RRULE:FREQ=DAILY") +
+                        _ARJUN, "RRULE:FREQ=HOURLY") +
                 _vevent("Lunch", f":{(dt.date.today() - dt.timedelta(days=2)).strftime('%Y%m%d')}T130000",
                         _ARJUN))
     monkeypatch.setattr(type(bot), "_tg_file", lambda self, fid: text.encode())
@@ -8368,8 +8369,10 @@ def test_the_recap_reads_the_week_never_the_graph(tmp_path):
     plans = {s: " | ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + s))
              for s in traced if s.lstrip().startswith("SELECT")}
     assert not [(s, p) for s, p in plans.items() if "SCAN" in p.replace("SCAN (", "")], plans
-    text = " ".join(plans.values())
-    assert "note_created" in text and "entity_created" in text and "fact_source_note" in text
+    spans = [p for s, p in plans.items() if "created_at>=" in s]
+    assert len(spans) >= 4                       # each by its date index, none by tenant
+    assert all("note_created" in p or "entity_created" in p for p in spans), plans
+    assert "fact_source_note" in " ".join(spans)
     c = _client(tmp_path)
     assert c.get("/v1/recap", headers=_H7).json()["new_facts"] == 0
     for bad in (0, 32, "x"):
@@ -8745,6 +8748,7 @@ def _x(ents=(), edges=(), aliases=None, facts=()):
 _MINE = [("company", "org", "works_at", "Voicestack"), ("workplace", "org", "works_at", "Zoho"),
          ("college", "org", "studied_at", "MEC"), ("school", "org", "studied_at", "St. Mary's"),
          ("startup", "org", "leads", "Crumbs"), ("hometown", "place", "located_in", "Ooty"),
+         ("home town", "place", "hometown", "Munnar"),
          ("flat", "place", None, "Skyline 4B"), ("bike", "thing", "owns", "RE Meteor"),
          ("favourite book", "thing", None, "Deep Work"), ("dog", "thing", "owns", "Bruno"),
          ("doctor", "person", None, "Menon"), ("uncle", "person", None, "Ravi"),
@@ -8880,7 +8884,7 @@ def test_a_life_described_and_named_in_any_order_is_one_life(seed):
     import random
     rng = random.Random(seed)
     says = []
-    for noun, kind, rel, name in rng.sample([m for m in _MINE if m[0] != "best friend" and m[0] != "workplace"], 7):
+    for noun, kind, rel, name in rng.sample([m for m in _MINE if m[0] not in ("best friend", "workplace", "home town")], 7):
         edge = lambda n, rel=rel: [("user", rel, n)] if rel and rng.random() < .7 else []
         says.append((f"my {noun} is {name}", _x([(name, kind)], [("user", rel, name)] if rel else [])))
         for i in range(rng.randint(1, 2)):
@@ -9065,7 +9069,7 @@ def test_every_reason_reads_as_a_card():
     assert cards["suggest"] == ("You talk to Meera about every 3 weeks",
                                 "Shall I nudge you if it's been longer than a month?")
     assert cards["meeting"] == ("Coffee with Arjun, Neha", "09:20 · in 15 min")
-    assert ("Leena", "birthday, in 2d") in {
+    assert ("Leena", "birthday, in 2d · turns 30 · no gift noted yet") in {
         (i.title, i.detail) for i in e.due_items(now=_ts(2026, 5, 1, 9, 5))
         if i.reason == "date"}
 
@@ -9751,3 +9755,399 @@ def test_the_page_puts_away_and_asks_before_deleting():
         assert part in chips, part
     assert 'if (card.kind !== "self") nodes.push(...shelfChips(card))' in js
     assert '["archived", "Archived"]' in js
+
+
+# ============ where someone is from, and where they live =====================
+# "hometown" used to be stored as `located_in`: one value, so saying where
+# someone lives retracted where they are from.
+
+_FROM_LIVES = [
+    [("hometown", "Munnar"), ("lives in", "Kochi")],
+    [("lives in", "Kochi"), ("hometown", "Munnar")],
+    [("from", "Munnar"), ("located_in", "Kochi")],
+    [("native place", "Munnar"), ("lives in", "Kochi"), ("grew up in", "Munnar")],
+    [("lives in", "Munnar"), ("hometown", "Munnar"), ("lives in", "Kochi")]]
+
+
+def _places(e, who="Arjun"):
+    return {(r[0], r[1]) for r in e.con.execute(
+        "SELECT x.relation, b.canonical_name FROM edge x JOIN entity a ON a.id=x.entity_a "
+        "JOIN entity b ON b.id=x.entity_b WHERE x.tenant_id=? AND a.canonical_name=? "
+        "AND x.status='active'", (e.tenant_id, who))}
+
+
+@pytest.mark.parametrize("told", _FROM_LIVES)
+def test_where_someone_is_from_survives_where_they_live(told):
+    e = make_engine()
+    for rel, place in told:
+        r = e.defer_or_ingest("told", prepared=e.prepare_note(
+            f"person: Arjun; place: {place}; edge: Arjun {rel.replace(' ', '_')} {place}"))
+        if (ref := r["pending_reference"]):      # a move is asked about: the same Arjun
+            e.select_reference(ref.id, ref.candidate_ids[0])
+    assert _places(e) == {("hometown", "Munnar"), ("located_in", "Kochi")}
+
+
+def test_a_hometown_inside_the_one_on_record_is_no_contradiction():
+    e = make_engine()
+    e.ingest("person: Arjun; place: Kerala; edge: Arjun hometown Kerala")
+    e.ingest("place: Munnar; edge: Munnar located_in Kerala")
+    r = e.defer_or_ingest("x", prepared=e.prepare_note(
+        "person: Arjun; edge: Arjun hometown Munnar"))
+    assert not r["pending_reference"]
+    assert ("hometown", "Munnar") in _places(e)
+
+
+def test_my_hometown_is_the_place_even_when_the_model_says_located_in():
+    """The words decide: a model's `located_in` for "my hometown is Ooty" must
+    not make it where the user lives."""
+    e = make_engine()
+    _tell(e, "my hometown is Ooty", _x([("Ooty", "place")], [("user", "located_in", "Ooty")]))
+    _tell(e, "I live in Kochi", _x([("Kochi", "place")], [("user", "located_in", "Kochi")]))
+    assert _places(e, "me") == {("hometown", "Ooty"), ("located_in", "Kochi")}
+    decision, eid, _ = e.resolve_lookup("my hometown", kind=None)
+    assert (decision, e.entity(eid)["canonical_name"]) == ("bind", "Ooty")
+    assert e.describe_entity(eid)["hint"] == "where you're from"
+
+
+# ============ the calendar with a life in it: repeating meetings =============
+
+def _rule(rrule, start=":20260406T100000", *more, today=dt.date(2026, 4, 20), tz=UTC,
+          ahead=60):
+    got = imp_mod.ics_events(_ics(_vevent("Sync", start, _ARJUN, f"RRULE:{rrule}", *more)),
+                             tz, today, 365, ahead)
+    return got["events"], got["skipped"]
+
+
+@pytest.mark.parametrize("rrule, start, want", [
+    ("FREQ=WEEKLY", ":20260406T100000", [("weekly", "2026-04-06")]),
+    ("FREQ=WEEKLY;BYDAY=TU,TH", ":20260407T100000",
+     [("weekly", "2026-04-07"), ("weekly", "2026-04-09")]),
+    ("FREQ=WEEKLY;INTERVAL=2;BYDAY=FR", ":20260403T100000", [("fortnightly", "2026-04-03")]),
+    ("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", ":20260406T100000", [("weekdays", "2026-04-06")]),
+    ("FREQ=DAILY", ":20260406T100000", [("daily", "2026-04-06")]),
+    ("FREQ=MONTHLY", ":20260405T100000", [("monthly", "2026-04-05")]),
+    ("FREQ=MONTHLY;BYMONTHDAY=5", ":20260405T100000", [("monthly", "2026-04-05")]),
+    ("FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=3", ";VALUE=DATE:19960503", [("yearly", "1996-05-03")]),
+])
+def test_a_rule_the_graph_knows_is_one_series(rrule, start, want):
+    events, _ = _rule(rrule, start)
+    assert [(e["recurrence"], e["date"]) for e in events] == want
+
+
+@pytest.mark.parametrize("rrule, start, want", [
+    ("FREQ=MONTHLY;BYDAY=2TU", ":20260414T100000", ["2026-05-12", "2026-06-09"]),
+    ("FREQ=MONTHLY;BYDAY=-1FR", ":20260327T100000", ["2026-04-24", "2026-05-29"]),
+    ("FREQ=WEEKLY;INTERVAL=3", ":20260406T100000", ["2026-04-27", "2026-05-18", "2026-06-08"]),
+    ("FREQ=WEEKLY;COUNT=4", ":20260406T100000", ["2026-04-20", "2026-04-27"]),
+    ("FREQ=WEEKLY;UNTIL=20260504T235959Z", ":20260406T100000",
+     ["2026-04-20", "2026-04-27", "2026-05-04"]),
+    ("FREQ=MONTHLY", ":20260331T100000", ["2026-05-31"]),     # the 31st: never the 30th
+    ("FREQ=YEARLY;BYMONTHDAY=1", ":20260101T100000", ["2026-05-01", "2026-06-01"]),
+])
+def test_a_rule_it_does_not_know_is_its_coming_days_alone(rrule, start, want):
+    events, _ = _rule(rrule, start)
+    assert [e["date"] for e in events] == want
+    assert {e["recurrence"] for e in events} == {None}
+
+
+@pytest.mark.parametrize("rrule", [
+    "FREQ=HOURLY", "FREQ=WEEKLY;BYDAY=XX", "FREQ=WEEKLY;INTERVAL=0", "INTERVAL=2",
+    "FREQ=YEARLY;BYWEEKNO=20", "FREQ=WEEKLY;COUNT=lots", "nonsense", "FREQ=DAILY;UNTIL=soon",
+    "FREQ=WEEKLY;INTERVAL=" + "9" * 400, "FREQ=DAILY;COUNT=999999999;BYMONTH=2;BYMONTHDAY=30"])
+def test_a_rule_that_cannot_be_read_is_counted_never_guessed(rrule):
+    import time
+    began = time.perf_counter()
+    events, skipped = _rule(rrule, ":19000101T100000")
+    assert events == [] and sum(skipped.values()) == 1
+    assert time.perf_counter() - began < 5              # a file is not a program to run
+
+
+def test_a_series_that_ended_is_out_of_range():
+    events, skipped = _rule("FREQ=WEEKLY;COUNT=2")
+    assert events == [] and skipped["out of range"] == 1
+
+
+def test_a_meeting_across_time_zones_is_on_the_right_day_there():
+    """9 pm Monday in New York is Tuesday morning in Kolkata, and the clocks
+    change in New York alone."""
+    ist = zoneinfo.ZoneInfo("Asia/Kolkata")
+    ny = ";TZID=America/New_York:20260105T210000"
+    (e,), _ = _rule("FREQ=WEEKLY", ny, tz=ist)
+    assert (e["recurrence"], e["date"], e["time"]) == ("weekly", "2026-01-06", "06:30")
+    # Mon–Fri there is Tue–Sat here, which is no rule of ours: day by day
+    days, _ = _rule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", ny, tz=ist, ahead=7)
+    assert [e["recurrence"] for e in days] == [None] * len(days)
+    assert {dt.date.fromisoformat(e["date"]).weekday() for e in days} == {1, 2, 3, 4, 5}
+
+
+def test_the_rules_agree_with_a_calendar_walked_day_by_day():
+    """An oracle that shares nothing with the reader: every day is asked
+    whether it belongs."""
+    import random
+    rng = random.Random(20260420)
+    names = "MO TU WE TH FR SA SU".split()
+    for _ in range(400):
+        start = dt.date(2025, 1, 1) + dt.timedelta(days=rng.randrange(400))
+        freq, gap = rng.choice(["DAILY", "WEEKLY", "MONTHLY"]), rng.choice([1, 1, 2, 3])
+        on = set(rng.sample(range(7), rng.randrange(1, 4))) if freq == "WEEKLY" else set()
+        nth = rng.choice([None, 1, 2, -1]) if freq == "MONTHLY" else None
+        count = rng.choice([None, 5, 30])
+        monday = start - dt.timedelta(days=start.weekday())
+
+        def belongs(d):
+            if freq == "DAILY":
+                return (d - start).days % gap == 0
+            if freq == "WEEKLY":
+                return d.weekday() in on and (d - monday).days // 7 % gap == 0
+            if ((d.year - start.year) * 12 + d.month - start.month) % gap:
+                return False
+            if nth is None:
+                return d.day == start.day
+            if d.weekday() != start.weekday():
+                return False
+            back = d + dt.timedelta(days=7)
+            return (d.day - 1) // 7 + 1 == nth if nth > 0 else back.month != d.month
+        lo, hi = dt.date(2026, 4, 20), dt.date(2026, 7, 19)
+        want, d, seen = [], start, 0
+        while d <= hi:
+            if belongs(d) and (count is None or seen < count):
+                seen += 1
+                if d >= lo:
+                    want.append(d)
+            d += dt.timedelta(days=1)
+        text = f"FREQ={freq};INTERVAL={gap}" + (f";COUNT={count}" if count else "")
+        if on:
+            text += ";BYDAY=" + ",".join(names[i] for i in on)
+        if nth:
+            text += f";BYDAY={nth}{names[start.weekday()]}"
+        rule = imp_mod._Rule.parse(text, start)
+        assert rule.days(start, lo, hi) == want, (text, start)
+        series = rule.series(start)
+        if series:
+            from relation_os.extract import occurrences
+            assert sorted({x for said, first in series for x in
+                           occurrences(first, said, max(lo, start), hi)}) == [
+                x for x in want if x >= start], (text, start, series)
+
+
+def _cal(c, *events, h=None):
+    return c.post("/v1/import/calendar", headers=h or _H7, files={
+        "file": ("w.ics", _ics(*events).encode(), "text/calendar")}).json()
+
+
+def test_a_weekly_meeting_is_kept_once_and_shown_every_week(tmp_path):
+    c = _client(tmp_path)
+    c.put("/v1/tenant/tz", json={"tz": "UTC"}, headers=_H7)
+    today = dt.datetime.now(UTC).date()
+    start = today - dt.timedelta(days=70)
+    skip, moved = today + dt.timedelta(days=7), today + dt.timedelta(days=14)
+    stamp = lambda d: d.strftime("%Y%m%d")  # noqa: E731
+    series = _vevent("1:1", f":{stamp(start)}T235900", _ME, _ARJUN, "UID:a",
+                     "RRULE:FREQ=WEEKLY")
+    first = _cal(c, series)
+    assert first["events"] == 1
+    week = lambda: [i["date"] for i in _get(c, "/agenda", days=31)["items"]]  # noqa: E731
+    every = [(today + dt.timedelta(days=7 * n)).isoformat() for n in range(5)]
+    assert week() == every
+    again = _cal(c, series)
+    assert again["events"] == 0 and again["skipped"]["already saved"] == 1
+    # next month's export: one week cancelled, another moved to the day after
+    later = _cal(c, _vevent("1:1", f":{stamp(start)}T235900", _ME, _ARJUN, "UID:a",
+                            "RRULE:FREQ=WEEKLY", f"EXDATE:{stamp(skip)}T235900"),
+                 _vevent("1:1", f":{stamp(moved + dt.timedelta(days=1))}T235900", _ME, _ARJUN,
+                         "UID:a", f"RECURRENCE-ID:{stamp(moved)}T235900"))
+    assert later["events"] == 1                          # the moved one, once
+    want = sorted({*every} - {skip.isoformat(), moved.isoformat()}
+                  | {(moved + dt.timedelta(days=1)).isoformat()})
+    assert week() == want
+    card = _get(c, "/facts", person="Arjun Rao")
+    assert card["last_touch"] is None                    # nobody met them ten times
+
+
+def test_a_standup_pushes_before_each_and_never_as_the_days_news():
+    e = _utc_engine()
+    events, _ = _rule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", ":20260406T100000",
+                      "EXDATE:20260422T100000")
+    entries = imp_mod.attendee_entries(events)
+    ids = e.import_contacts(entries)["entities"]
+    plan = e.plan_calendar(events, entries, ids, "w.ics")
+    e.defer_or_ingest(plan.transcript, prepared=e.prepare_note(
+        plan.transcript, extraction=plan.extraction, bindings=plan.bindings))
+    e.settle_off(plan)
+    e.con.execute("UPDATE fact SET created_at=?", (_ts(2026, 4, 1),))
+    e.con.execute("UPDATE note SET created_at=?", (_ts(2026, 4, 1),))
+    pushed = []
+    now = _ts(2026, 4, 20, 0)
+    while now < _ts(2026, 4, 27, 0):
+        for i in _claim(e, now):
+            pushed.append((i["reason"], dt.datetime.fromtimestamp(now, UTC).strftime("%a %H")))
+            e.ack_notifications(i["ledger_ids"], now=now)
+        now += 900
+    assert pushed == [("meeting", f"{d} 09") for d in ("Mon", "Tue", "Thu", "Fri")]
+
+
+# ============ birthdays: the age, and what to give ===========================
+
+@pytest.mark.parametrize("note, day, turns", [
+    ("person: Leena; evt: birthday @1996-05-03 !yearly", "2026-05-03", "turns 30"),
+    ("person: Leena; evt: born @1996-05-03 !yearly", "2026-05-03", "turns 30"),
+    ("person: Leena; evt: wedding anniversary @2021-05-03 !yearly", "2026-05-03", "5 years"),
+    ("person: Leena; evt: father passed away @2025-05-03 !yearly", "2026-05-03", "1 year"),
+    ("person: Leena; evt: birthday @2026-05-03 !yearly", "2026-05-03", None),   # born today
+    ("person: Leena; evt: birthday @1796-05-03 !yearly", "2026-05-03", None)])  # a typo
+def test_a_yearly_day_says_the_age_when_the_year_was_said(note, day, turns):
+    e = _utc_engine()
+    e.ingest(note)
+    [x] = e.agenda(7, start=dt.date(2026, 4, 30), now=_ts(2026, 4, 30))
+    assert (x["date"], x["turns"]) == (day, turns)
+
+
+def test_an_age_nobody_told_is_never_said():
+    """"her birthday is 3 May" is anchored on a year the calendar chose."""
+    e = _utc_engine()
+    e.extractor = _Fixed(lambda: Extraction(
+        entities=[EntityOut("Leena")],
+        facts=[FactOut("Leena", "birthday", "evt", event_date="2025-05-03",
+                       recurrence="yearly")]))
+    e.ingest("Leena's birthday is 3 May")
+    [x] = e.agenda(7, start=dt.date(2026, 4, 30), now=_ts(2026, 4, 30))
+    assert x["turns"] is None and x["gift"] == "no gift noted yet"
+
+
+def test_a_birthday_reminds_what_they_like_never_anothers(tmp_path):
+    c = _client(tmp_path)
+    d = _day(3)
+    born = f"1996{d[4:]}"
+    for text in ("person: Leena; int: loves hiking", "person: Leena; pre: hates coffee",
+                 "person: Leena; int: collects stamps", "person: Leena; wrk: at Zoho",
+                 f"person: Leena; evt: birthday @{born} !yearly",
+                 "person: Ravi; int: loves cars"):
+        c.post("/v1/notes", json={"text": text}, headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Leena; int: loves sushi"},
+           headers={"X-User-Id": "telegram:8"})
+    item = lambda: next(i for i in _get(c, "/agenda")["items"] if i["text"] == "birthday")  # noqa: E731
+    got = item()
+    age = int(d[:4]) - 1996
+    assert (got["turns"], got["hint"]) == (
+        f"turns {age}", "remember: collects stamps, hates coffee")
+    assert _get(c, "/agenda", headers={"X-User-Id": "telegram:8"})["items"] == []
+    due = _get(c, "/due-briefings")
+    text = str(due)
+    assert f"turns {age}" in text and "sushi" not in text
+    dump = c.get("/v1/export", headers=_H7).json()        # and it survives a restore
+    r = c.post("/v1/import/graph", json=dump, headers={"X-User-Id": "telegram:9"})
+    if r.status_code == 200:
+        [x] = [i for i in _get(c, "/agenda", headers={"X-User-Id": "telegram:9"})["items"]]
+        assert x["turns"] == f"turns {age}"
+
+
+def test_a_birthday_costs_its_people_not_the_graph():
+    e = _utc_engine()
+    e.ingest("person: Leena; int: hiking; evt: birthday @1996-05-03 !yearly")
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    e.agenda(7, start=dt.date(2026, 4, 30), now=_ts(2026, 4, 30))
+    e.con.set_trace_callback(None)
+    reads = [s for s in seen if s.lstrip().upper().startswith("SELECT")]
+    assert any("raw_transcript" in s for s in reads) and len(reads) > 2
+    for sql in reads:
+        plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert not [p for p in plan if p.startswith("SCAN") or "INDEX fact_tenant " in p], (sql, plan)
+
+
+# ============ the tidier in the chat: /archive, /unarchive, /delete ==========
+
+def test_the_words_people_read_are_words(tmp_path, monkeypatch):
+    """"org" is the graph's word. Every surface says "organisation"."""
+    c, bot = _client(tmp_path), None
+    bot = _bot_on(c, monkeypatch)
+    bot.handle(7, "org: Zoho; group: College; thing: Bike; place: Kochi; person: Arjun; "
+                  "edge: user works_at Zoho", 7)
+    for path in ("/entities", "/graph"):
+        r = _get(c, path)
+        rows = r.get("entities") or r["nodes"]
+        words = {x["kind"]: x["kind_word"] for x in rows}
+        assert words["org"] == "organisation" and words["group"] == "circle"
+        assert words["person"] is None                   # nobody is labelled "person"
+    said = _text(bot.handle(7, "/entities", 7))
+    assert "[organisation]" in said and "[org]" not in said and "[person]" not in said
+    assert _get(c, "/facts", person="Zoho")["kind_word"] == "organisation"
+
+
+def _tap(bot, data, uid=7, mid=5):
+    return bot.handle_callback({"id": "q", "from": {"id": uid}, "data": data,
+                                "message": {"message_id": mid, "chat": {"id": uid}}})
+
+
+def test_the_bot_puts_away_and_brings_back_anything(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    say = lambda t: _text(bot.handle(7, t, 7))  # noqa: E731
+    assert "nothing put away" in say("/archive")
+    say("person: Arjun; int: tea")
+    say("org: Zoho; edge: user works_at Zoho")
+    assert "put Arjun away" in say("/archive arjun")
+    assert "put Zoho away" in say("/archive Zoho")
+    shelf = bot.handle(7, "/archive", 7)
+    assert "put away (2)" in shelf.text and "Zoho [organisation]" in shelf.text
+    assert "Arjun" not in say("/entities")
+    assert "tea" in say("/facts Arjun")                  # still there when asked
+    assert "Arjun is back" in _text(_tap(bot, _chips(shelf, "ar")[0])) or \
+        "Arjun is back" in say("/unarchive Arjun")
+    assert "Arjun" in say("/entities")
+    assert "that's you" in say("/archive me")
+    assert "that's you" in say("/delete me")
+    assert "usage" in say("/unarchive") and "usage" in say("/delete")
+    assert "⚠️" in say("/archive Nobody") or "don't" in say("/archive Nobody")
+
+
+def test_the_bot_deletes_only_after_a_yes(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    say = lambda t, uid=7: _text(bot.handle(uid, t, uid))  # noqa: E731
+    say("person: Arjun; int: tea")
+    say("person: Arjun; int: mine", 8)
+    ask = bot.handle(7, "/delete Arjun", 7)
+    assert "no undo" in ask.text and _chips(ask) == ["di", "dx"]
+    assert "tea" in say("/facts Arjun")                  # asked, not done
+    assert "isn't open" in _text(_tap(bot, "di", uid=8))  # another member's tap
+    _tap(bot, "dx")
+    assert "isn't open" in _text(_tap(bot, "di"))        # cancelled is cancelled
+    assert "tea" in say("/facts Arjun")
+    bot.handle(7, "/delete Arjun", 7)
+    assert "deleted Arjun" in _text(_tap(bot, "di"))
+    assert "isn't open" in _text(_tap(bot, "di"))        # a double tap
+    assert "tea" not in say("/facts Arjun")
+    assert "mine" in say("/facts Arjun", 8)
+    bot.handle(8, "/delete Arjun", 8)
+    bot._pending_delete[8] = (*bot._pending_delete[8][:2], 0.0)  # asked long ago
+    assert "isn't open" in _text(_tap(bot, "di", uid=8))
+    assert "mine" in say("/facts Arjun", 8)
+
+
+def test_two_arjuns_are_never_deleted_by_a_guess(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    e = c.app.state.make_engine("telegram:7")
+    e.import_contacts([{"name": "Arjun Rao", "contacts": [
+        {"channel": "phone", "value": f"+91 98950 {n}"}]} for n in ("11111", "22222")])
+    a, b = _held(e, "Arjun Rao")
+    which = bot.handle(7, "/delete Arjun Rao", 7)
+    assert "Which Arjun Rao" in which.text and set(_chips(which, "dw")) == {f"dw:{a}", f"dw:{b}"}
+    ask = _tap(bot, f"dw:{b}")
+    assert "no undo" in ask.text and _held(e, "Arjun Rao") == [a, b]
+    _tap(bot, "di")
+    assert _held(e, "Arjun Rao") == [a]
+    away = bot.handle(7, "/archive Arjun Rao", 7)        # one left: no question
+    assert "put Arjun Rao away" in away.text
+
+
+@pytest.mark.parametrize("data", ["dw:", "dw:x", "dw:999999", "ar:1", "ar:x:1", "ar:999999:1",
+                                  "dw:99999999999999999999", "di:extra", "ar:0:1"])
+def test_a_chip_that_makes_no_sense_changes_nothing(tmp_path, monkeypatch, data):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    bot.handle(7, "person: Arjun; int: tea", 7)
+    before = _export(c)["entities"]
+    _tap(bot, data)                                      # answered, never a crash
+    assert _export(c)["entities"] == before

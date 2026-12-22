@@ -24,6 +24,9 @@ Usage in chat:
                              one person's connected neighborhood
   /merge <dup> <target>   -> merge gray-zone match
   /done <fact_id>         -> resolve an open loop
+  /archive [name]         -> put someone or something away (bare: the shelf)
+  /unarchive <name>       -> bring them back
+  /delete <name>          -> forget someone or something whole (warns + confirms)
   /forget <fact_id>       -> retract a fact
   /delete-edge <edge_id>  -> retract an edge
   /briefings              -> what's coming up (pure read; never consumes a push)
@@ -128,6 +131,7 @@ WEEK_MAX_DAYS = 31
 # A day of a routine's history strip, by the server's `state` (None = the
 # routine does not occur that day).
 ROUTINE_CELLS = {"done": "✅", "missed": "✗", "moved": "↷", "open": "○", None: "·"}
+SHELF_CHIPS = 8                # bring-back chips one /archive reply offers
 # Done chips one /week reply offers — a glanceable reply, not a form.
 WEEK_CHIPS = 8
 
@@ -185,6 +189,10 @@ _HELP_TEXT = (
     "/every <name> <2w|1m|90d|off> - keep in touch: nudge me when it's been longer\n"
     "/tag <name>, <name> = <circle> - put people in a circle (/every <circle> "
     "<2m> sets a rhythm for all of them)\n"
+    "/archive [name] - put someone or something away: in no list, no nudges, "
+    "still there when you ask (on its own: what you put away)\n"
+    "/unarchive <name> - bring them back\n"
+    "/delete <name> - forget someone or something completely (asks first; no undo)\n"
     "/forget <fact_id> - retract a fact I got wrong\n"
     "/delete-edge <edge_id> - retract a wrong relationship\n"
     "/briefings - what's coming up in the next few days\n"
@@ -371,13 +379,45 @@ def _page_footer(r: dict, shown: int, page: int, cmd: str) -> str:
     return f"\nshowing {first}-{last} of {total}{more}"
 
 
+def _kind_tag(d: dict) -> str:
+    """' [organisation]' after a name in a listing; a person needs no word."""
+    return f" [{d['kind_word']}]" if d.get("kind_word") else ""
+
+
 def describe(d: dict) -> str:
-    """Human-recognisable label for an entity: 'Zoho (org, CEO is Sreedar Vembu)'.
+    """Human-recognisable label for an entity: 'Zoho (organisation, CEO is Sreedar Vembu)'.
     A confirm chip that says '/confirm 7 4' is unanswerable; this is the whole
     point of the chip — the user must be able to tell WHICH one it means."""
-    kind = "" if d.get("kind") == "person" else d.get("kind", "")
-    bits = [b for b in (kind, d.get("hint")) if b]
+    bits = [b for b in (d.get("kind_word"), d.get("hint")) if b]
     return d.get("name", "?") + (f" ({', '.join(bits)})" if bits else "")
+
+
+def _which(amb: dict, data: str) -> Reply:
+    """"Which Arjun?" for a command that names someone: one chip per candidate,
+    `data` with the chosen id in its {}."""
+    return Reply(f"❓ Which {amb['reference']} did you mean?",
+                 [[{"text": f"• {describe(c)}"[:64],
+                    "callback_data": data.format(c["id"])}]
+                  for c in amb["candidates"]])
+
+
+def _bring_back_chip(entity_id: int, name: str) -> dict:
+    return {"text": f"📤 bring back {name}"[:64], "callback_data": f"ar:{entity_id}:0"}
+
+
+def _tap_key(cq: dict, what: str) -> str | None:
+    """A tap's idempotency key: the message the chip rides on and what it
+    does, so a double tap or a retry is one request."""
+    msg = cq.get("message") or {}
+    if msg.get("message_id") is None:
+        return None
+    return f"{(msg.get('chat') or {}).get('id')}:{msg['message_id']}:{what}"
+
+
+def _yearly_words(f: dict) -> str:
+    """What someone's birthday or anniversary says beside its name (the
+    server's words): " · turns 30 · last gift: … · remember: …"."""
+    return "".join(f" · {f[k]}" for k in ("turns", "gift", "hint") if f.get(k))
 
 
 def _week_days(arg: str) -> int:
@@ -624,6 +664,8 @@ class Bot:
         # parked_at.
         self._pending_clear: dict[int, tuple[str, float]] = {}
         self._pending_link: dict[int, tuple[str, float]] = {}   # uid -> (code, parked_at)
+        # And for /delete <name>: (entity_id, name, parked_at).
+        self._pending_delete: dict[int, tuple[int, str, float]] = {}
 
     def internal_headers(self) -> dict:
         """The bot's own credential: proof the caller is this bot."""
@@ -812,8 +854,8 @@ class Bot:
                 "⚠️ This erases your whole graph — every entity, fact, note, "
                 "relationship, photo and contact — and your account itself: your "
                 "settings, your timezone and the link to your Telegram id. "
-                "Reminders stop. It cannot be undone and there is no backup on "
-                "my side.\n\n"
+                "Reminders stop. It cannot be undone: I can't bring it back for "
+                "you.\n\n"
                 "Send /export first if you want a copy. Messaging me again later "
                 "starts a brand-new, empty account.",
                 [[{"text": "🗑 Yes — delete my account", "callback_data": "ci"},
@@ -822,7 +864,7 @@ class Bot:
             "🗑 Delete everything I remember about you?\n\n"
             "⚠️ This erases your whole graph: every entity, fact, note, "
             "relationship, photo and contact — including the history behind them. "
-            "It cannot be undone and there is no backup on my side.\n\n"
+            "It cannot be undone: I can't bring it back for you.\n\n"
             "Send /export first if you want a copy: with that file you can "
             "restore all of this later.",
             [[{"text": "🗑 Yes — delete everything", "callback_data": "ci"},
@@ -1023,13 +1065,71 @@ class Bot:
             # Not a person: a circle's rhythm reaches all its members.
             r = _http("GET", f"{self.api}/facts?" + urllib.parse.urlencode(
                 {"person": name.strip(), "kind": "group"}), headers=th)
-        amb = r.get("ambiguous")
-        if amb:
-            return Reply(f"❓ Which {amb['reference']} did you mean?",
-                         [[{"text": f"• {describe(c)}"[:64],
-                            "callback_data": f"e:{c['id']}:{days}"}]
-                          for c in amb["candidates"]])
+        if r.get("ambiguous"):
+            return _which(r["ambiguous"], "e:{}:%d" % days)
         return self._set_cadence(r["entity_id"], days, th)
+
+    def _card(self, th: dict, **who) -> dict:
+        """The card of whoever or whatever a command names — `person=` as
+        typed, any kind, archived included — or its `ambiguous`."""
+        return _http("GET", f"{self.api}/facts?"
+                     + urllib.parse.urlencode({**who, "limit": 1}), headers=th)
+
+    def _archive(self, name: str, archived: bool, th: dict) -> str | Reply:
+        """/archive and /unarchive <name>: put away or bring back, any kind."""
+        r = self._card(th, person=name)
+        if r.get("ambiguous"):
+            return _which(r["ambiguous"], "ar:{}:%d" % archived)
+        if r["kind"] == "self":
+            return "🙂 that's you — I can't put you away."
+        return self._set_archived(r["entity_id"], archived, th)
+
+    def _set_archived(self, entity_id: int, archived: bool, th: dict) -> str | Reply:
+        r = _http("PUT", f"{self.api}/entities/{entity_id}/archived",
+                  {"archived": archived}, headers=th)
+        if not archived:
+            return f"📤 {r['name']} is back"
+        return Reply(f"🗄 put {r['name']} away — in no list and no nudges, still "
+                     "there when you ask",
+                     [[_bring_back_chip(entity_id, r["name"])]])
+
+    def _shelf(self, th: dict) -> str | Reply:
+        """What was put away, with a way back for each."""
+        r = _http("GET", f"{self.api}/entities?" + urllib.parse.urlencode(
+            {"view": "archived", "limit": ENTITIES_PAGE}), headers=th)
+        if not r["entities"]:
+            return "🗄 nothing put away — /archive <name> puts someone or something away"
+        lines = [f"🗄 put away ({r['total']}):"] + [
+            f"• {p['canonical_name']}{_kind_tag(p)}" for p in r["entities"]]
+        return Reply("\n".join(lines), [
+            [_bring_back_chip(p["id"], p["canonical_name"])]
+            for p in r["entities"][:SHELF_CHIPS]])
+
+    def _offer_delete(self, user_id: int, th: dict, **who) -> str | Reply:
+        """/delete <name> asks; the tap deletes — the /clear gate, for one."""
+        r = self._card(th, **who)
+        if r.get("ambiguous"):
+            return _which(r["ambiguous"], "dw:{}")
+        if r["kind"] == "self":
+            return "🙂 that's you — /clear erases everything I remember about you."
+        self._pending_delete[user_id] = (r["entity_id"], r["name"], time.time())
+        return Reply(
+            f"🗑 Delete {r['name']}{_kind_tag(r)}?\n\n"
+            f"⚠️ I forget everything about {r['name']}: every fact, date, "
+            "reminder, contact, gift, photo and connection. There is no undo.\n\n"
+            f"Only want it out of the way? /archive {r['name']} keeps it all.",
+            [[{"text": f"🗑 Yes — delete {r['name']}"[:64], "callback_data": "di"},
+              {"text": "✋ Cancel", "callback_data": "dx"}]])
+
+    def _run_delete(self, user_id: int, key: str | None) -> str:
+        """Consumed on the first tap, like a clear."""
+        parked = self._pending_delete.pop(user_id, None)
+        if parked is None or time.time() - parked[2] > self.RESTORE_TTL:
+            return ("✋ that isn't open any more — send /delete <name> again if "
+                    "you still want to.")
+        _http("POST", f"{self.api}/forget-entity/{parked[0]}",
+              headers={**self.tenant_headers(user_id), **_key_header(key)})
+        return f"🗑 deleted {parked[1]} — I don't know them any more."
 
     def _tag(self, arg: str, th: dict, key: str | None):
         """/tag Arjun, Meera = college — saved as the note that says it, so a
@@ -1070,7 +1170,7 @@ class Bot:
                        for c in amb["candidates"]]
             return Reply(f"❓ Which {amb['reference']} did you mean?", buttons)
         lines = [f"P{n['id']} {n['name']}"
-                 + ("" if n["kind"] in ("person", "self") else f" [{n['kind']}]")
+                 + _kind_tag(n)
                  for n in r["nodes"]]
         if r["edges"]:
             lines.append("")
@@ -1183,10 +1283,10 @@ class Bot:
                     "callback_data": f"r:{ref['id']}:{candidate['id']}",
                 }])
             if ref.get("allow_new", True):
-                kind = ref.get("kind", "person")
-                noun = "someone" if kind in ("person", "self") else f"a new {kind}"
+                word = ref.get("kind_word")
+                noun = f"another {word}" if word else "someone else"
                 buttons.append([{
-                    "text": f"🆕 {noun} else — add '{ref['reference']}'"[:64],
+                    "text": f"🆕 {noun} — add '{ref['reference']}'"[:64],
                     "callback_data": f"r:{ref['id']}:n",
                 }])
         return Reply("\n".join(lines), buttons or None)
@@ -1249,7 +1349,8 @@ class Bot:
             d = f["days_until"]
             when = "today" if d == 0 else f"in {d} day{'s' if d != 1 else ''}"
             lines.append((("🔁 " if f["is_loop"] else "• ")
-                          + f["text"] + event_suffix(f) + f"  ({when})"))
+                          + f["text"] + event_suffix(f) + f"  ({when})"
+                          + _yearly_words(f)))
         return "\n".join(lines)
 
     def _agenda(self, th: dict, start: str | None, days: int) -> dict:
@@ -1285,7 +1386,8 @@ class Bot:
                     if o["is_loop"] else "• ")
             lines.append(mark + (f"{o['time']} " if o["time"] else "")
                          + f"[{o['entity']}] {o['text']}"
-                         + (f"  🔁 {o['repeat']}" if o["repeat"] else ""))
+                         + (f"  🔁 {o['repeat']}" if o["repeat"] else "")
+                         + _yearly_words(o))
             if (o["is_loop"] and not o["done"] and len(rows) < WEEK_CHIPS
                     and (not o["recurrence"] or o["date"] == today)):
                 rows.append([_done_chip(o["fact_id"], o["text"])])
@@ -1466,7 +1568,7 @@ class Bot:
                           headers=th)
                 lines = [
                     f"{p['id']} - {p['canonical_name']}"
-                    + (f" [{p['kind']}]" if p.get("kind", "person") != "person" else "")
+                    + _kind_tag(p)
                     + f" — {p['facts']} facts"
                     + (f", {p['open_loops']} open" if p["open_loops"] else "")
                     for p in r["entities"]]
@@ -1509,6 +1611,14 @@ class Bot:
                 fid = int(text.split()[1])
                 r = _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
                 return f"loop #{fid} resolved ✓{_next_time(r)}"
+            if text == "/archive":
+                return self._shelf(th)
+            if text.startswith("/archive "):
+                return self._archive(arg, True, th)
+            if text.startswith("/unarchive "):
+                return self._archive(arg, False, th)
+            if text.startswith("/delete "):
+                return self._offer_delete(user_id, th, person=arg)
             if text.startswith("/forget "):
                 fid = int(text.split()[1])
                 r = _http("POST", f"{self.api}/forget/{fid}", headers=th)
@@ -1680,10 +1790,7 @@ class Bot:
                 # A one-tap touch. Keyed by the message the chip rides on, so a
                 # double tap — or a retry — logs that conversation once.
                 entity_id, channel = int(parts[1]), parts[2]
-                msg = cq.get("message") or {}
-                key = (f"{(msg.get('chat') or {}).get('id')}:"
-                       f"{msg.get('message_id')}:t:{entity_id}:{channel}"
-                       if msg.get("message_id") is not None else None)
+                key = _tap_key(cq, f"t:{entity_id}:{channel}")
                 r = _http("POST", f"{self.api}/entities/{entity_id}/touch",
                           {"channel": channel},
                           headers={**th, **_key_header(key)})
@@ -1695,6 +1802,15 @@ class Bot:
                 return text
             if parts[0] == "e":                    # a keep-in-touch rhythm chosen
                 return self._set_cadence(int(parts[1]), int(parts[2]), th)
+            if parts[0] == "ar":                   # put away / bring back
+                return self._set_archived(int(parts[1]), parts[2] == "1", th)
+            if parts[0] == "dw":                   # which one to delete: now ask
+                return self._offer_delete(uid, th, entity_id=int(parts[1]))
+            if parts[0] == "di":                   # confirmed: delete them
+                return self._run_delete(uid, _tap_key(cq, "di"))
+            if parts[0] == "dx":
+                self._pending_delete.pop(uid, None)
+                return "✋ cancelled — nothing was changed."
             if parts[0] == "d":                    # a reminder done (this time)
                 fid = int(parts[1])
                 r = _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)

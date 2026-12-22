@@ -10,25 +10,17 @@ from relation_os.llm import LLMClient, ProviderHTTPError
 from relation_os.stt import GroqTranscriber
 
 
-class FakeResponse(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
 def capture(monkeypatch, payload=None, error=None):
-    """Intercept urlopen; record the Request it was handed."""
+    """Intercept the transport; record the Request it was handed."""
     seen = {}
 
     def fake_urlopen(req, timeout=None):
         seen["req"] = req
         if error:
             raise error
-        return FakeResponse(json.dumps(payload).encode())
+        return json.dumps(payload).encode()
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llm, "_send", fake_urlopen)
     return seen
 
 
@@ -137,10 +129,10 @@ def test_transient_429_retried_then_succeeds(monkeypatch):
         if len(attempts) < 3:
             raise urllib.error.HTTPError(
                 "u", 429, "Too Many", {}, io.BytesIO(b'{"error":"rate_limit"}'))
-        return FakeResponse(json.dumps(
-            {"choices": [{"message": {"content": "ok"}}]}).encode())
+        return json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}).encode()
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", flaky_urlopen)
+    monkeypatch.setattr(llm, "_send", flaky_urlopen)
     assert LLMClient(provider="groq", api_key="k").complete("hi") == "ok"
     assert len(attempts) == 3
 
@@ -153,7 +145,7 @@ def test_non_transient_401_not_retried(monkeypatch):
         attempts.append(1)
         raise urllib.error.HTTPError("u", 401, "No", {}, io.BytesIO(b"{}"))
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", denied_urlopen)
+    monkeypatch.setattr(llm, "_send", denied_urlopen)
     with pytest.raises(ProviderHTTPError):
         LLMClient(provider="groq", api_key="bad").complete("hi")
     assert len(attempts) == 1              # auth failure: fail fast, no retries
@@ -170,7 +162,7 @@ def test_http_error_surfaces_response_body(monkeypatch):
 
 
 def _rate_limited_then_ok(monkeypatch, headers, body, fail_times=1):
-    """urlopen that answers 429 `fail_times` times, then succeeds; records
+    """A transport that answers 429 `fail_times` times, then succeeds; records
     every sleep."""
     sleeps, attempts = [], []
     monkeypatch.setattr(llm.time, "sleep", sleeps.append)
@@ -180,10 +172,10 @@ def _rate_limited_then_ok(monkeypatch, headers, body, fail_times=1):
         if len(attempts) <= fail_times:
             raise urllib.error.HTTPError(
                 "u", 429, "Too Many", headers, io.BytesIO(body))
-        return FakeResponse(json.dumps(
-            {"choices": [{"message": {"content": "ok"}}]}).encode())
+        return json.dumps(
+            {"choices": [{"message": {"content": "ok"}}]}).encode()
 
-    monkeypatch.setattr(llm.urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(llm, "_send", flaky)
     return sleeps, attempts
 
 

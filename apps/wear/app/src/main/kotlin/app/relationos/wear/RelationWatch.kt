@@ -13,7 +13,7 @@ import kotlinx.coroutines.launch
 
 /**
  * The composition root: one phone link, one courier (the watch's outbox), one
- * today — shared by the screen, the tile and the listener service.
+ * today — shared by the screen, the tile, the watch face and the listener service.
  */
 class RelationWatch : Application() {
     lateinit var link: PhoneLink
@@ -31,6 +31,7 @@ class RelationWatch : Application() {
         courier = Courier(link, FilePendingStore(File(filesDir, "pending.json")))
         today = TodayStore(File(filesDir, "today.json")) {
             TileService.getUpdater(this).requestUpdate(TodayTile::class.java)
+            TodayComplication.refresh(this)
         }
     }
 

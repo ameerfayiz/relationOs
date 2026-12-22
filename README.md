@@ -111,6 +111,11 @@ For development without Telegram, run the server with
 
 ## Backups and upgrades
 
+The server copies its database once a day into `backups/` beside it and keeps
+the newest 7 (`backup:` in config.yaml: `every_hours`, `keep`, `dir`). That is
+the same disk: set `dir` to another one, or copy the folder away, to survive
+losing the disk. By hand:
+
 ```bash
 relation-os backup               # consistent copy -> <db dir>/backups/, safe while serving
 relation-os backup /mnt/offsite  # or into any directory (or an exact file path)
@@ -131,7 +136,8 @@ is still in the `-wal` file. Each one is a single private (mode 600) file,
 integrity-checked before it is kept. Photos (`db.media_dir`) are files, not
 part of the database: copy that directory too. A backup keeps whatever it
 captured — erasing a user (`/clear`, account deletion) does not reach into
-backups taken before, so rotate them.
+backups taken before. The scheduled ones rotate out by themselves (a week, by
+default); ones you made by hand are yours to delete.
 
 ## Deploy with Docker
 
@@ -161,7 +167,8 @@ rebuild; uid 0 is refused — the service never runs as root).
   `["127.0.0.1:8321:8321"]` and terminate TLS in a reverse proxy — the default
   is plain HTTP on every interface, for a network you trust, and Docker's
   published ports bypass `ufw`.
-- **Backups** while it runs, into the volume, then off the host:
+- **Backups** are made daily into the volume (`/data/backups/`); take them off
+  the host too. An extra one now:
   `docker compose exec server relation-os --config /config/config.yaml backup`
   and `docker compose cp server:/data/backups ./backups` (photos: `server:/data/media`).
   Each user can also `/export` their own graph from the bot.

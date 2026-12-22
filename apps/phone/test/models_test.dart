@@ -25,7 +25,7 @@ Object? _note(NoteResult n) => [
 Object? _ref(Reference r) => [
       r.id, r.reference, r.kind, r.allowNew, r.suspectedNew, r.pronoun, r.conflict,
       r.transcript,
-      for (final c in r.candidates) [c.id, c.name, c.kind, c.hint],
+      for (final c in r.candidates) [c.id, c.name, c.kind, c.kindWord, c.hint],
     ];
 
 Object? _graph(Graph g) => [
@@ -41,7 +41,7 @@ Object? _agenda(Agenda a) => [
       for (final d in a.strip) [d.date, d.dow, d.num],
       for (final i in a.items)
         [i.date, i.label, i.when, i.time, i.text, i.entity, i.entityId, i.factId, i.isLoop,
-          i.done, i.recurrence, i.repeat, i.title, i.gift],
+          i.done, i.recurrence, i.repeat, i.title, i.turns, i.gift, i.hint],
     ];
 
 Object? _fact(CardFact f) => [f.factId, f.entityId, f.text, f.entity, f.category, f.isLoop,
@@ -49,11 +49,11 @@ Object? _fact(CardFact f) => [f.factId, f.entityId, f.text, f.entity, f.category
 
 Object? _renamed(RenameResult r) => [
       r.renamed, r.entity.name, r.entity.hint,
-      for (final c in r.candidates) [c.id, c.name, c.kind, c.hint],
+      for (final c in r.candidates) [c.id, c.name, c.kind, c.kindWord, c.hint],
     ];
 
 Object? _card(PersonCard c) => [
-      c.entityId, c.name, c.kind, c.hint, c.also, c.archived, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
+      c.entityId, c.name, c.kind, c.kindWord, c.hint, c.also, c.archived, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
       c.ambiguous, c.briefingFacts.length,
       c.rhythm?.everyDays, c.rhythm?.phrase, c.rhythm?.circle,
       c.lastTouch?.date, c.lastTouch?.channel, c.lastTouch?.ago,
@@ -74,7 +74,7 @@ Object? _card(PersonCard c) => [
 Object? _entities(EntityPage p) => [
       p.total,
       for (final e in p.entities)
-        [e.id, e.name, e.kind, e.facts, e.openLoops, e.overdueDays, e.hint, e.archived,
+        [e.id, e.name, e.kind, e.kindWord, e.facts, e.openLoops, e.overdueDays, e.hint, e.archived,
           e.lastTouch?.date, e.lastTouch?.channel, e.lastTouch?.ago],
     ];
 

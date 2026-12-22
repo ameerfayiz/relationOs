@@ -79,3 +79,11 @@ auth:
   #   oidc_clients: {google: ["1234-abc.apps.googleusercontent.com"]}
   # An ID token issued to any other app is refused. {} = app sign-in off.
   oidc_clients: {}
+
+backup:
+  # The server copies the database while it runs. Same disk by default: point
+  # dir at another one (or copy the folder away) to survive losing the disk.
+  # Photos (db.media_dir) are plain files and not in the copy.
+  every_hours: 24         # 0 = no scheduled copies
+  keep: 7                 # the newest N stay; older scheduled ones are deleted
+  dir: ""                 # "" = backups/ beside the database

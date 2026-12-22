@@ -18,12 +18,14 @@
           "hint": "your friend",
           "id": 1,
           "kind": "person",
+          "kind_word": null,
           "name": "Arjun Rao"
         }
       ],
       "conflict": null,
       "id": 2,
       "kind": "person",
+      "kind_word": null,
       "pronoun": false,
       "reference": "Arjun",
       "suspected_new": true

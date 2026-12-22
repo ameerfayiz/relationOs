@@ -45,11 +45,20 @@ extension type const LastTouch(Json raw) {
   String get ago => _str(raw, 'ago');
 }
 
+/// What a kind is called on screen ("organisation"), in the server's words;
+/// null for a person, whose name says it. An older server names only the kind.
+String? _kindWord(Json raw) {
+  if (raw.containsKey('kind_word')) return _strOr(raw, 'kind_word');
+  final kind = _strOr(raw, 'kind');
+  return kind == 'person' || kind == 'self' ? null : kind;
+}
+
 /// A row of `GET /entities`.
 extension type const EntityRow(Json raw) {
   int get id => _int(raw, 'id');
   String get name => _str(raw, 'canonical_name');
   String get kind => _str(raw, 'kind');
+  String? get kindWord => _kindWord(raw);
   int get facts => _intOr(raw, 'facts') ?? 0;
   int get openLoops => _intOr(raw, 'open_loops') ?? 0;
   LastTouch? get lastTouch => switch (_obj(raw, 'last_touch')) {
@@ -77,6 +86,7 @@ extension type const Candidate(Json raw) {
   int get id => _int(raw, 'id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+  String? get kindWord => _kindWord(raw);
   String? get hint => _strOr(raw, 'hint');
 }
 
@@ -316,8 +326,12 @@ extension type const AgendaItem(Json raw) {
   int get factId => _int(raw, 'fact_id');
   bool get isLoop => _bool(raw, 'is_loop');
 
-  /// On someone's birthday: what you gave them last, or that nothing is noted.
+  /// On someone's birthday, in the server's words: "turns 30" (when you said
+  /// the year), what you gave them last or that nothing is noted, and what
+  /// they like.
+  String? get turns => _strOr(raw, 'turns');
   String? get gift => _strOr(raw, 'gift');
+  String? get hint => _strOr(raw, 'hint');
 
   /// For a loop: done on this day. Null for anything that is not a to-do.
   bool? get done => _boolOr(raw, 'done');
@@ -556,6 +570,7 @@ extension type const PersonCard(Json raw) {
   int get entityId => _int(raw, 'entity_id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+  String? get kindWord => _kindWord(raw);
   bool get archived => _bool(raw, 'archived');
 
   /// Who they are in a few words ("works at Zoho"); null for you.

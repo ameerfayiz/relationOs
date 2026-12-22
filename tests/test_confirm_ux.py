@@ -65,8 +65,8 @@ def test_describe_entity_falls_back_to_generic_knows_as_last_resort():
 
 def test_describe_label_names_the_kind_for_non_people():
     """The live bug: an org was announced as 'person #4'."""
-    assert describe({"name": "Zohi", "kind": "org", "hint": "Doshak works here"}) \
-        == "Zohi (org, Doshak works here)"
+    assert describe({"name": "Zohi", "kind": "org", "kind_word": "organisation", "hint": "Doshak works here"}) \
+        == "Zohi (organisation, Doshak works here)"
     # a person is not labelled 'person' — that's just noise
     assert describe({"name": "Riswan", "kind": "person", "hint": "hostelmate"}) \
         == "Riswan (hostelmate)"
@@ -94,13 +94,13 @@ def test_bot_renders_confirm_as_tappable_buttons(monkeypatch):
         "intent": "note", "facts": [],
         "pending_confirms": [{
             "mention": "Zoho", "entity_id": 4, "dup_id": 7, "p": 0.66,
-            "target": {"id": 4, "name": "Zohi", "kind": "org",
+            "target": {"id": 4, "name": "Zohi", "kind": "org", "kind_word": "organisation",
                        "hint": "Doshak works here"},
-            "dup": {"id": 7, "name": "Zoho", "kind": "org", "hint": None}}]})
+            "dup": {"id": 7, "name": "Zoho", "kind": "org", "kind_word": "organisation", "hint": None}}]})
     reply = Bot(Config()).handle(1, "Doshak knows Sreedar Vembu", user_id=1)
 
     assert isinstance(reply, Reply)
-    assert "Zohi (org, Doshak works here)" in reply.text
+    assert "Zohi (organisation, Doshak works here)" in reply.text
     merge, keep = reply.buttons[0]
     assert merge["callback_data"] == "m:7:4"      # dup -> target
     assert keep["callback_data"] == "k:7"

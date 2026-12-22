@@ -19,6 +19,7 @@
       "id": 0,
       "importance": 1.0,
       "kind": "self",
+      "kind_word": null,
       "name": "me"
     },
     {
@@ -26,6 +27,7 @@
       "id": 1,
       "importance": 1.0,
       "kind": "person",
+      "kind_word": null,
       "name": "Arjun Rao"
     }
   ],
@@ -34,6 +36,7 @@
       "id": 1,
       "importance": 1.0,
       "kind": "person",
+      "kind_word": null,
       "name": "Arjun Rao",
       "relation": "friend"
     }

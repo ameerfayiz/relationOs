@@ -14,7 +14,7 @@
       "recurrence": null,
       "repeat": null,
       "text": "call the plumber",
-      "time": "06:40",
+      "time": "09:13",
       "title": "Call the plumber",
       "when": "today"
     },
@@ -106,6 +106,7 @@
       "entity_id": 2,
       "fact_id": 10,
       "gift": "no gift noted yet",
+      "hint": null,
       "is_loop": false,
       "label": "Thu 24 Dec",
       "recurrence": "yearly",
@@ -113,6 +114,7 @@
       "text": "birthday",
       "time": null,
       "title": "Birthday",
+      "turns": "turns 36",
       "when": "in 2d"
     },
     {

@@ -70,7 +70,7 @@ def _metered_post(url, body, headers):
     purpose = _purpose()
     t0 = time.time()
     rec = {"purpose": purpose, "prompt_chars": len(body), "in": None,
-           "out": None, "error": None}
+           "out": None, "error": None, "began": t0}
     try:
         data = _real_post(url, body, headers)
     except llm.ProviderError as e:   # its seconds are model time, not server time
@@ -86,6 +86,20 @@ def _metered_post(url, body, headers):
 
 
 llm.post = _metered_post
+
+def _busy(calls: list[dict], spans: list[tuple[float, float]]) -> float:
+    """Seconds of the request's own `spans` in which a model call was running.
+    Calls overlap (the server starts the likely next one while the message is
+    classified), so their durations do not add up."""
+    total = 0.0
+    for lo, hi in spans:
+        at = lo
+        for a, b in sorted((c["began"], c["began"] + c["secs"]) for c in calls):
+            a, b = max(a, at), min(b, hi)
+            if b > a:
+                total, at = total + b - a, b
+    return total
+
 
 # --stub: the provider answers with the ground truth the harness set for the
 # message in flight. Prompts are still built by the real code, so their size
@@ -338,12 +352,12 @@ class Run:
     def request(self, method: str, path: str, **kw) -> dict:
         """One HTTP request, metered: wall, model time, server's own time."""
         headers = {**self.h, **kw.pop("headers", {})}
-        wall = 0.0
+        spans = []
         start = len(CALLS)
         for attempt in range(4):
-            t0 = time.perf_counter()
+            t0 = time.time()
             r = self.c.request(method, f"/v1{path}", headers=headers, **kw)
-            wall += time.perf_counter() - t0
+            spans.append((t0, time.time()))
             if r.status_code != 503 or attempt == 3:
                 break
             # the provider is busy: wait as the server says and retry with
@@ -351,7 +365,8 @@ class Run:
             self.retries += 1
             time.sleep(min(90, max(10, int(r.headers.get("Retry-After", 20)))))
         calls = CALLS[start:]
-        model = sum(c["secs"] for c in calls)
+        wall = sum(hi - lo for lo, hi in spans)
+        model = _busy(calls, spans)
         body = r.json() if r.headers.get("content-type", "").startswith(
             "application/json") else {}
         if calls:

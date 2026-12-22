@@ -7,6 +7,7 @@
       "hint": "your friend",
       "id": 1,
       "kind": "person",
+      "kind_word": null,
       "last_touch": null,
       "open_loops": 1
     },
@@ -17,6 +18,7 @@
       "hint": "called",
       "id": 2,
       "kind": "person",
+      "kind_word": null,
       "last_touch": {
         "ago": "9w ago",
         "channel": "call",

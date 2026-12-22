@@ -1,0 +1,5 @@
+# The release key is yours alone: never commit it.
+/key.properties
+*.jks
+*.keystore
+*.p12
