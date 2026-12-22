@@ -9029,3 +9029,96 @@ def test_the_page_offers_the_pencil_and_asks_before_joining():
                  '"/confirm"', "send(true)", "keep_old: keep.checked"):
         assert part in form, part
     assert "renameForm(card)" in js and 'card.kind === "self" ? null' in js
+
+
+# ---- the card reader: Today shows a push as a card (`title` over `detail`),
+# worded by the server — a client that worded them did date math or repeated
+# the name it had just shown.
+
+def _cards(items):
+    return {(i["reason"] if isinstance(i, dict) else i.reason):
+            ((i["title"], i["detail"]) if isinstance(i, dict) else (i.title, i.detail))
+            for i in items}
+
+
+def test_every_reason_reads_as_a_card():
+    e = _utc_engine()
+    e.ingest("person: me; loop: pay rent @2026-04-01 09:00 !monthly")
+    e.con.execute("UPDATE fact SET created_at=?", (_ts(2026, 3, 20),))  # told then
+    e.ingest("person: Neha; person: Arjun; evt: coffee @2026-05-01 09:20 | with: Neha")
+    e.ingest("person: Sahal; hea: knee surgery @2026-04-29")
+    e.ingest("person: Leena; fam: birthday @1996-05-03 !yearly")
+    e.ingest("person: Rahul; int: chess")
+    e.set_cadence(_pid(e, "Rahul"), 30, now=_ts(2026, 3, 1))
+    for d in ("2026-03-19", "2026-04-09", "2026-04-30"):
+        e.ingest(f"person: Meera; met: lunch @{d}")
+    cards = _cards(e.due_items(now=_ts(2026, 5, 1, 9, 5)))
+    assert cards["reminder"] == ("Pay rent", "09:00 · monthly on the 1st")
+    assert cards["followup"] == ("Sahal", "knee surgery, 2d ago · ask how it went?")
+    assert cards["overdue"] == ("Rahul", "61 days, nothing logged · you aim for monthly")
+    assert cards["suggest"] == ("You talk to Meera about every 3 weeks",
+                                "Shall I nudge you if it's been longer than a month?")
+    assert cards["meeting"] == ("Coffee with Arjun, Neha", "09:20 · in 15 min")
+    assert ("Leena", "birthday, in 2d") in {
+        (i.title, i.detail) for i in e.due_items(now=_ts(2026, 5, 1, 9, 5))
+        if i.reason == "date"}
+
+
+@pytest.mark.parametrize("said,shown", [
+    ("call Mom", "Call Mom"), ("iPhone repair", "iPhone repair"), ("GST filing", "GST filing"),
+    ("മരുന്ന് വാങ്ങുക", "മരുന്ന് വാങ്ങുക"), ("2 tablets", "2 tablets"), ("élan class", "Élan class"),
+    ("", ""),
+])
+def test_a_cards_title_starts_like_a_title(said, shown):
+    from relation_os.engine import headline
+    assert headline(said) == shown
+
+
+def test_a_touched_friends_card_counts_from_the_touch_and_names_the_circle():
+    e = _utc_engine()
+    e.ingest("person: Meera; call: @2026-03-01")
+    e.set_cadence(_pid(e, "Meera"), 14, now=_ts(2026, 2, 1))
+    (due,) = e.due_items(now=_ts(2026, 4, 1))
+    assert (due.title, due.detail) == ("Meera", "31 days · you aim for every 2 weeks")
+
+
+def test_your_own_dates_are_yours_and_someone_elses_reminder_names_them():
+    e = _utc_engine()
+    e.ingest("person: me; evt: passport renewal @2026-04-16 10:00")
+    e.ingest("person: Arjun; loop: return his book @2026-04-15 09:00")
+    cards = _cards(e.due_items(now=_ts(2026, 4, 15, 9, 1)))
+    assert cards["reminder"] == ("Return his book", "09:00 · Arjun")
+    assert ("You", "passport renewal, tomorrow at 10:00") in {
+        (i.title, i.detail) for i in e.due_items(now=_ts(2026, 4, 15, 9, 1))}
+
+
+def test_a_claimed_card_tells_only_the_facts_it_carries():
+    """Two dates with one person, one already pushed today: the second push's
+    card must not repeat the first — and a follow-up stays a follow-up."""
+    e = _utc_engine()
+    now = _ts(2026, 4, 15, 9)
+    e.ingest("person: Arjun; hea: knee surgery @2026-04-16")
+    first = _reasons(_claim(e, now), "date")
+    assert first[0]["detail"] == "knee surgery, tomorrow"
+    e.ack_notifications(first[0]["ledger_ids"], now=now)
+    e.ingest("person: Arjun; evt: farewell @2026-04-17")
+    (again,) = _reasons(_claim(e, now + 60), "date")
+    assert again["detail"] == "farewell, in 2d"
+
+    e.ingest("person: Sahal; hea: eye surgery @2026-04-14; evt: exam @2026-04-14")
+    ids = {f["text"]: f["id"] for f in e.con.execute("SELECT id, text FROM fact")}
+    e._lease("followup", "2026-04-15", fact_id=ids["eye surgery"], now=now + 60)
+    (ask,) = _reasons(_claim(e, now + 120), "followup")
+    assert ask["reason"] == "followup" and [f["text"] for f in ask["briefing"]] == ["exam"]
+
+
+def test_today_names_its_day_in_the_users_clock(tmp_path):
+    c = _client(tmp_path)
+    h = tenant_headers("7")
+    for zone in ("Pacific/Kiritimati", "Pacific/Pago_Pago"):     # never the same day
+        assert c.post("/v1/tenant/tz", json={"tz": zone}, headers=h).status_code == 200
+        from zoneinfo import ZoneInfo
+        before = dt.datetime.now(ZoneInfo(zone)).date()
+        label = c.get("/v1/due-briefings", headers=h).json()["label"]
+        after = dt.datetime.now(ZoneInfo(zone)).date()
+        assert label in {f"{d:%a} {d.day} {d:%b}" for d in (before, after)}

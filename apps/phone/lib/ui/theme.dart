@@ -24,13 +24,19 @@ abstract final class Palette {
 
   /// Pip's body and the talk button: the user's accent.
   static const accent = Color(0xFFFFB59E);
-  static const accents = [accent, Color(0xFF9FE5C3), Color(0xFFC9B6F2), Color(0xFFFFE08A)];
+  static const accents = [accent, Color(0xFF9FE5C3), Color(0xFFC9B6F2), sun];
+
+  /// Pip on a yellow card.
+  static const sun = Color(0xFFFFE08A);
 
   static const purple = Tone(Color(0xFF4F3A86), Color(0xFFECE4FA));
   static const coral = Tone(Color(0xFF8A3B22), Color(0xFFFFE3D9));
   static const mint = Tone(Color(0xFF1F6146), Color(0xFFDDF5EA));
   static const yellow = Tone(Color(0xFF7A5A00), Color(0xFFFFF3CC));
   static const blue = Tone(Color(0xFF1F4E7A), Color(0xFFDDEEFF));
+
+  /// A quiet chip, or (filled) the one dark button on a coloured card.
+  static const plain = Tone(ink, chip);
 }
 
 abstract final class Radii {
@@ -56,6 +62,14 @@ abstract final class Txt {
       color: Palette.ink, height: 1.35);
   static const small = TextStyle(
       fontFamily: family, fontSize: 14, fontWeight: FontWeight.w700,
+      color: Palette.muted, height: 1.35);
+
+  /// A row in a card: what it is, and the line under it.
+  static const row = TextStyle(
+      fontFamily: family, fontSize: 16, fontWeight: FontWeight.w900,
+      color: Palette.ink, height: 1.3);
+  static const sub = TextStyle(
+      fontFamily: family, fontSize: 13, fontWeight: FontWeight.w700,
       color: Palette.muted, height: 1.35);
 
   /// The uppercase section label ("REMINDERS").

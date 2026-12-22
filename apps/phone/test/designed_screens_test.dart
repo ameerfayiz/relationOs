@@ -155,7 +155,7 @@ void main() {
       ..answers['GET /v1/facts'] =
           (Seen r) => fixture(r.query['open'] == 'true' ? 'todos' : 'card_me');
     await _show(tester, const Shell(), server: s);
-    await tester.tap(find.text('To-dos'));
+    await tester.tap(find.text('4 open to-dos'));
     await tester.pumpAndSettle();
     final todos = fixture('todos');
     expect(find.text('${todos['total']} open'), findsOneWidget);
@@ -232,7 +232,7 @@ void main() {
       Future<void> wrong() async {
         await tester.tap(find.text('Today'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('To-dos'));
+        await tester.tap(find.text('4 open to-dos'));
         await tester.pumpAndSettle();
         final fact = (fixture('todos')['facts']! as List).first as Json;
         await tester.tap(find.text(fact['text']! as String).last);
@@ -591,7 +591,9 @@ void main() {
     FakeServer empty(int total) => FakeServer()
       ..answers['GET /v1/due-briefings'] = {'due': <Object>[]}
       ..answers['GET /v1/references'] = {'references': <Object>[]}
-      ..answers['GET /v1/entities'] = {'entities': <Object>[], 'total': total};
+      ..answers['GET /v1/facts'] = {'facts': <Object>[], 'total': 0, 'next_before': null}
+      ..answers['GET /v1/recap'] = {...fixture('recap'), 'people': total, 'facts': total,
+        'new_facts': 0};
 
     testWidgets('Pip says hello, and a suggestion waits in Chat to be sent', (tester) async {
       final s = await _show(tester, const Shell(), server: empty(0));
@@ -605,7 +607,9 @@ void main() {
     testWidgets('a quiet day for someone with people is not a first day', (tester) async {
       await _show(tester, const TodayScreen(), server: empty(3));
       expect(find.text("Hi, I'm Pip."), findsNothing);
-      expect(find.text('Nothing needs you right now'), findsOneWidget);
+      expect(find.textContaining('nothing needs you'), findsOneWidget);
+      expect(find.text('a quiet one'), findsOneWidget, reason: "Pip's week is still there");
+      expect(find.text('No open to-dos'), findsOneWidget);
     });
   });
 }

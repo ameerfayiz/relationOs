@@ -93,8 +93,9 @@ final Map<String, Object? Function(Json)> readers = {
   },
   'message_chitchat': (j) => [MessageResult(j).isChitchat, MessageResult(j).reply],
   'due_briefings': (j) => [
+        DuePage(j).label,
         for (final d in DuePage(j).due)
-          [d.reason, d.entityId, d.entity, d.lead, d.everyDays, d.opener,
+          [d.reason, d.entityId, d.entity, d.lead, d.title, d.detail, d.everyDays, d.opener,
             for (final f in d.briefing)
               [f.factId, f.text, f.eventDate, f.eventTime, f.isLoop, f.daysUntil, f.recurrence]],
       ],

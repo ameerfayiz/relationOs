@@ -42,6 +42,146 @@ class Bubble extends StatelessWidget {
   }
 }
 
+/// The design's slim banner: something waiting, one tap away.
+class Notice extends StatelessWidget {
+  const Notice({super.key, required this.leading, required this.title, required this.detail,
+      required this.tone, this.onTap});
+
+  final Widget leading;
+  final String title;
+  final String detail;
+  final Tone tone;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) => Material(
+        color: tone.wash,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(children: [
+              leading,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(title, style: Txt.row.copyWith(fontSize: 15)),
+                  Text(detail, style: Txt.sub.copyWith(color: tone.ink)),
+                ]),
+              ),
+              if (onTap != null) Icon(Icons.chevron_right_rounded, color: tone.ink),
+            ]),
+          ),
+        ),
+      );
+}
+
+/// One card holding [rows], a hairline between them.
+class RowCard extends StatelessWidget {
+  const RowCard(this.rows, {super.key});
+
+  final List<Widget> rows;
+
+  @override
+  Widget build(BuildContext context) => Bubble(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (final (i, row) in rows.indexed) ...[
+            if (i > 0)
+              const Divider(height: 1, thickness: 1, indent: 14, endIndent: 14,
+                  color: Palette.line),
+            row,
+          ],
+        ]),
+      );
+}
+
+/// A row of a [RowCard]: who or what, a line about it, and its own buttons;
+/// [below] is what does not fit on the line.
+class CardRow extends StatelessWidget {
+  const CardRow({super.key, required this.leading, required this.title, this.detail,
+      this.onTap, this.trailing = const [], this.below});
+
+  final Widget leading;
+  final String title;
+  final String? detail;
+  final VoidCallback? onTap;
+  final List<Widget> trailing;
+  final Widget? below;
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              leading,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(title, style: Txt.row),
+                  if (detail case final detail? when detail.isNotEmpty)
+                    Text(detail, style: Txt.sub),
+                ]),
+              ),
+              if (trailing.isEmpty && onTap != null)
+                const Icon(Icons.chevron_right_rounded, color: Palette.muted),
+              for (final t in trailing) Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: t,
+              ),
+            ]),
+            ?below,
+          ]),
+        ),
+      );
+}
+
+/// An icon in a soft circle, where a person would have their initials.
+class RoundIcon extends StatelessWidget {
+  const RoundIcon(this.icon, this.tone, {super.key, this.size = 42, this.fill});
+
+  final IconData icon;
+  final Tone tone;
+  final double size;
+  final Color? fill;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(color: fill ?? tone.wash, shape: BoxShape.circle),
+        child: Icon(icon, size: size * .5, color: tone.ink),
+      );
+}
+
+/// An icon button in a circle; [tooltip] is what it does, in words.
+class RoundButton extends StatelessWidget {
+  const RoundButton(this.icon, {super.key, required this.tooltip, required this.onPressed,
+      this.tone = Palette.plain});
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final Tone tone;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: tooltip,
+        onPressed: onPressed,
+        icon: Icon(icon, size: 19, color: tone.ink),
+        style: IconButton.styleFrom(
+          backgroundColor: Palette.chip,
+          fixedSize: const Size.square(40),
+          minimumSize: const Size.square(40),
+          padding: EdgeInsets.zero,
+        ),
+      );
+}
+
 class SectionLabel extends StatelessWidget {
   const SectionLabel(this.text, {super.key, this.trailing});
 
@@ -89,6 +229,24 @@ class Pill extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The least of a card's actions: words only, no chip.
+class QuietButton extends StatelessWidget {
+  const QuietButton(this.label, {super.key, required this.onPressed});
+
+  final String label;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => TextButton(
+        onPressed: onPressed,
+        style: TextButton.styleFrom(
+            minimumSize: const Size(48, 40),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            shape: const StadiumBorder()),
+        child: Text(label, style: Txt.sub),
+      );
 }
 
 /// Initials in a soft circle: people are recognized by name, never by a
@@ -158,6 +316,20 @@ String explain(Object error) => switch (error) {
       ApiException(:final message) => message,
       _ => 'Something went wrong.',
     };
+
+/// Why several reads at once failed: the first of their own errors, not the
+/// wrapper — "you're offline" must not become "something went wrong".
+Object rootCause(Object error) {
+  if (error is! ParallelWaitError) return error;
+  final first = switch (error.errors) {
+    (final AsyncError? a, final AsyncError? b) => a ?? b,
+    (final AsyncError? a, final AsyncError? b, final AsyncError? c) => a ?? b ?? c,
+    (final AsyncError? a, final AsyncError? b, final AsyncError? c, final AsyncError? d) =>
+      a ?? b ?? c ?? d,
+    _ => null,
+  };
+  return first?.error ?? error;
+}
 
 void showError(BuildContext context, Object error) {
   ScaffoldMessenger.maybeOf(context)
@@ -263,7 +435,7 @@ class _LoaderState<T> extends State<Loader<T>> {
       });
     } on Object catch (e) {
       if (!mounted) return;
-      setState(() => _error = e);
+      setState(() => _error = rootCause(e));
     } finally {
       _loading = false;
     }

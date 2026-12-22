@@ -29,9 +29,10 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   Composer? _composer;
   Pushes? _pushes;
 
-  static const _chat = 2;
+  static const _chat = 2, _you = 3;
   final _conversation = GlobalKey<ConversationState>();
-  late final _tabs = [const TodayScreen(), const PeopleScreen(),
+  late final _tabs = [TodayScreen(onYou: () => setState(() => _tab = _you)),
+    const PeopleScreen(),
     ChatScreen(conversation: _conversation), const YouScreen()];
 
   @override
@@ -111,7 +112,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
               label: label,
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Icon(icon, color: _tab == index ? Palette.purple.ink : Palette.muted),
-                Text(label, style: Txt.small.copyWith(
+                Text(label, maxLines: 1, softWrap: false, style: Txt.small.copyWith(
                     fontSize: 12,
                     color: _tab == index ? Palette.purple.ink : Palette.muted)),
               ]),
@@ -120,17 +121,25 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         );
     return Scaffold(
       body: SafeArea(bottom: false, child: IndexedStack(index: _tab, children: _tabs)),
-      bottomNavigationBar: SafeArea(
+      // A bar of a fixed height: like Material's own, its labels stop growing.
+      bottomNavigationBar: MediaQuery.withClampedTextScaling(maxScaleFactor: 1.3,
+          child: SafeArea(
         child: Container(
-          height: 84,
-          color: Palette.surface,
+          height: 76,
+          decoration: const BoxDecoration(
+              color: Palette.surface, border: Border(top: BorderSide(color: Palette.ring))),
           child: Row(children: [
-            item(0, Icons.wb_sunny_rounded, 'Today'),
-            item(1, Icons.people_alt_rounded, 'People'),
+            item(0, Icons.wb_sunny_outlined, 'Today'),
+            item(1, Icons.people_outline_rounded, 'People'),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: SizedBox.square(
-                dimension: 64,
+              // Standing out of the bar, on a ring of the page's own colour.
+              child: Transform.translate(offset: const Offset(0, -10), child: Container(
+                width: 76,
+                height: 76,
+                padding: const EdgeInsets.all(6),
+                decoration: const BoxDecoration(
+                    color: Palette.background, shape: BoxShape.circle),
                 child: FloatingActionButton(
                   heroTag: 'talk',
                   tooltip: 'Talk to Pip',
@@ -139,15 +148,15 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
                   foregroundColor: Palette.ink,
                   shape: const CircleBorder(),
                   onPressed: _talk,
-                  child: const Icon(Icons.mic_rounded, size: 30),
+                  child: const Icon(Icons.mic_none_rounded, size: 30),
                 ),
-              ),
+              )),
             ),
-            item(_chat, Icons.chat_rounded, 'Chat'),
-            item(3, Icons.face_rounded, 'You'),
+            item(_chat, Icons.chat_bubble_outline_rounded, 'Chat'),
+            item(_you, Icons.person_outline_rounded, 'You'),
           ]),
         ),
-      ),
+      )),
     );
   }
 }

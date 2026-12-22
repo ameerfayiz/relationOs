@@ -39,12 +39,12 @@ void main() {
   testWidgets('Today: the reminder, the person to reach out to, the waiting question',
       (tester) async {
     final s = await _show(tester, const TodayScreen());
-    expect(find.text('call the plumber'), findsOneWidget,
+    expect(find.text('Call the plumber'), findsOneWidget,
         reason: 'a timed to-do is shown once, not as a reminder AND a date');
     expect(find.text('2 questions waiting'), findsOneWidget);
     expect(find.text('Meera'), findsOneWidget);
-    expect(find.textContaining('60 days since you called Meera'), findsOneWidget);
-    expect(find.text('knee surgery'), findsOneWidget);
+    expect(find.text('60 days · you aim for monthly'), findsOneWidget);
+    expect(find.text('knee surgery, in 2d'), findsOneWidget);
 
     await tester.tap(find.text('Done').first);
     await tester.pumpAndSettle();
@@ -55,7 +55,7 @@ void main() {
     final snooze = _last(s, 'POST', '/v1/facts/');
     expect([snooze.path, snooze.body], ['/v1/facts/5/snooze', {'by': '1h'}]);
 
-    await tester.tap(find.text('Called'));
+    await tester.tap(find.byTooltip('Called Meera'));
     await tester.pumpAndSettle();
     final touch = _last(s, 'POST', '/v1/entities/');
     final meera = (fixture('due_briefings')['due']! as List<Object?>)
@@ -74,9 +74,9 @@ void main() {
   testWidgets('Today: two taps on Called are two actions, each with its own key',
       (tester) async {
     final s = await _show(tester, const TodayScreen());
-    await tester.tap(find.text('Called'));
+    await tester.tap(find.byTooltip('Called Meera'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Called'));
+    await tester.tap(find.byTooltip('Called Meera'));
     await tester.pumpAndSettle();
     final keys = s.seen.where((r) => r.path.endsWith('/touch')).map((r) => r.key).toSet();
     expect(keys, hasLength(2));

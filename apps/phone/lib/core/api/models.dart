@@ -259,6 +259,11 @@ extension type const DueItem(Json raw) {
 
   /// The server's own headline ("60 days since you called Meera …").
   String get lead => _str(raw, 'lead');
+
+  /// The same on a card: what or who, and the line under it. An older server
+  /// words only the [lead].
+  String get title => _strOr(raw, 'title') ?? entity;
+  String get detail => _strOr(raw, 'detail') ?? lead;
   List<DueFact> get briefing => [for (final f in _list(raw, 'briefing')) DueFact(f)];
 
   /// The rhythm a suggestion offers.
@@ -274,6 +279,9 @@ extension type const DueItem(Json raw) {
 
 extension type const DuePage(Json raw) {
   List<DueItem> get due => [for (final d in _list(raw, 'due')) DueItem(d)];
+
+  /// Today, as the server names it ("Tue 22 Dec"); not on a claim.
+  String? get label => _strOr(raw, 'label');
 
   /// Only on a claim: seconds until something can next be due.
   int? get nextIn => _intOr(raw, 'next_in');

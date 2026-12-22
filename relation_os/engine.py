@@ -10,7 +10,7 @@ import sqlite3
 import statistics
 import time
 import zoneinfo
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from . import embed, er
@@ -136,6 +136,12 @@ def cadence_phrase(days: int) -> str:
     return {1: "daily", 7: "weekly", 14: "every 2 weeks", 30: "monthly",
             60: "every 2 months", 90: "every 3 months", 180: "every 6 months",
             365: "yearly"}.get(days, f"every {days} days")
+
+
+def headline(text: str) -> str:
+    """A fact's text as a card's title: "Pay rent". A first word that has its
+    own capitals ("iPhone repair") keeps them; a script without case is left."""
+    return text[:1].upper() + text[1:] if text.split(" ", 1)[0].islower() else text
 
 
 def cadence_span(days: int) -> str:
@@ -387,17 +393,22 @@ class PushPolicy:
 class DueItem:
     """One push: why (`reason`: date | reminder | meeting | followup |
     overdue | suggest), about whom, its precomputed headline, ≤3 facts (invariant 4),
-    and for a suggestion the rhythm offered."""
+    and for a suggestion the rhythm offered. `lead` says it in one line (a
+    push); `title` over `detail` says the same on a card, where every distance
+    and rule is still the server's to word (invariant 11)."""
     reason: str
     entity_id: int
     entity: str
     lead: str
+    title: str
+    detail: str
     facts: list[dict]
     every_days: int | None = None
 
     def as_dict(self) -> dict:
         out = {"reason": self.reason, "entity_id": self.entity_id,
                "entity": self.entity, "lead": self.lead,
+               "title": self.title, "detail": self.detail,
                "briefing": self.facts}
         if self.every_days is not None:
             out["every_days"] = self.every_days
@@ -3790,8 +3801,8 @@ class Engine:
                 if grain == "facts":
                     facts = [f for lid, f in leased if lid is not None]
                     if facts:
-                        item = DueItem(item.reason, item.entity_id, item.entity,
-                                       item.lead, facts, item.every_days)
+                        item = (self._date_item(item.entity_id, item.entity, facts, today)
+                                if item.reason == "date" else replace(item, facts=facts))
             ids = [i for i in ids if i is not None]
             if ids:
                 out.append({**item.as_dict(), "ledger_ids": ids})
@@ -4138,10 +4149,21 @@ class Engine:
         for eid, facts in groups.items():
             facts.sort(key=lambda df: (df[0], not df[1]["is_loop"]))  # soonest; loops first
             name = facts[0][1]["canonical_name"]
-            out.append(DueItem("date", eid, name, f"{name} — coming up",
-                               [self._due_fact(f, d, wd) for d, f, wd in facts[:3]]))
+            out.append(self._date_item(
+                eid, name, [self._due_fact(f, d, wd) for d, f, wd in facts[:3]], today))
         out.sort(key=lambda x: x.facts[0]["days_until"])
         return out
+
+    def _date_item(self, eid: int, name: str, facts: list[dict],
+                   today: _dt.date) -> "DueItem":
+        """What is coming up with someone: the pushed facts, and nothing else,
+        make the card's second line."""
+        return DueItem(
+            "date", eid, name, f"{name} — coming up",
+            "You" if eid == self.self_id else name,
+            " · ".join(f"{f['text']}, {self.day_delta_phrase(f['event_date'], today)}"
+                       + (f" at {f['event_time']}" if f["event_time"] else "")
+                       for f in facts), facts)
 
     def _due_reminders(self, now: float) -> list["DueItem"]:
         """Open loops with a time whose minute has come (within
@@ -4156,7 +4178,12 @@ class Engine:
                                 self.today_date(now - REMINDER_GRACE_S),
                                 self.today_date(now))
         return [DueItem("reminder", f["entity_id"], f["canonical_name"],
-                        f["text"], [self._due_fact(f, 0, at.date().isoformat())])
+                        f["text"], headline(f["text"]),
+                        " · ".join(filter(None, (
+                            f["event_time"],
+                            repeat_label(f["recurrence"], f["event_date"]),
+                            f["entity_id"] != self.self_id and f["canonical_name"]))),
+                        [self._due_fact(f, 0, at.date().isoformat())])
                 for f, at in timed
                 if (f["id"], at.date().isoformat()) not in settled]
 
@@ -4209,12 +4236,13 @@ class Engine:
                 (f["id"], self.tenant_id, f["entity_id"], self.self_id))]
             mins = max(1, round((at - now) / 60))
             name = f["canonical_name"]
-            lead = (f"{f['text']} with {', '.join([name, *others])} at "
-                    f"{f['event_time']} — in {mins} min")
+            title = f"{f['text']} with {', '.join([name, *others])}"
+            lead = f"{title} at {f['event_time']} — in {mins} min"
             brief = [self._due_fact(b, 0) for _, b in
                      self.briefing_by_id(f["entity_id"], top=3, today=now)
                      if b["id"] != f["id"]][:2]
             out.append(DueItem("meeting", f["entity_id"], name, lead,
+                               headline(title), f"{f['event_time']} · in {mins} min",
                                [self._due_fact(f, 0, moment.date().isoformat()),
                                 *brief]))
         return out
@@ -4254,9 +4282,9 @@ class Engine:
         for eid, facts in list(groups.items())[:limit]:
             first, name = facts[0], facts[0]["canonical_name"]
             ago = self.day_delta_phrase(first["event_date"], today)
+            ask = f"{first['text']}, {ago} · ask how it went?"
             out.append(DueItem(
-                "followup", eid, name,
-                f"{name} — {first['text']}, {ago} · ask how it went?",
+                "followup", eid, name, f"{name} — {ask}", name, ask,
                 [self._due_fact(f, (_dt.date.fromisoformat(f["event_date"])
                                     - today).days) for f in facts[:3]]))
         return out
@@ -4305,10 +4333,10 @@ class Engine:
         out = []
         for *_, p, (gap, every) in ranked[:limit]:
             name = p["canonical_name"]
-            out.append(DueItem(
-                "suggest", p["id"], name,
-                f"You talk to {name} about {gap_phrase(gap)} — nudge you if "
-                f"it's been longer than {cadence_span(every)}?", [], every))
+            habit = f"You talk to {name} about {gap_phrase(gap)}"
+            offer = f"nudge you if it's been longer than {cadence_span(every)}?"
+            out.append(DueItem("suggest", p["id"], name, f"{habit} — {offer}",
+                               habit, f"Shall I {offer}", [], every))
         return out
 
     def _due_overdue(self, today: _dt.date, limit: int,
@@ -4352,8 +4380,10 @@ class Engine:
             aim = cadence_phrase(cadence) + (f" with {circle}" if circle else "")
             facts = [self._due_fact(f, 0) for _, f in
                      self.briefing_by_id(pid, top=3, today=now)]
-            out.append(DueItem("overdue", pid, name, f"{since} (you aim for {aim})",
-                               facts))
+            out.append(DueItem(
+                "overdue", pid, name, f"{since} (you aim for {aim})", name,
+                f"{days} days{'' if touch else ', nothing logged'} · you aim for {aim}",
+                facts))
         return out
 
     def _past_rhythm(self, today: _dt.date

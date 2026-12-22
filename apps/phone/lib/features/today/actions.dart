@@ -14,26 +14,47 @@ class TouchChips extends StatelessWidget {
   final int entityId;
   final String name;
 
-  static const channels = [
-    ('call', 'Called', Icons.call_rounded),
-    ('met', 'Met', Icons.coffee_rounded),
-    ('message', 'Messaged', Icons.chat_bubble_rounded),
-  ];
+  static const channels = {
+    'call': ('Called', Icons.phone_outlined),
+    'met': ('Met', Icons.coffee_outlined),
+    'message': ('Messaged', Icons.chat_bubble_outline_rounded),
+  };
+
+  /// Log it, under a key made by this tap.
+  static void log(BuildContext context, int entityId, String name, String channel) {
+    final key = newActionKey();
+    act(context, () => Services.of(context).api.touch(entityId, channel, key: key),
+        done: '✓ logged — ${channels[channel]!.$1.toLowerCase()} $name');
+  }
 
   @override
   Widget build(BuildContext context) => Wrap(spacing: 8, runSpacing: 8, children: [
-        for (final (channel, label, icon) in channels)
-          Pill(label, icon: icon, tone: Palette.mint, onPressed: () {
-            final key = newActionKey();
-            act(context,
-                () => Services.of(context).api.touch(entityId, channel, key: key),
-                done: '✓ logged — ${label.toLowerCase()} $name');
-          }),
+        for (final MapEntry(key: channel, value: (label, icon)) in channels.entries)
+          Pill(label, icon: icon, tone: Palette.mint,
+              onPressed: () => log(context, entityId, name, channel)),
       ]);
 }
 
-/// A reminder's own actions, as on the push: done, an hour later,
-/// tomorrow, and for a routine, stop repeating it.
+/// The same tap where a row has room for an icon only.
+class TouchButton extends StatelessWidget {
+  const TouchButton(this.entityId, this.name, this.channel, {super.key,
+      this.tone = Palette.plain});
+
+  final int entityId;
+  final String name;
+  final String channel;
+  final Tone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final (label, icon) = TouchChips.channels[channel]!;
+    return RoundButton(icon, tooltip: '$label $name', tone: tone,
+        onPressed: () => TouchChips.log(context, entityId, name, channel));
+  }
+}
+
+/// A reminder's own actions: done, an hour later, and then tomorrow — or for
+/// a routine, whose next time comes by itself, stop repeating it.
 class ReminderActions extends StatelessWidget {
   const ReminderActions(this.factId, {super.key, this.repeating = false});
 
@@ -43,20 +64,26 @@ class ReminderActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
-    return Wrap(spacing: 8, runSpacing: 8, children: [
-      Pill('Done', icon: Icons.check_rounded, filled: true, tone: Palette.mint,
-          onPressed: () => act(context, () => api.resolveLoop(factId),
+    // One line, the quiet way out at its end; big letters wrap it.
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(alignment: WrapAlignment.spaceBetween, runSpacing: 8, children: [
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          Pill('Done', tone: Palette.mint, onPressed: () => act(context,
+              () => api.resolveLoop(factId),
               done: repeating ? '✓ done for this time' : '✓ done')),
-      Pill('In 1 hour', icon: Icons.snooze_rounded,
-          onPressed: () => act(context, () => api.snoozeFact(factId, '1h'),
-              done: "I'll remind you in an hour")),
-      Pill('Tomorrow', onPressed: () => act(context, () => api.snoozeFact(factId, 'tomorrow'),
-          done: "I'll remind you tomorrow")),
-      if (repeating)
-        Pill('Stop repeating', icon: Icons.stop_circle_outlined, tone: Palette.coral,
-            onPressed: () => act(context, () => api.resolveLoop(factId, series: true),
-                done: 'Stopped — it will not repeat')),
-    ]);
+          Pill('In 1 hour', tone: Palette.plain, onPressed: () => act(context,
+              () => api.snoozeFact(factId, '1h'), done: "I'll remind you in an hour")),
+        ]),
+        if (repeating)
+          QuietButton('Stop repeating', onPressed: () => act(context,
+              () => api.resolveLoop(factId, series: true),
+              done: 'Stopped — it will not repeat'))
+        else
+          QuietButton('Tomorrow', onPressed: () => act(context,
+              () => api.snoozeFact(factId, 'tomorrow'), done: "I'll remind you tomorrow")),
+      ]),
+    );
   }
 }
 
