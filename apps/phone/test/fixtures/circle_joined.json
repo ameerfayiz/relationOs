@@ -1,0 +1,21 @@
+{
+  "aliases": [],
+  "contacts": [],
+  "edges": [
+    {
+      "a_name": "me",
+      "b_name": "Book club",
+      "relation": "member_of"
+    }
+  ],
+  "facts": [],
+  "gifts": [],
+  "known": [],
+  "loop_offers": [],
+  "named": [],
+  "note_id": 16,
+  "pending_confirms": [],
+  "pending_references": [],
+  "replayed": false,
+  "revises_note_id": null
+}

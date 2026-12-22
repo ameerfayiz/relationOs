@@ -24,6 +24,8 @@ Usage in chat:
                              one person's connected neighborhood
   /merge <dup> <target>   -> merge gray-zone match
   /done <fact_id>         -> resolve an open loop
+  /tag <names> = <circle> -> put people in a circle, new or old
+  /circles [name]         -> your circles, or who is in one (tap to take out)
   /archive [name]         -> put someone or something away (bare: the shelf)
   /unarchive <name>       -> bring them back
   /delete <name>          -> forget someone or something whole (warns + confirms)
@@ -187,8 +189,9 @@ _HELP_TEXT = (
     "(e.g. /alias Dishana = Disha)\n"
     "/done <fact_id> - resolve an open loop\n"
     "/every <name> <2w|1m|90d|off> - keep in touch: nudge me when it's been longer\n"
-    "/tag <name>, <name> = <circle> - put people in a circle (/every <circle> "
-    "<2m> sets a rhythm for all of them)\n"
+    "/tag <name>, <name> = <circle> - put people in a circle, new or old; me = you "
+    "(/every <circle> <2m> sets a rhythm for all of them)\n"
+    "/circles [name] - your circles, or who is in one (tap to take someone out)\n"
     "/archive [name] - put someone or something away: in no list, no nudges, "
     "still there when you ask (on its own: what you put away)\n"
     "/unarchive <name> - bring them back\n"
@@ -1028,6 +1031,7 @@ class Bot:
             return _render_profile(r)
         # The card's own details: how to reach them, what went between you.
         details = ([f"📇 {c['channel']}: {c['value']}" for c in r.get("contacts", [])]
+                   + [f"👥 in {c['name']}" for c in r.get("circles", [])]
                    + [f"🎁 {self._gift_line({**g, 'canonical_name': r['name']})}"
                       for g in r.get("gifts", [])])
         if details:
@@ -1143,6 +1147,37 @@ class Bot:
             "POST", f"{self.api}/circles/tag",
             {"members": members, "circle": circle.strip()},
             headers={**th, **_key_header(key)}))
+
+    def _circles(self, name: str, th: dict) -> str | Reply:
+        """/circles: every circle, each a tap away; /circles <name>: that one."""
+        if name:
+            r = self._card(th, person=name, kind="group")
+            return (_which(r["ambiguous"], "cm:{}") if r.get("ambiguous")
+                    else self._circle(r["entity_id"], r["name"], th))
+        r = _http("GET", f"{self.api}/entities?" + urllib.parse.urlencode(
+            {"kind": "group", "limit": ENTITIES_PAGE}), headers=th)
+        if not r["entities"]:
+            return "👥 no circles yet — /tag <name>, <name> = <circle> makes one"
+        return Reply(f"👥 your circles ({r['total']}) — tap to see who is in:", [
+            [{"text": f"👥 {c['canonical_name']}"[:64], "callback_data": f"cm:{c['id']}"}]
+            for c in r["entities"]])
+
+    def _circle(self, circle_id: int, name: str, th: dict) -> str | Reply:
+        """Who is in a circle, each with a way out of it (their `edge_id`)."""
+        r = _http("GET", f"{self.api}/entities?" + urllib.parse.urlencode(
+            {"circle": circle_id, "limit": ENTITIES_PAGE}), headers=th)
+        add = f"add someone: /tag <name> = {name}"
+        if not r["entities"]:
+            return f"👥 nobody is in {name} — {add}"
+        rows = [(m, "you" if m["kind"] == "self" else m["canonical_name"])
+                for m in r["entities"]]
+        lines = [f"👥 {name} ({r['total']}):"] + [
+            f"• {who}" + (f" — {m['hint']}" if m.get("hint") else "") for m, who in rows]
+        if r["total"] > len(rows):
+            lines.append(f"…and {r['total'] - len(rows)} more")
+        return Reply("\n".join([*lines, add]), [
+            [{"text": f"✖ take {who} out"[:64],
+              "callback_data": f"cr:{m['edge_id']}:{circle_id}"}] for m, who in rows])
 
     @staticmethod
     def _render_touch(r: dict) -> str:
@@ -1611,6 +1646,8 @@ class Bot:
                 fid = int(text.split()[1])
                 r = _http("POST", f"{self.api}/loops/{fid}/resolve", headers=th)
                 return f"loop #{fid} resolved ✓{_next_time(r)}"
+            if text == "/circles" or text.startswith("/circles "):
+                return self._circles(arg, th)
             if text == "/archive":
                 return self._shelf(th)
             if text.startswith("/archive "):
@@ -1804,6 +1841,17 @@ class Bot:
                 return self._set_cadence(int(parts[1]), int(parts[2]), th)
             if parts[0] == "ar":                   # put away / bring back
                 return self._set_archived(int(parts[1]), parts[2] == "1", th)
+            if parts[0] == "cm":                   # a circle: who is in it
+                r = self._card(th, entity_id=int(parts[1]))
+                return self._circle(r["entity_id"], r["name"], th)
+            if parts[0] == "cr":                   # out of the circle
+                out = _http("POST", f"{self.api}/forget-edge/{int(parts[1])}", headers=th)
+                r = self._card(th, entity_id=int(parts[2]))
+                left = self._circle(r["entity_id"], r["name"], th)
+                who = "you" if out["a"] == "me" else out["a"]
+                done = f"✖ took {who} out of {out['b']}\n\n"
+                return (Reply(done + left.text, left.buttons) if isinstance(left, Reply)
+                        else done + left)
             if parts[0] == "dw":                   # which one to delete: now ask
                 return self._offer_delete(uid, th, entity_id=int(parts[1]))
             if parts[0] == "di":                   # confirmed: delete them

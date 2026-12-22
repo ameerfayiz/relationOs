@@ -34,6 +34,7 @@ import datetime as _dt
 import json
 import re
 from dataclasses import asdict, dataclass, field
+from collections.abc import Container
 from typing import NamedTuple
 
 # Extractors may emit these; 'self' is reserved. 'event' = a gathering as a
@@ -1956,9 +1957,15 @@ def synthetic_extraction(transcript: str) -> Extraction | None:
     m = _TAG_NOTE.match(transcript.strip())
     if m is None:
         return None
-    circle = m.group("circle").strip()
-    members = [n.strip() for n in m.group("members").split(",") if n.strip()]
+    return tag_extraction([n.strip() for n in m.group("members").split(",") if n.strip()],
+                          m.group("circle").strip())
+
+
+def tag_extraction(members: list[str], circle: str, known: Container[str] = ()) -> Extraction:
+    """What a circle tag says: a `group` and a `member_of` edge per member.
+    `known` = the mentions the caller already holds the entity of: they only
+    refer, so they are not declared (nothing is named or learned from them)."""
     return Extraction(
-        entities=[EntityOut(circle, kind="group")]
-        + [EntityOut(n) for n in members if not is_self_mention(n)],
+        entities=[EntityOut(circle, kind="group")] * (circle not in known)
+        + [EntityOut(n) for n in members if n not in known and not is_self_mention(n)],
         edges=[EdgeOut(n, "member_of", circle) for n in members])

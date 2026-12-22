@@ -7,6 +7,7 @@ import 'package:relationos/core/api/api_client.dart';
 import 'package:relationos/features/calendar/routines_screen.dart';
 import 'package:relationos/features/calendar/upcoming_screen.dart';
 import 'package:relationos/features/calendar/week_screen.dart';
+import 'package:relationos/features/people/circle_screen.dart';
 import 'package:relationos/features/people/people_screen.dart';
 import 'package:relationos/features/people/person_screen.dart';
 import 'package:relationos/features/today/todos_screen.dart';
@@ -188,6 +189,12 @@ void main() {
     'to-dos': (const TodosScreen(), FakeServer.new),
     'people': (const PeopleScreen(), FakeServer.new),
     'a person': (const PersonScreen(1, 'Arjun Rao'), FakeServer.new),
+    'someone in a circle': (const PersonScreen(3, 'Meera'),
+        () => FakeServer()..answers['GET /v1/facts'] = fixture('card_in_circle')),
+    'a new circle': (const CircleScreen(), FakeServer.new),
+    'their circles': (const CirclesOfScreen((id: 3, name: 'Meera')), () => FakeServer()
+      ..answers['GET /v1/facts'] = fixture('card_in_circle')
+      ..answers['GET /v1/entities'] = fixture('circles')),
   };
   for (final MapEntry(key: name, value: (screen, server)) in screens.entries) {
     testWidgets('$name: big letters on a small phone overflow nothing', (tester) async {

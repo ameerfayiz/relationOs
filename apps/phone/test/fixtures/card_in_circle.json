@@ -1,0 +1,64 @@
+{
+  "also": [],
+  "archived": false,
+  "briefing": [
+    10,
+    4
+  ],
+  "circles": [
+    {
+      "edge_id": 5,
+      "entity_id": 4,
+      "name": "Book club"
+    }
+  ],
+  "contacts": [],
+  "entity_id": 2,
+  "every_days": 30,
+  "facts": [
+    {
+      "category": "fam",
+      "entity": "Meera",
+      "entity_id": 2,
+      "event_date": "1990-12-24",
+      "event_time": null,
+      "fact_id": 10,
+      "is_loop": false,
+      "label": "yearly on 24 Dec",
+      "said": "22 Dec",
+      "text": "birthday",
+      "title": "Birthday"
+    },
+    {
+      "category": "evt",
+      "entity": "Meera",
+      "entity_id": 2,
+      "event_date": "2026-10-23",
+      "event_time": null,
+      "fact_id": 4,
+      "is_loop": false,
+      "label": "Fri 23 Oct",
+      "said": "22 Dec",
+      "text": "called",
+      "title": "Called"
+    }
+  ],
+  "gifts": [],
+  "hint": "your friend",
+  "kind": "person",
+  "kind_word": null,
+  "last_touch": {
+    "ago": "9w ago",
+    "channel": "call",
+    "date": "2026-10-23"
+  },
+  "name": "Meera",
+  "next_before": null,
+  "rhythm": {
+    "circle": null,
+    "every_days": 30,
+    "phrase": "monthly"
+  },
+  "rhythmic": true,
+  "touchable": true
+}

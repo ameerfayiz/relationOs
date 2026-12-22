@@ -7,6 +7,7 @@ import '../../core/api/models.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../today/actions.dart';
+import 'circle_screen.dart';
 import 'manage.dart';
 import 'map_view.dart';
 import 'rename.dart';
@@ -63,17 +64,16 @@ class _PersonScreenState extends State<PersonScreen> {
               tooltip: 'More',
               icon: const Icon(Icons.more_vert_rounded),
               onPressed: () async => _leave(await manage(context, card.entityId, card.name,
-                  archived: card.archived)),
+                  kind: card.kind, archived: card.archived)),
             ),
           ],
         ],
       ),
-      body: Loader<(PersonCard, Graph, List<EntityRow>)>(
+      body: Loader<(PersonCard, Graph, EntityPage?)>(
         load: () async {
           final (card, graph) = await (api.card(entityId), api.graph(entityId)).wait;
           final members = card.kind == 'group'
-              ? (await api.entities(circle: entityId, limit: 100)).entities
-              : const <EntityRow>[];
+              ? await api.entities(circle: entityId, limit: 100) : null;
           if (mounted) setState(() => _card = card);
           return (card, graph, members);
         },
@@ -90,24 +90,29 @@ class _Card extends StatelessWidget {
   final Graph graph;
 
   /// Who is in it, for a circle.
-  final List<EntityRow> members;
+  final EntityPage? members;
+
+  Named get _named => (id: card.entityId, name: card.kind == 'self' ? 'You' : card.name);
 
   void _go(BuildContext context, Widget screen) => Navigator.of(context)
       .push(MaterialPageRoute<void>(builder: (_) => screen));
 
   /// Everyone tied to them, as "Nisha · daughter": who, and what they are to
   /// whoever this page is about.
-  List<({int id, String name, String relation, bool you})> _ties() {
-    final inside = {for (final m in members) m.id};
+  /// Its own members, and the circles they are in, are listed above.
+  List<({int id, String name, String relation, String kind})> _ties() {
+    final inside = {for (final m in members?.entities ?? const <EntityRow>[]) m.id};
+    final circles = {for (final c in card.circles) c.edgeId};
     final nodes = {for (final n in graph.nodes) n.id: n};
     return [
       for (final e in graph.edges)
-        if (e.a == card.entityId)
+        if (circles.contains(e.edgeId)) ...[]
+        else if (e.a == card.entityId)
           (id: e.b, name: nodes[e.b]?.shown ?? e.bName, relation: e.bIs,
-              you: nodes[e.b]?.isYou ?? false)
+              kind: nodes[e.b]?.kind ?? '')
         else if (e.b == card.entityId && !inside.contains(e.a))
           (id: e.a, name: nodes[e.a]?.shown ?? e.aName, relation: e.aIs,
-              you: nodes[e.a]?.isYou ?? false),
+              kind: nodes[e.a]?.kind ?? ''),
     ];
   }
 
@@ -134,12 +139,18 @@ class _Card extends StatelessWidget {
           const SizedBox(height: 14),
           TouchTiles(card.entityId, card.name),
         ],
-        if (members.isNotEmpty) ...[
-          SectionLabel("Who's in · ${members.length}"),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final m in members)
-              TieChip(m.name, onTap: () => _go(context, PersonScreen(m.id, m.name)),
-                  onLongPress: () => manage(context, m.id, m.name)),
+        if (members case final members?) ...[
+          SectionLabel("Who's in · ${members.total}"),
+          Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+            for (final m in members.entities)
+              TieChip(m.shown, onTap: () => _go(context, PersonScreen(m.id, m.shown)),
+                  onLongPress: m.isYou ? null
+                      : () => manage(context, m.id, m.name, kind: m.kind),
+                  onRemove: m.edgeId == null ? null : () => leaveCircle(
+                      context, m.edgeId!, (id: m.id, name: m.shown), _named)),
+            Pill('Add people', icon: Icons.add_rounded, onPressed: () => _go(context,
+                CircleScreen(circle: _named, inside: members.entities))),
           ]),
         ],
         if (briefing.isNotEmpty) ...[
@@ -154,6 +165,19 @@ class _Card extends StatelessWidget {
               padding: EdgeInsets.only(top: 6),
               child: Text('A rhythm on a circle reaches everyone in it.', style: Txt.small),
             ),
+        ],
+        if (card.touchable || card.kind == 'self') ...[
+          const SectionLabel('Circles'),
+          Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+            for (final c in card.circles)
+              TieChip(c.name, onTap: () => _go(context, PersonScreen(c.entityId, c.name)),
+                  onLongPress: () => manage(context, c.entityId, c.name, kind: 'group'),
+                  onRemove: () => leaveCircle(
+                      context, c.edgeId, _named, (id: c.entityId, name: c.name))),
+            Pill('Add to a circle', icon: Icons.add_rounded, onPressed: () => _go(context,
+                CirclesOfScreen(_named, you: card.kind == 'self'))),
+          ]),
         ],
         if (card.contacts.isNotEmpty || card.gifts.isNotEmpty) ...[
           const SectionLabel('Phone, email & gifts'),
@@ -174,7 +198,8 @@ class _Card extends StatelessWidget {
             for (final t in ties)
               TieChip(t.name, relation: t.relation,
                   onTap: () => _go(context, PersonScreen(t.id, t.name)),
-                  onLongPress: t.you ? null : () => manage(context, t.id, t.name)),
+                  onLongPress: t.kind == 'self' ? null
+                      : () => manage(context, t.id, t.name, kind: t.kind)),
           ]),
         ],
         const SizedBox(height: 14),

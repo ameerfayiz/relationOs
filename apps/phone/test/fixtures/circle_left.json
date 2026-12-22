@@ -1,0 +1,7 @@
+{
+  "a": "me",
+  "b": "Book club",
+  "forgotten": 7,
+  "relation": "member_of",
+  "text": "me -member_of-> Book club"
+}

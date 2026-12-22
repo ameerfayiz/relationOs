@@ -107,11 +107,16 @@ class RelationApi {
   /// a new namesake.
   Future<Json> split(int factId) => client.post('/split/$factId');
 
-  /// Put people in a circle; it may come back as a "which X?".
-  Future<NoteResult> tagCircle(List<String> members, String circle,
-          {required String key}) async =>
-      NoteResult(await client.post('/circles/tag',
-          body: {'members': members, 'circle': circle}, key: key));
+  /// Put people in a circle: a new one by its [name], or [circleId]. They go
+  /// by id, so two people of one name stay two; a new name that is like an
+  /// old one's may come back as a "which X?".
+  Future<NoteResult> tagCircle(List<int> memberIds,
+          {String? name, int? circleId, required String key}) async =>
+      NoteResult(await client.post('/circles/tag', body: {
+        'member_ids': memberIds, 'circle': ?name, 'circle_id': ?circleId}, key: key));
+
+  /// Take a tie back (it stays in history): how someone leaves a circle.
+  Future<Json> forgetEdge(int edgeId) => client.post('/forget-edge/$edgeId');
 
   /// "I called them": one tap, saved once for its [key].
   Future<NoteResult> touch(int entityId, String channel, {required String key}) async =>

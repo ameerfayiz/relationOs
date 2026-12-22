@@ -10151,3 +10151,235 @@ def test_a_chip_that_makes_no_sense_changes_nothing(tmp_path, monkeypatch, data)
     before = _export(c)["entities"]
     _tap(bot, data)                                      # answered, never a crash
     assert _export(c)["entities"] == before
+
+
+# ---- circles, by whoever keeps them ------------------------------------------
+# A circle could only be made, never added to or left; the picker sent names, so
+# two people called Arjun became one member; and you were in none of yours.
+
+def _folk(c, *people, headers=_H7):
+    """People of these names, each a person of their own, in order -> ids."""
+    e = c.app.state.make_engine(headers["X-User-Id"])
+    from relation_os import er
+    ids = [er.create_entity(e.con, n, "person", e.tenant_id) for n in people]
+    e.con.commit()
+    return ids
+
+
+def _put_in(c, headers=_H7, key=None, **body):
+    return c.post("/v1/circles/tag", json=body,
+                  headers={**headers, **({"Idempotency-Key": key} if key else {})})
+
+
+def _me(c, headers=_H7):
+    return _get(c, "/facts", headers=headers, person="me")["entity_id"]
+
+
+def _group(c, name, headers=_H7):
+    return next(x["id"] for x in _get(c, "/entities", headers=headers, kind="group")["entities"]
+                if x["canonical_name"] == name)
+
+
+def _inside(c, gid, headers=_H7):
+    return {m["id"]: m["edge_id"]
+            for m in _get(c, "/entities", headers=headers, circle=gid, limit=100)["entities"]}
+
+
+def test_two_people_of_one_name_are_two_members_and_nobody_is_asked_about(tmp_path):
+    c = _client(tmp_path)
+    a, b, meera = _folk(c, "Arjun", "Arjun", "Meera")
+    r = _put_in(c, member_ids=[a, b, meera], circle="Book club").json()
+    assert not r["pending_references"] and len(r["edges"]) == 3
+    gid = _group(c, "Book club")
+    assert set(_inside(c, gid)) == {a, b, meera}
+    # Later, one more, by id on both ends: no new circle, no new name learned.
+    (sahal,) = _folk(c, "Sahal")
+    before = len(_export(c)["entities"])
+    assert _put_in(c, member_ids=[sahal, a], circle_id=gid).status_code == 200
+    assert set(_inside(c, gid)) == {a, b, meera, sahal}
+    dump = _export(c)
+    assert len(dump["entities"]) == before
+    assert not [x for x in dump["aliases"] if x["name"].startswith("#")]
+    # The note says it in names, never in ids.
+    assert dump["notes"][-1]["raw_transcript"] == "(tagged: Sahal, Arjun = Book club)"
+
+
+def test_you_are_in_your_own_circles(tmp_path):
+    c = _client(tmp_path)
+    (meera,) = _folk(c, "Meera")
+    me = _me(c)
+    _put_in(c, member_ids=[meera, me], circle="Family")
+    gid = _group(c, "Family")
+    page = _get(c, "/entities", circle=gid)
+    assert {m["kind"] for m in page["entities"]} == {"person", "self"} and page["total"] == 2
+    assert [x["name"] for x in _get(c, "/facts", person="me")["circles"]] == ["Family"]
+    # ... and still in no other list, whatever is typed.
+    for q in ({}, {"q": "me"}, {"view": "recent"}, {"kind": "person"}):
+        assert me not in [m["id"] for m in _get(c, "/entities", **q)["entities"]], q
+    # A rhythm on it nudges about Meera, never about yourself.
+    c.put(f"/v1/entities/{gid}/cadence", json={"every_days": 7}, headers=_H7)
+    e = c.app.state.make_engine("telegram:7")
+    late = e.due_items(now=_time.time() + 30 * 86400)
+    assert {d.entity_id for d in late if d.reason == "overdue"} == {meera}
+
+
+def test_leaving_a_circle_forgets_nobody_and_can_be_undone(tmp_path):
+    c = _client(tmp_path)
+    arjun, meera = _folk(c, "Arjun", "Meera")
+    _put_in(c, member_ids=[arjun, meera], circle="College")
+    gid = _group(c, "College")
+    edge = _inside(c, gid)[arjun]
+    assert _get(c, "/facts", entity_id=arjun)["circles"] == [
+        {"entity_id": gid, "name": "College", "edge_id": edge}]
+    assert c.post(f"/v1/forget-edge/{edge}", headers=_H7).status_code == 200
+    assert c.post(f"/v1/forget-edge/{edge}", headers=_H7).status_code == 404    # a double tap
+    assert set(_inside(c, gid)) == {meera}
+    assert _get(c, "/facts", entity_id=arjun)["circles"] == []
+    assert ("Arjun", "member_of", "College", "stale") in _edges(c)               # history kept
+    _put_in(c, member_ids=[arjun], circle_id=gid)                               # undo
+    assert set(_inside(c, gid)) == {arjun, meera}
+    assert len([x for x in _edges(c) if x[0] == "Arjun"]) == 1
+
+
+def test_only_people_go_in_a_circle_and_only_into_a_circle_of_yours(tmp_path):
+    c = _client(tmp_path)
+    (arjun,) = _folk(c, "Arjun")
+    c.post("/v1/notes", json={"text": "org: Zoho; wrk: makes software"}, headers=_H7)
+    zoho = next(x["id"] for x in _export(c)["entities"] if x["kind"] == "org")
+    _put_in(c, member_ids=[arjun], circle="College")
+    gid = _group(c, "College")
+    other = {"X-User-Id": "telegram:8"}
+    (theirs,) = _folk(c, "Vikram", headers=other)
+    notes = len(_export(c)["notes"])
+    for body, code in [
+            ({"member_ids": [zoho], "circle_id": gid}, 422),       # not a person
+            ({"member_ids": [gid], "circle_id": gid}, 422),        # a circle in itself
+            ({"member_ids": [theirs], "circle_id": gid}, 404),     # someone else's friend
+            ({"member_ids": [999999], "circle_id": gid}, 404),
+            ({"member_ids": [arjun], "circle_id": arjun}, 404),    # not a circle
+            ({"member_ids": [arjun], "circle_id": 999999}, 404),
+            ({"member_ids": [arjun]}, 422), ({"circle_id": gid}, 422),
+            ({"member_ids": [arjun], "circle": "x", "circle_id": gid}, 422),
+            ({"member_ids": [arjun] * 51, "circle_id": gid}, 422),
+            ({"member_ids": [2 ** 70], "circle_id": gid}, 422)]:
+        assert _put_in(c, **body).status_code == code, body
+    assert _put_in(c, headers=other, member_ids=[theirs], circle_id=gid).status_code == 404
+    assert len(_export(c)["notes"]) == notes and set(_inside(c, gid)) == {arjun}
+
+
+def test_a_tap_sent_twice_joins_once_and_a_typed_name_beside_ids_still_asks(tmp_path):
+    c = _client(tmp_path)
+    a, b, meera = _folk(c, "Arjun", "Arjun", "Meera")
+    first = _put_in(c, key="t1", member_ids=[meera], circle="Gym").json()
+    again = _put_in(c, key="t1", member_ids=[meera], circle="Gym").json()
+    assert again["replayed"] and again["note_id"] == first["note_id"]
+    assert _put_in(c, key="t1", member_ids=[a], circle="Gym").status_code == 422
+    gid = _group(c, "Gym")
+    # Typed "Arjun" + a tapped Meera, into the circle by id: only Arjun is asked
+    # about, and the answer keeps the rest as it was tapped.
+    ask = _put_in(c, members=["Arjun"], member_ids=[meera], circle_id=gid
+                  ).json()["pending_references"][0]
+    assert {x["id"] for x in ask["candidates"]} == {a, b}
+    c.post(f"/v1/references/{ask['id']}/select", json={"candidate_id": b}, headers=_H7)
+    assert set(_inside(c, gid)) == {meera, b}
+
+
+@pytest.mark.parametrize("name", ["Rao, Arjun", "A=B", "=", "മീര", "Ma Clg Keerthana"])
+def test_a_name_the_tag_grammar_cannot_write_still_joins_by_id(tmp_path, name):
+    c = _client(tmp_path)
+    (pid,) = _folk(c, name)
+    assert _put_in(c, member_ids=[pid], circle="Club").status_code == 200
+    assert set(_inside(c, _group(c, "Club"))) == {pid}
+    assert next(x for x in _export(c)["entities"] if x["id"] == pid)["canonical_name"] == name
+
+
+def test_a_circle_merged_or_archived_away_is_not_one_you_are_in(tmp_path):
+    c = _client(tmp_path)
+    (arjun,) = _folk(c, "Arjun")
+    _put_in(c, member_ids=[arjun], circle="Gym")
+    _put_in(c, member_ids=[arjun], circle="College")
+    _archive(c, _group(c, "Gym"))
+    names = lambda: [x["name"] for x in _get(c, "/facts", entity_id=arjun)["circles"]]  # noqa: E731
+    assert names() == ["College"]
+    _forget(c, _group(c, "College"))
+    assert names() == []
+
+
+def test_random_joining_and_leaving_matches_a_plain_set(tmp_path):
+    """Sixty taps over people, namesakes, you and three circles, read back from
+    both ends every time."""
+    import random
+    c = _client(tmp_path)
+    people = [*_folk(c, "Arjun", "Arjun", "Meera", "Neha", "Sneha"), _me(c)]
+    circles = {}
+    for name in ("Gym", "College", "Family"):
+        _put_in(c, member_ids=[people[0]], circle=name)
+        circles[_group(c, name)] = {people[0]}
+    rng = random.Random(7)
+    for step in range(60):
+        gid, pid = rng.choice(list(circles)), rng.choice(people)
+        if pid in circles[gid] and rng.random() < .7:
+            c.post(f"/v1/forget-edge/{_inside(c, gid)[pid]}", headers=_H7)
+            circles[gid].discard(pid)
+        else:
+            assert _put_in(c, member_ids=[pid], circle_id=gid).status_code == 200
+            circles[gid].add(pid)
+        assert set(_inside(c, gid)) == circles[gid], step
+        assert {x["entity_id"] for x in _get(c, "/facts", entity_id=pid)["circles"]} == {
+            g for g, inside in circles.items() if pid in inside}, step
+
+
+def test_the_circle_reads_seek_their_index():
+    e = _utc_engine()
+    e.ingest("person: Arjun; int: chess")
+    e.defer_or_ingest(tag_transcript(["Arjun"], "college"))
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    e.circles_of(_pid(e, "Arjun"))
+    e.con.set_trace_callback(None)
+    plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + seen[-1]))
+    assert "SCAN" not in plan.replace("SCAN CONSTANT", "") and "entity_a=?" in plan, plan
+
+
+def test_the_bot_keeps_circles(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    say = lambda t, uid=7: bot.handle(uid, t, uid)  # noqa: E731
+    assert "no circles yet" in _text(say("/circles"))
+    say("/tag Arjun, Meera, me = college")
+    say("/tag Neha = college")                               # more people, later
+    say("/tag Arjun = gym")
+    listed = say("/circles@relationbot")
+    assert "your circles (2)" in _text(listed) and len(_chips(listed, "cm")) == 2
+    shown = say("/circles college")
+    assert _text(shown).startswith("👥 college (4):")
+    for who in ("• Arjun", "• Meera", "• Neha", "• you", "/tag <name> = college"):
+        assert who in _text(shown), who
+    assert _text(_tap(bot, f"cm:{_group(c, 'college')}")) == _text(shown)
+    assert "👥 in college" in _text(say("/facts Arjun")) and "👥 in gym" in _text(say("/facts Arjun"))
+    chip = next(b["callback_data"] for row in shown.buttons for b in row if "you" in b["text"])
+    # Another member of a shared chat taps it: not theirs, nothing changes.
+    assert "👥" not in _text(_tap(bot, chip, uid=9))
+    assert "• you" in _text(say("/circles college"))
+    out = _text(_tap(bot, chip))
+    assert out.startswith("✖ took you out of college") and "👥 college (3):" in out
+    assert "• you" not in out
+    assert "took" not in _text(_tap(bot, chip))              # a stale chip
+    last = _chips(say("/circles gym"), "cr")
+    assert "nobody is in gym" in _text(_tap(bot, last[0]))
+    assert "👥" not in _text(say("/circles nosuch"))
+
+
+def test_the_bot_asks_which_circle_when_two_share_a_name(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    bot = _bot_on(c, monkeypatch)
+    from relation_os import er
+    e = c.app.state.make_engine("telegram:7")
+    gids = [er.create_entity(e.con, "gang", "group", e.tenant_id) for _ in range(2)]
+    e.con.commit()
+    (arjun,) = _folk(c, "Arjun")
+    asked = bot.handle(7, "/circles gang", 7)
+    assert set(_chips(asked, "cm")) == {f"cm:{g}" for g in gids}
+    # An id says which, where a name cannot.
+    bot.handle(7, f"/tag #{arjun}, me = #{gids[1]}", 7)
+    assert set(_inside(c, gids[1])) == {arjun, _me(c)} and not _inside(c, gids[0])

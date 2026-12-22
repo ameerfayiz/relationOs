@@ -31,7 +31,8 @@ from .extract import (CATEGORIES, CHANNELS, DEFINITE_ROLES, FUNCTIONAL_RELATIONS
                       is_self_mention, name_fact, normalize_event, normalize_extraction,
                       nearest_occurrence, normalize_interaction, normalize_relation,
                       date_label, occurrence_before, occurrence_from, occurrences,
-                      relation_label, repeat_label, role_relation, role_walk, synthetic_extraction)
+                      relation_label, repeat_label, role_relation, role_walk, synthetic_extraction,
+                      tag_extraction, tag_transcript)
 
 RRF_K = 60
 NOTE_TOP_K = 2          # raw-note snippets a synthesis context carries
@@ -74,6 +75,8 @@ _INVERSE_RELATIONS = {"parent": "child", "child": "parent"}
 TOUCHABLE_KINDS = ("person",)
 # What a keep-in-touch rhythm can be set on: a person, or a circle of them.
 RHYTHM_KINDS = ("person", "group")
+# Who can be in a circle: people, and you.
+MEMBER_KINDS = ("person", "self")
 # A timed fact about these is your own errand (the dentist, the car service),
 # not an appointment with someone: no pre-meeting push.
 _ERRAND_KINDS = ("self", "thing")
@@ -435,8 +438,9 @@ class DueItem:
 
 @dataclass
 class ImportPlan:
-    """A history import's one note: its transcript, the facts, the people
-    already bound to them, and what was left out (and why)."""
+    """The one note of a structured action — a history import, a circle tag:
+    its transcript, what it says, the people already bound to it, and what
+    was left out (and why)."""
     transcript: str
     extraction: Extraction
     bindings: dict[str, int]
@@ -445,6 +449,17 @@ class ImportPlan:
     # Occurrences of the file's repeating meetings that are not happening, by
     # which series: (subject, first date, casefolded text) -> days.
     off: dict[tuple[int, str, str], list[str]] = field(default_factory=dict)
+
+
+def _entity_id(name: str) -> int | None:
+    """The id in "#<id>" — how a command names one entity exactly."""
+    m = re.fullmatch(r"#(\d{1,18})", name.strip())
+    return int(m[1]) if m else None
+
+
+def _tag_name(row: sqlite3.Row) -> str:
+    """An entity's name inside a tag transcript, whose grammar owns , and =."""
+    return " ".join(re.sub("[,=]", " ", row["canonical_name"]).split()) or f"#{row['id']}"
 
 
 def _attendee_key(attendee: dict) -> str:
@@ -896,6 +911,46 @@ class Engine:
             (self.tenant_id, dates[0], dates[-1])).fetchall()
         return {(r["entity_id"], r["event_date"], r["text"].casefold())
                 for r in [*rows, *self._series_facts()]}
+
+    def plan_circle(self, members: list[str], member_ids: list[int],
+                    circle: str | None, circle_id: int | None) -> "ImportPlan":
+        """People put in a circle, as the note that says it (`tag_transcript`).
+        A typed name resolves, and asks, like any note's; an id — `member_ids`,
+        `circle_id`, or "#<id>" where a name goes — is who was tapped, bound
+        already: two people of one name are two members, and nobody is asked
+        about. ValueError for what cannot be in a circle, LookupError for an
+        id that is not this tenant's."""
+        if (circle is None) == (circle_id is None):
+            raise ValueError("tag: one circle, by name or by id")
+        typed = [_entity_id(m) or m for m in members]
+        said, shown, bindings = [], [], {}
+        for who in dict.fromkeys([*typed, *member_ids]):
+            if isinstance(who, str):
+                name = mention = " ".join(who.split())
+            else:
+                row = self.entity(who)
+                if row is None:
+                    raise LookupError(f"unknown entity: #{who}")
+                if row["kind"] not in MEMBER_KINDS:
+                    raise ValueError(f"{row['canonical_name']} is not a person — "
+                                     "a circle is of people")
+                name, mention = _tag_name(row), "me"
+                if who != self.self_id:
+                    mention = f"#{who}"
+                    bindings[mention] = who
+            shown.append(name)
+            said.append(mention)
+        group = " ".join((circle or "").split())
+        circle_id = circle_id or _entity_id(group)
+        named = group
+        if circle_id is not None:
+            if self._kind_of(circle_id) != "group":
+                raise LookupError(f"unknown circle: #{circle_id}")
+            group, named = f"#{circle_id}", _tag_name(self.entity(circle_id))
+            bindings[group] = circle_id
+        return ImportPlan(tag_transcript(shown, named),
+                          tag_extraction(said, group, known=bindings),
+                          bindings, len(said), {})
 
     def plan_history(self, entity_id: int, channel: str, days,
                      source: str, now: float | None = None) -> "ImportPlan":
@@ -3503,8 +3558,7 @@ class Engine:
             raise ValueError(f"{alias!r} is reserved for the note-taker")
         if is_self_mention(name):
             ids = [self.self_id]
-        elif name.startswith("#") and name[1:].isdigit():
-            pid = int(name[1:])
+        elif (pid := _entity_id(name)) is not None:
             ids = [pid] if (self._owns_entity(pid) and pid != self.self_id) else []
         else:
             ids = []
@@ -4817,16 +4871,26 @@ class Engine:
                 return set()
         return found or set()
 
-    def circle_members(self, circle_id: int) -> set[int]:
-        """Who is in a circle: the active member_of edges INTO the group (one
-        seek on edge_target). LookupError unless it is one of this tenant's
-        groups."""
+    def circle_members(self, circle_id: int) -> dict[int, int]:
+        """{who is in a circle: the edge that says so}: the active member_of
+        edges INTO the group (one seek on edge_target). LookupError unless it
+        is one of this tenant's groups."""
         if self._kind_of(circle_id) != "group":
             raise LookupError(f"unknown circle: #{circle_id}")
-        return {r[0] for r in self.con.execute(
-            "SELECT entity_a FROM edge WHERE tenant_id=? AND entity_b=? "
+        return dict(tuple(r) for r in self.con.execute(
+            "SELECT entity_a, rowid FROM edge WHERE tenant_id=? AND entity_b=? "
             "AND relation='member_of' AND status='active'",
-            (self.tenant_id, circle_id))}
+            (self.tenant_id, circle_id)))
+
+    def circles_of(self, entity_id: int) -> list[dict]:
+        """The circles someone is in, by name: `circle_members` read from the
+        other end (one seek per edge end, `+` keeping edge_tenant out)."""
+        return [dict(r) for r in self.con.execute(
+            "SELECT g.id AS entity_id, g.canonical_name AS name, e.rowid AS edge_id "
+            "FROM edge e JOIN entity g ON g.id=e.entity_b "
+            "WHERE e.entity_a=? AND +e.tenant_id=? AND e.relation='member_of' "
+            "AND e.status='active' AND g.kind='group' AND g.status='active' "
+            "ORDER BY g.canonical_name, g.id", (entity_id, self.tenant_id))]
 
     def _recent_touches(self, lo: str, hi: str) -> dict[int, str]:
         """{entity: latest touch day} over touches dated lo..hi."""
@@ -4860,10 +4924,12 @@ class Engine:
                       view: str = "name", limit: int = 50, offset: int = 0,
                       today: _dt.date | None = None,
                       kind: str | None = None) -> dict:
-        """One page of the People list (never SELF): `{entities, total}`.
+        """One page of the People list: `{entities, total}`. Never SELF but
+        in a circle it is in.
 
         `q` narrows by name prefix (`search_entities`), `circle` to a group's
-        members (`circle_members`), `kind` to one entity kind (`entity_kind`,
+        members (`circle_members`, each row with its `edge_id` — what takes
+        them out again), `kind` to one entity kind (`entity_kind`,
         migration 12 — "every thing I told you about" is this read); `view` orders — `name` (people first, then
         by name, ending in id: names are not unique and pages must not
         reshuffle mid-walk), `recent` (only people touched in the last
@@ -4883,9 +4949,10 @@ class Engine:
         keep: set[int] | None = None
         if q is not None:
             keep = self.search_entities(q)
+        edges: dict[int, int] = {}
         if circle is not None:
-            members = self.circle_members(circle)
-            keep = members if keep is None else keep & members
+            edges = self.circle_members(circle)
+            keep = set(edges) if keep is None else keep & set(edges)
         extra: dict[int, dict] = {}
         shelf = view == "archived"
         if view in ("name", "archived") and keep is None:
@@ -4917,7 +4984,8 @@ class Engine:
                 order = {i: k for i, k in order.items() if i in keep}
             wanted = (("archived",) if shelf else ("active",) if q is None
                       else ("active", "archived"))
-            rows = [r for r in self._people(order).values() if r["kind"] != "self"
+            rows = [r for r in self._people(order).values()
+                    if (r["kind"] != "self" or r["id"] in edges)
                     and (kind is None or r["kind"] == kind)
                     and r["status"] in wanted]
             rows.sort(key=lambda r: (*order[r["id"]], r["kind"] != "person",
@@ -4938,6 +5006,7 @@ class Engine:
                         "facts": facts, "open_loops": loops,
                         "hint": self.describe_entity(r["id"])["hint"],
                         "last_touch": touches.get(r["id"]),
+                        **({"edge_id": edges[r["id"]]} if edges else {}),
                         **extra.get(r["id"], {})})
         return {"entities": out, "total": total}
 
@@ -4965,6 +5034,7 @@ class Engine:
             "rhythm": None if rhythm is None else {
                 "every_days": rhythm[0], "phrase": cadence_phrase(rhythm[0]),
                 "circle": rhythm[2]},
+            "circles": self.circles_of(entity_id),
             "last_touch": self.last_touch([entity_id]).get(entity_id),
             "briefing": [f["id"] for _, f in self.briefing_by_id(entity_id, top=3)],
             "contacts": [dict(r) for r in self.con.execute(
