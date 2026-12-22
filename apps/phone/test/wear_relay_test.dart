@@ -262,5 +262,11 @@ void main() {
       expect((await ask(r))['message'], isNot(contains('older than the watch')), reason: r);
     }
   });
-}
 
+  test('a shrunk build keeps what the watch finds this phone by', () {
+    // Nothing in the app refers to it, so the shrinker takes it for unused.
+    String res(String path) => File('android/app/src/main/res/$path').readAsStringSync();
+    expect(res('raw/keep.xml'), contains('tools:keep="@array/android_wear_capabilities"'));
+    expect(res('values/wear.xml'), contains('<item>relationos_phone</item>'));
+  });
+}

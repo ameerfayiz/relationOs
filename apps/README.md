@@ -31,16 +31,22 @@ flutter run \
 
 | Define | |
 |---|---|
-| `RELATION_SERVER` | Required, and https, in a release build. A **debug** build without it asks for the server on its first screen and has no sign-in (below). |
+| `RELATION_SERVER` | Required, and https, in a release build. A **test** build (debug or profile) without it asks for the server on its first screen and has no sign-in (below). |
 | `GOOGLE_SERVER_CLIENT_ID` | The OAuth **web** client id your server lists in `auth.oidc_clients.google` (the ID token is minted for it). |
 | `TELEGRAM_BOT` | Your bot's username: the You tab's "Link Telegram" opens `t.me/<bot>?start=link_<code>`. |
-| `RELATION_DEV_USER` | Debug builds only: skip sign-in and send `X-User-Id` (works only against a loopback server with `allow_unauthenticated`). |
+| `RELATION_DEV_USER` | Test builds only: skip sign-in and send `X-User-Id` (works only against a loopback server with `allow_unauthenticated`). |
 
-**Debug build against your laptop** (no sign-in, no Google setup):
+**Test build against your laptop** (no sign-in, no Google setup, no defines):
 
 ```bash
-flutter build apk --debug          # no defines
+flutter build apk --profile --target-platform android-arm64   # ~25 MB: install this one
+(cd ../wear && ./gradlew :app:assembleRelease)                # ~3 MB: the watch app beside it
 ```
+
+`--profile` is the same app compiled and shrunk; a `--debug` APK is ~200 MB
+because it carries three processors' engines and the uncompiled code. Shrinking
+drops whatever nothing in the app refers to, so a resource only Android or Play
+services looks up by name needs a `tools:keep` (see `res/raw/keep.xml`).
 
 On the laptop, in `config.yaml`: `server.host: 0.0.0.0` and a
 `server.internal_token` (`relation-os init-config` writes one), then

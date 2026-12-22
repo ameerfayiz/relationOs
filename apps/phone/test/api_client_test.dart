@@ -104,6 +104,17 @@ void main() {
           isA<Refused>().having((r) => r.notFound, 'notFound', isTrue));
     });
 
+    test('a route the server does not have yet says to update the server', () async {
+      for (final (status, words) in [(404, 'Not Found'), (405, 'Method Not Allowed')]) {
+        final e = await failure(http.Response('{"detail":"$words"}', status));
+        expect(e, isA<Refused>().having((r) => r.message, 'message',
+            startsWith('Your server is older than this app')));
+      }
+      // the server's own refusals keep their own words
+      expect(await failure(http.Response('{"detail":"unknown fact: 9"}', 404)),
+          isA<Refused>().having((r) => r.message, 'message', 'unknown fact: 9'));
+    });
+
     test('a garbled 200 is refused, never a crash', () async {
       expect(await failure(http.Response('<html>proxy</html>', 200)), isA<Refused>());
     });

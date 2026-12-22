@@ -20,6 +20,8 @@ android {
 
     buildTypes {
         release {
+            // The debug key for now, like the phone's: the two must share one.
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

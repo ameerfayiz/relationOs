@@ -266,6 +266,18 @@ def test_the_phone_confirms_a_wipe_in_the_servers_own_words():
     assert f"clearConfirm = '{CLEAR_CONFIRM}'" in api.read_text()
 
 
+def test_the_phone_knows_the_servers_words_for_a_route_it_does_not_have(tmp_path):
+    """A phone newer than its server says "update your server"; no route of ours
+    may answer with those same words about something else."""
+    client = TestClient(create_app(Config(db_path=str(tmp_path / "r.db"), server=ServerConfig())))
+    source = (FIXTURES.parent.parent / "lib" / "core" / "api" / "api_client.dart").read_text()
+    words = set(source.split("noRoute = {")[1].split("}")[0].split("'")[1::2])
+    assert words == {client.get("/v1/no-such-route").json()["detail"],
+                     client.delete("/v1/recap").json()["detail"]}
+    ours = (pathlib.Path(cfg_mod.__file__).parent / "server.py").read_text()
+    assert not any(f'"{w}"' in ours for w in words)
+
+
 def _placeholders(value):
     """A committed fixture carries no token-shaped string: a secret scanner
     cannot tell a dead test token from a live one, and nobody should have to."""

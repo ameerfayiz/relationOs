@@ -34,6 +34,14 @@ android {
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
         }
+        // The build to install on your own phone: compiled and shrunk like a
+        // release, still asking for the server on its first screen.
+        named("profile") {
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(*getByName("release").proguardFiles.toTypedArray())
+        }
     }
 }
 

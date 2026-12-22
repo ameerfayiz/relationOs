@@ -25,7 +25,7 @@ class ApiClient {
   }) : this.following(() => server,
             credential: credential, client: client, timeout: timeout);
 
-  /// A client whose server is asked for at each request: the debug build's,
+  /// A client whose server is asked for at each request: a test build's,
   /// which the user can change while the app runs.
   ApiClient.following(
     this._server, {
@@ -157,10 +157,15 @@ class ApiClient {
     };
   }
 
+  /// The web framework's own words for a path or method it has no route for;
+  /// the server's routes always name what was not found.
+  static const noRoute = {'Not Found', 'Method Not Allowed'};
+
   /// FastAPI's `{"detail": "..."}`, or its validation list's first message.
   static String? _detail(Object? body) {
     if (body is! Map<String, Object?>) return null;
     final d = body['detail'];
+    if (noRoute.contains(d)) return 'Your server is older than this app. Update it, then try again.';
     if (d is String) return d;
     if (d is List<Object?> && d.isNotEmpty) {
       final first = d.first;
