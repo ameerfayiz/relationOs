@@ -1,6 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- The server (/v1) and Google sign-in. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Notifications (PushLink, PushJob): showing them, waking at a
+         reminder's minute, and still doing so after the phone restarts. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- The app lock (DeviceLock). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
     <!-- allowBackup off: the session's refresh token must never leave the
          device in a cloud backup (a copy is what ends a session). -->
     <application
@@ -44,6 +51,11 @@
                     android:path="/relationos/v1/request"/>
             </intent-filter>
         </service>
+        <receiver android:name=".PushReceiver" android:exported="false"/>
+        <service
+            android:name=".PushJob"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false"/>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data

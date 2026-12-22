@@ -1,17 +1,10 @@
 package app.relationos.phone
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.plugin.common.MethodCall
-import io.flutter.plugin.common.MethodChannel
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The phone end of the watch protocol (`apps/protocol`), in the one place
@@ -30,27 +23,16 @@ object WearLink {
     const val TODAY = "/relationos/v1/today"
     private const val TAG = "WearLink"
 
-    private val main = Handler(Looper.getMainLooper())
-    private val channel = AtomicReference<MethodChannel?>()
-    private val ready = CountDownLatch(1)
+    private val dart = DartPort(CHANNEL)
 
     fun attach(context: Context, engine: FlutterEngine) {
         val app = context.applicationContext
-        val ch = MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL)
-        ch.setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
-            when (call.method) {
-                "ready" -> {
-                    ready.countDown()
-                    result.success(null)
-                }
-                "publishToday" -> {
-                    publish(app, call.arguments as String)
-                    result.success(null)
-                }
-                else -> result.notImplemented()
-            }
+        dart.attach(engine) { call, result ->
+            if (call.method != "publishToday") return@attach false
+            publish(app, call.arguments as String)
+            result.success(null)
+            true
         }
-        channel.set(ch)
     }
 
     private fun publish(context: Context, json: String) {
@@ -66,27 +48,6 @@ object WearLink {
      * thread only — this blocks). Null when Dart is not up or did not answer
      * in time; the caller answers the watch itself then.
      */
-    fun handle(request: String, timeoutSeconds: Long): String? {
-        if (!ready.await(timeoutSeconds, TimeUnit.SECONDS)) return null
-        val ch = channel.get() ?: return null
-        val answer = AtomicReference<String?>()
-        val done = CountDownLatch(1)
-        main.post {
-            ch.invokeMethod("handle", request, object : MethodChannel.Result {
-                override fun success(result: Any?) {
-                    answer.set(result as? String)
-                    done.countDown()
-                }
-
-                override fun error(code: String, message: String?, details: Any?) {
-                    Log.w(TAG, "relay failed: $code $message")
-                    done.countDown()
-                }
-
-                override fun notImplemented() = done.countDown()
-            })
-        }
-        done.await(timeoutSeconds, TimeUnit.SECONDS)
-        return answer.get()
-    }
+    fun handle(request: String, timeoutSeconds: Long): String? =
+        dart.ask("handle", request, timeoutSeconds) as? String
 }

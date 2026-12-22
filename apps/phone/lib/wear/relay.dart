@@ -15,6 +15,7 @@ typedef Reply = Json Function(
   List<Json> offers,
   Json? question,
   String? answer,
+  List<Json> entries,
 });
 
 /// The phone's half of the watch protocol (`apps/protocol`): a request from
@@ -40,6 +41,7 @@ class WearRelay {
       List<Json> offers = const [],
       Json? question,
       String? answer,
+      List<Json> entries = const [],
     }) => {
       'id': id,
       'status': status,
@@ -48,6 +50,7 @@ class WearRelay {
       'offers': offers,
       'question': question,
       'answer': answer,
+      'entries': entries,
     };
     try {
       switch (request['op']) {
@@ -103,6 +106,8 @@ class WearRelay {
           return reply('done', message: 'Not this week');
         case 'show':
           return await _show(request['what'] as String? ?? '', reply);
+        case 'card':
+          return await _card(_int(request, 'entity_id'), reply);
         case 'refresh':
           return reply('done');
         default:
@@ -154,7 +159,7 @@ class WearRelay {
       final first = i.briefing.firstOrNull;
       return {
         'kind': kind,
-        'entity_id': i.entityId,
+        'entity_id': i.entity == 'me' ? null : i.entityId,
         'entity': i.entity,
         'lead': i.lead,
         'lines': [for (final f in i.briefing) f.text],
@@ -224,9 +229,49 @@ class WearRelay {
               if (r.openToday) offer(r.factId, r.text),
           ],
         );
+      case 'people':
+        // Whoever you talked to lately is who the wrist is asked about.
+        final recent = await api.entities(kind: 'person', view: 'recent', limit: _rows);
+        final page = recent.entities.isNotEmpty ? recent
+            : await api.entities(kind: 'person', limit: _rows);
+        return reply('done', message: page.entities.isEmpty ? 'No one yet' : 'People',
+            entries: _entries(page));
+      case 'things':
+        final page = await api.entities(kind: 'thing', limit: _rows);
+        return reply('done', message: page.entities.isEmpty ? 'No things yet' : 'Things',
+            entries: _entries(page));
       default:
         return reply('refused', message: 'This phone app is older than the watch app.');
     }
+  }
+
+  static List<Json> _entries(EntityPage page) =>
+      [for (final e in page.entities) {'entity_id': e.id, 'text': e.name}];
+
+  /// Someone's page, cut to the wrist: what the phone's person screen opens with.
+  Future<Json> _card(int entityId, Reply reply) async {
+    final card = await api.card(entityId);
+    // A thing is its ties: who recommended it, whose it is, where it lies.
+    final ties = card.kind == 'thing' ? (await api.graph(entityId)).edges : const <GraphEdge>[];
+    final touch = card.lastTouch;
+    // The briefing first; a thing has none, so its newest facts stand in.
+    final facts = card.briefing.isNotEmpty ? card.briefingFacts : card.facts.take(3);
+    String line(CardFact f) => [f.text, ?f.label].join(' · ');
+    return reply(
+      'done',
+      message: card.name,
+      lines: [
+        for (final e in ties.take(_rows)) '${e.aName} ${e.relationWords} ${e.bName}',
+        for (final f in facts) if (!f.isLoop) line(f),
+        if (touch != null) 'last ${touch.channel} ${touch.ago}',
+        if (card.rhythm case final r?) 'in touch ${r.phrase}',
+        for (final c in card.contacts) '${c.channel} ${c.value}',
+      ],
+      offers: [
+        for (final f in card.facts.where((f) => f.isLoop).take(_rows))
+          {'fact_id': f.factId, 'text': line(f)},
+      ],
+    );
   }
 
   static int _int(Json j, String k) => (j[k] as num).toInt();

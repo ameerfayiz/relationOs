@@ -7,7 +7,7 @@ import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 
-/// The debug build's first screen, in place of sign-in: which server on the
+/// The test build's first screen, in place of sign-in: which server on the
 /// local network to use, and as whom.
 class ServerScreen extends StatefulWidget {
   const ServerScreen({super.key, required this.dev});
@@ -78,7 +78,7 @@ class _ServerScreenState extends State<ServerScreen> {
               const SizedBox(height: 16),
               const Text('Where do I live?', style: Txt.title, textAlign: TextAlign.center),
               const SizedBox(height: 8),
-              const Text('Debug build: connect to the relationOs server on your network.',
+              const Text('Test build: connect to the relationOs server on your network.',
                   style: Txt.body, textAlign: TextAlign.center),
               const SizedBox(height: 24),
               TextField(

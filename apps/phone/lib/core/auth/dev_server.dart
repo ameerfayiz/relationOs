@@ -5,7 +5,7 @@ import '../api/credential.dart';
 import '../api/errors.dart';
 import 'secret_store.dart';
 
-/// Where a debug build connects and whose memories it opens.
+/// Where a test build connects and whose memories it opens.
 final class DevConnection {
   const DevConnection({required this.server, required this.userId, this.token = ''});
 
@@ -41,7 +41,7 @@ final class DevConnection {
   Credential get credential => DevCredential(userId, token: token);
 }
 
-/// The debug build's stand-in for signing in: the server typed on the first
+/// A test build's stand-in for signing in: the server typed on the first
 /// screen, remembered between launches. A release build never constructs it
 /// (see `AppConfig`).
 final class DevServer implements Credential {

@@ -31,16 +31,22 @@ flutter run \
 
 | Define | |
 |---|---|
-| `RELATION_SERVER` | Required, and https, in a release build. A **debug** build without it asks for the server on its first screen and has no sign-in (below). |
+| `RELATION_SERVER` | Required, and https, in a release build. A **test** build (debug or profile) without it asks for the server on its first screen and has no sign-in (below). |
 | `GOOGLE_SERVER_CLIENT_ID` | The OAuth **web** client id your server lists in `auth.oidc_clients.google` (the ID token is minted for it). |
 | `TELEGRAM_BOT` | Your bot's username: the You tab's "Link Telegram" opens `t.me/<bot>?start=link_<code>`. |
-| `RELATION_DEV_USER` | Debug builds only: skip sign-in and send `X-User-Id` (works only against a loopback server with `allow_unauthenticated`). |
+| `RELATION_DEV_USER` | Test builds only: skip sign-in and send `X-User-Id` (works only against a loopback server with `allow_unauthenticated`). |
 
-**Debug build against your laptop** (no sign-in, no Google setup):
+**Test build against your laptop** (no sign-in, no Google setup, no defines):
 
 ```bash
-flutter build apk --debug          # no defines
+flutter build apk --profile --target-platform android-arm64   # ~25 MB: install this one
+(cd ../wear && ./gradlew :app:assembleRelease)                # ~3 MB: the watch app beside it
 ```
+
+`--profile` is the same app compiled and shrunk; a `--debug` APK is ~200 MB
+because it carries three processors' engines and the uncompiled code. Shrinking
+drops whatever nothing in the app refers to, so a resource only Android or Play
+services looks up by name needs a `tools:keep` (see `res/raw/keep.xml`).
 
 On the laptop, in `config.yaml`: `server.host: 0.0.0.0` and a
 `server.internal_token` (`relation-os init-config` writes one), then
@@ -65,6 +71,12 @@ How it is put together (`lib/`):
   its `Idempotency-Key` FIRST, then sent in order; offline, it waits and goes
   out by itself; a lost reply is resent under the same key and the server
   saves it once.
+- `push/` — lock-screen notifications: the phone claims what is due, shows it,
+  acknowledges it and sleeps on one alarm until the time the server named. No
+  Google push service is involved. With the phone off or offline for three
+  minutes, the Telegram bot sends it instead. A button on a notification is the
+  same request the watch sends.
+- `core/lock` — the app lock: your phone's own fingerprint or PIN.
 - `features/*` — one folder per screen; every read is a `Loader`, every
   one-tap write `act()`, and a write bumps `Changes` so open screens reload.
 - `wear/` — `WearRelay` (a watch request → the same API calls the screens
@@ -108,5 +120,4 @@ signed with the same key — the Data Layer connects nothing else.
 
 ## Not built
 
-Push delivery to devices (FCM — invariant 5 must name it first), a complication,
-iOS, a standalone (LTE) watch.
+A complication, iOS, a standalone (LTE) watch, release signing.

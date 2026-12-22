@@ -111,7 +111,17 @@ enum class Shelf {
     @SerialName("todos") TODOS,
     @SerialName("week") WEEK,
     @SerialName("routines") ROUTINES,
+    @SerialName("people") PEOPLE,
+    @SerialName("things") THINGS,
 }
+
+/** One person's or thing's page: "brief me". */
+@Serializable
+@SerialName("card")
+data class Card(
+    override val id: String,
+    @SerialName("entity_id") val entityId: Long,
+) : Request
 
 /** The phone's answer to one request (same `id`). */
 @Serializable
@@ -123,6 +133,7 @@ data class Reply(
     val offers: List<Offer> = emptyList(),
     val question: Question? = null,
     val answer: String? = null,
+    val entries: List<Entry> = emptyList(),
 )
 
 @Serializable
@@ -144,6 +155,10 @@ enum class Status {
 /** A to-do the saved note may have finished: offered, never closed by itself. */
 @Serializable
 data class Offer(@SerialName("fact_id") val factId: Long, val text: String)
+
+/** Someone or something with a page to open ([Card]). */
+@Serializable
+data class Entry(@SerialName("entity_id") val entityId: Long, val text: String)
 
 /** "Which Arjun did you mean?" */
 @Serializable

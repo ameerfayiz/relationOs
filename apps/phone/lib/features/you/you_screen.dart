@@ -8,6 +8,7 @@ import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../people/person_screen.dart';
 import '../people/why_screen.dart';
+import 'recap_screen.dart';
 import 'settings_screen.dart';
 
 /// You: the note-taker as the graph knows them (`GET /facts?person=me` —
@@ -68,6 +69,18 @@ class _You extends StatelessWidget {
           Pill('Settings', icon: Icons.settings_rounded, onPressed: () => Navigator.of(context)
               .push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()))),
         ]),
+        const SizedBox(height: 14),
+        Bubble(
+          tone: Palette.yellow,
+          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => const RecapScreen())),
+          child: const Row(children: [
+            Icon(Icons.auto_awesome_rounded),
+            SizedBox(width: 10),
+            Expanded(child: Text("Pip's week", style: Txt.strong)),
+            Icon(Icons.chevron_right_rounded),
+          ]),
+        ),
         if (summary != null && summary.sentences.isNotEmpty) ...[
           const SectionLabel('What I have learned'),
           Bubble(tone: Palette.purple, child: Text(summary.sentences.join(' '), style: Txt.body)),

@@ -4,10 +4,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../features/chat/chat_screen.dart';
 import '../features/people/people_screen.dart';
+import '../features/people/person_screen.dart';
 import '../features/talk/composer.dart';
 import '../features/talk/conversation.dart';
 import '../features/today/today_screen.dart';
 import '../features/you/you_screen.dart';
+import '../push/pushes.dart';
 import '../ui/theme.dart';
 import 'services.dart';
 
@@ -25,6 +27,7 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> with WidgetsBindingObserver {
   int _tab = 0;
   Composer? _composer;
+  Pushes? _pushes;
 
   static const _chat = 2;
   final _conversation = GlobalKey<ConversationState>();
@@ -40,15 +43,23 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final composer = Services.of(context).composer;
-    if (identical(composer, _composer)) return;
-    _composer?.removeListener(_compose);
-    _composer = composer..addListener(_compose);
+    final Services(:composer, :pushes) = Services.of(context);
+    if (!identical(composer, _composer)) {
+      _composer?.removeListener(_compose);
+      _composer = composer..addListener(_compose);
+    }
+    if (!identical(pushes, _pushes)) {
+      _pushes?.removeListener(_openPush);
+      _pushes = pushes..addListener(_openPush);
+      // Opened by the notification itself: it is waiting already.
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openPush());
+    }
   }
 
   @override
   void dispose() {
     _composer?.removeListener(_compose);
+    _pushes?.removeListener(_openPush);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -58,6 +69,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (state != AppLifecycleState.resumed) return;
     final services = Services.of(context);
     unawaited(services.outbox.drain());
+    unawaited(services.pushes.refreshRights());
     services.changes.bump();
   }
 
@@ -68,6 +80,19 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     Navigator.of(context).popUntil((route) => route.isFirst);
     setState(() => _tab = _chat);
     _conversation.currentState!.compose(words);
+  }
+
+  /// A notification opened the app: the person it was about, or Today.
+  void _openPush() {
+    if (!mounted) return;
+    final note = _pushes?.takeOpened();
+    if (note == null) return;
+    final navigator = Navigator.of(context)..popUntil((route) => route.isFirst);
+    setState(() => _tab = 0);
+    if ((note.entityId, note.entity) case (final id?, final name?)) {
+      unawaited(navigator.push(MaterialPageRoute<void>(
+          builder: (_) => PersonScreen(id, name))));
+    }
   }
 
   void _talk() {

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="push_timed">Reminders and meetings</string>
+    <string name="push_nudges">Nudges and what is coming up</string>
+    <string name="push_hidden">Pip has something for you</string>
+    <string name="lock_title">Open relationOs</string>
+</resources>

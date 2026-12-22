@@ -138,7 +138,8 @@ def test_v1_tenants_keep_their_ids_and_gain_the_identity_they_were_addressed_by(
     # adds only the rewrite generation, v16 the next push moment), and still
     # a real parent.
     assert [r["name"] for r in con.execute("PRAGMA table_info(tenant)")] == [
-        "id", "created_at", "tz", "generation", "push_at"]
+        "id", "created_at", "tz", "generation", "push_at",
+        "push_app"]
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("INSERT INTO note(tenant_id, raw_transcript, created_at) "

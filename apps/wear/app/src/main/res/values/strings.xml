@@ -38,6 +38,9 @@
     <string name="todos">To-dos</string>
     <string name="week">This week</string>
     <string name="routines">Routines</string>
+    <string name="people">People</string>
+    <string name="things">Things</string>
+    <string name="brief_me">Brief me</string>
     <string name="tap_when_done">Tap what is done</string>
     <string name="ok">OK</string>
 

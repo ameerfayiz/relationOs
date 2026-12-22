@@ -145,11 +145,13 @@ private fun labelOf(shelf: Shelf) = when (shelf) {
     Shelf.TODOS -> R.string.todos
     Shelf.WEEK -> R.string.week
     Shelf.ROUTINES -> R.string.routines
+    Shelf.PEOPLE -> R.string.people
+    Shelf.THINGS -> R.string.things
 }
 
 /** One thing on today, with the buttons its kind has (the phone's Today chips). */
 @Composable
-fun ItemScreen(item: Item, onAct: (Make) -> Unit) {
+fun ItemScreen(item: Item, onAct: (Make) -> Unit, onBrief: (Long) -> Unit) {
     val actions: List<Pair<String, Make>> = buildList {
         val fact = item.factId
         val entity = item.entityId
@@ -176,6 +178,15 @@ fun ItemScreen(item: Item, onAct: (Make) -> Unit) {
         actions.drop(1).forEach { (label, make) ->
             item {
                 OutlinedButton(onClick = { onAct(make) }, modifier = Modifier.fillMaxWidth(), label = { Text(label) })
+            }
+        }
+        item.entityId?.let { entity ->
+            item {
+                FilledTonalButton(
+                    onClick = { onBrief(entity) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.brief_me)) },
+                )
             }
         }
     }
@@ -231,7 +242,13 @@ private fun TransformingLazyColumnScope.whichItems(question: Question, onAct: (M
 
 /** What the phone said back: the receipt, an answer, or a question. */
 @Composable
-fun ResultScreen(outcome: Outcome?, shown: Shelf?, onAct: (Make) -> Unit, onClose: () -> Unit) {
+fun ResultScreen(
+    outcome: Outcome?,
+    reading: Boolean,
+    onAct: (Make) -> Unit,
+    onBrief: (Long) -> Unit,
+    onClose: () -> Unit,
+) {
     val reply = (outcome as? Outcome.Answered)?.reply
     if (reply == null) {
         Column(
@@ -258,15 +275,24 @@ fun ResultScreen(outcome: Outcome?, shown: Shelf?, onAct: (Make) -> Unit, onClos
             }
         }
         reply.lines.forEach { line -> item { Centered("· $line", MaterialTheme.typography.labelSmall) } }
+        reply.entries.forEach { entry ->
+            item {
+                FilledTonalButton(
+                    onClick = { onBrief(entry.entityId) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(entry.text, maxLines = 2) },
+                )
+            }
+        }
         if (reply.offers.isNotEmpty()) {
-            item { ListHeader { Text(stringResource(if (shown == null) R.string.finish_this else R.string.tap_when_done)) } }
+            item { ListHeader { Text(stringResource(if (reading) R.string.tap_when_done else R.string.finish_this)) } }
             reply.offers.forEach { offer ->
                 item {
                     FilledTonalButton(
                         onClick = { onAct { id -> Done(id, offer.factId) } },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text(if (shown == null) stringResource(R.string.yes_done) else offer.text, maxLines = 2) },
-                        secondaryLabel = if (shown == null) ({ Text(offer.text, maxLines = 2) }) else null,
+                        label = { Text(if (reading) offer.text else stringResource(R.string.yes_done), maxLines = 2) },
+                        secondaryLabel = if (reading) null else ({ Text(offer.text, maxLines = 2) }),
                     )
                 }
             }

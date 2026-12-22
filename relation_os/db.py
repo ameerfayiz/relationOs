@@ -27,6 +27,12 @@ FACT_STATUSES = ("active", "resolved", "stale")
 EDGE_STATUSES = ("active", "stale")
 # Gifts and contacts retire like edges (migration 5): believed, or not any more.
 GIFT_STATUSES = CONTACT_STATUSES = ALIAS_STATUSES = EDGE_STATUSES
+# Why an import asked whether two people are one, strongest sign first, and
+# where the question stands (same_person, migration 19; a "yes" is a merge).
+SAME_PERSON_REASONS = ("identifier", "name")
+SAME_PERSON_STATUSES = ("open", "different")
+# How long another client leaves a push to the app that takes them (push_app).
+APP_HANDOFF_S = 180
 
 # Reserved for the first tenant seeded in a fresh DB so existing tests and
 # slice formats that historically assumed SELF_ID==0 keep working for the
@@ -871,6 +877,50 @@ def _v17_retire_names(con: sqlite3.Connection) -> None:
                 "source_note_id) WHERE source_note_id IS NOT NULL")
 
 
+def _v18_push_app(con: sqlite3.Connection) -> None:
+    """`tenant.push_app` = an app on this user's phone takes their pushes: it
+    wakes itself at `push_at` and claims. The roster then offers the tenant to
+    another client (the bot) only once a moment has passed by APP_HANDOFF_S
+    with nobody claiming — so one push arrives once, on the phone, and a phone
+    that is off, asleep or gone delays it by minutes instead of losing it."""
+    con.execute("ALTER TABLE tenant ADD COLUMN push_app INTEGER NOT NULL DEFAULT 0")
+
+
+def _v19_same_person(con: sqlite3.Connection) -> None:
+    """"Are these two the same person?" — what an import could not decide
+    (invariant 3), kept until the user says. One row per pair, the older
+    entity first (`entity_a < entity_b`: a merge folds b into a); `reason` =
+    why it was asked; `different` stays, so the pair is never asked again. A
+    merge deletes entity rows, so its answer needs no status: the row goes
+    with the entity."""
+    con.execute("""CREATE TABLE same_person(
+      id INTEGER PRIMARY KEY,
+      tenant_id INTEGER NOT NULL REFERENCES tenant(id),
+      entity_a INTEGER NOT NULL REFERENCES entity(id),
+      entity_b INTEGER NOT NULL REFERENCES entity(id),
+      reason TEXT NOT NULL,                          -- db.SAME_PERSON_REASONS
+      status TEXT NOT NULL DEFAULT 'open',           -- db.SAME_PERSON_STATUSES
+      created_at REAL NOT NULL,
+      CHECK(entity_a < entity_b),
+      UNIQUE(tenant_id, entity_a, entity_b)
+    )""")
+    con.execute("CREATE INDEX same_person_b ON same_person(tenant_id, entity_b)")
+    con.execute("CREATE INDEX same_person_open ON same_person(tenant_id, id) "
+                "WHERE status='open'")
+
+
+def _v20_recap_indexes(con: sqlite3.Connection) -> None:
+    """Notes and entities by when they were made: what a week's recap reads
+    (its facts through their notes, on fact_source_note). Partial, on a
+    condition every row meets: only a query that bounds `created_at` implies
+    it, so no tenant-only read is lured off its own index (as full indexes,
+    entity_created took over the rhythm read from entity_cadence)."""
+    con.execute("CREATE INDEX note_created ON note(tenant_id, created_at) "
+                "WHERE created_at IS NOT NULL")
+    con.execute("CREATE INDEX entity_created ON entity(tenant_id, created_at) "
+                "WHERE created_at IS NOT NULL")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -896,6 +946,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(15, "app sign-in sessions", _v15_auth_sessions),
     Migration(16, "push schedule: each tenant's next wake", _v16_push_schedule),
     Migration(17, "names retire like edges", _v17_retire_names),
+    Migration(18, "an app takes its user's pushes first", _v18_push_app),
+    Migration(19, "same-person questions an import leaves", _v19_same_person),
+    Migration(20, "recap: notes and entities by when", _v20_recap_indexes),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -1277,7 +1330,10 @@ def push_roster(con: sqlite3.Connection, provider: str,
     means (a chat id) is the client's business, not the store's. `due_by`
     keeps only the tenants whose next push moment (`tenant.push_at`) has
     come by then — a range seek on `tenant_push_at`, then one identity seek
-    each — so a push cycle reads the users with something to claim, not all."""
+    each — so a push cycle reads the users with something to claim, not all.
+    A tenant whose phone takes its pushes (`push_app`) is offered only once the
+    moment is APP_HANDOFF_S old and still unclaimed — or unknown (0: a write
+    just moved it), when somebody must look to learn the next one."""
     Identity(provider, "-")                           # validates the name
     if due_by is None:
         return [r["subject"] for r in con.execute(
@@ -1288,7 +1344,8 @@ def push_roster(con: sqlite3.Connection, provider: str,
     return [r["subject"] for r in con.execute(
         "SELECT ti.subject FROM tenant t CROSS JOIN tenant_identity ti "
         "ON ti.tenant_id=t.id WHERE t.push_at<=? AND ti.provider=? "
-        "ORDER BY t.push_at, t.id", (due_by, provider))]
+        "AND (t.push_app=0 OR t.push_at=0 OR t.push_at<=?) "
+        "ORDER BY t.push_at, t.id", (due_by, provider, due_by - APP_HANDOFF_S))]
 
 
 def reset_push_schedule(con: sqlite3.Connection, fingerprint: str) -> int:
@@ -1308,6 +1365,18 @@ def reset_push_schedule(con: sqlite3.Connection, fingerprint: str) -> int:
 def set_push_at(con: sqlite3.Connection, tenant_id: int, at: float) -> None:
     """The tenant's next push moment (UTC epoch seconds); the caller commits."""
     con.execute("UPDATE tenant SET push_at=? WHERE id=?", (at, tenant_id))
+
+
+def push_at(con: sqlite3.Connection, tenant_id: int) -> float:
+    """When to look at the tenant's pushes next (0 = now). One key read."""
+    return con.execute("SELECT push_at FROM tenant WHERE id=?",
+                       (tenant_id,)).fetchone()[0]
+
+
+def set_push_app(con: sqlite3.Connection, tenant_id: int, on: bool) -> None:
+    """Whether an app on the user's phone takes their pushes; commits."""
+    con.execute("UPDATE tenant SET push_app=? WHERE id=?", (int(on), tenant_id))
+    con.commit()
 
 
 def tenant_generation(con: sqlite3.Connection, tenant_id: int) -> int | None:

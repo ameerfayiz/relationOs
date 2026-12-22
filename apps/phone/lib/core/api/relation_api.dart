@@ -32,6 +32,19 @@ class RelationApi {
   /// What is due now — a peek, never consuming a push.
   Future<DuePage> due() async => DuePage(await client.get('/due-briefings'));
 
+  /// Take what is due, to show it: each item is this phone's until
+  /// [acknowledge]d, or offered again when that never comes.
+  Future<DuePage> claim() async => DuePage(await client.post('/due-briefings/claim'));
+
+  Future<Json> acknowledge(List<int> ledgerIds) =>
+      client.post('/notifications/ack', body: {'ids': ledgerIds});
+
+  /// Whether this phone takes the pushes first (the bot then only backs it up).
+  Future<Json> takePushes(bool on) => client.put('/notifications/app', body: {'on': on});
+
+  /// The last seven days, counted.
+  Future<Recap> recap() async => Recap(await client.get('/recap'));
+
   /// [start] is one of the answer's own `prev`/`next` links, or null = today.
   Future<Agenda> agenda({String? start, int days = 7}) async =>
       Agenda(await client.get('/agenda', query: {'start': start, 'days': days}));
@@ -104,6 +117,14 @@ class RelationApi {
   /// "Not this week": no nudge about them for [days].
   Future<Json> quiet(int entityId, int days) =>
       client.post('/entities/$entityId/snooze', body: {'days': days});
+
+  /// Pairs an import could not decide, oldest first.
+  Future<SamePersonPage> samePerson({int limit = 20}) async =>
+      SamePersonPage(await client.get('/same-person', query: {'limit': limit}));
+
+  /// The same person (the two cards become one) or two people (never asked again).
+  Future<Json> answerSamePerson(int questionId, {required bool same}) =>
+      client.post('/same-person/$questionId', body: {'same': same});
 
   // ---- your data -----------------------------------------------------------
   /// Everything the server holds for you, as one JSON document.

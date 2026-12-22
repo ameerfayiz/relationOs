@@ -3,13 +3,16 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../app/services.dart';
+import '../../core/api/errors.dart';
 import '../../core/api/models.dart';
+import '../../core/api/relation_api.dart';
 import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import 'circle_screen.dart';
 import 'map_view.dart';
 import 'person_screen.dart';
+import 'same_person_screen.dart';
 
 /// Everyone, a page at a time (`GET /entities`): by name, the ones you
 /// talked to lately, or the ones past their rhythm; typing narrows by name.
@@ -107,6 +110,8 @@ class _PeopleScreenState extends State<PeopleScreen> {
       Expanded(
         child: _PagedPeople(
           key: ValueKey('$_kind|$_view|$_query'),
+          // Only on the plain list: a search or a view is about something else.
+          asks: _query.isEmpty && _kind == null && _view == 'name',
           load: (offset) => api.entities(
               q: _query.isEmpty ? null : _query, kind: _kind, view: _view, limit: _page, offset: offset),
           emptyTitle: _query.isNotEmpty ? 'Nobody called “$_query” yet'
@@ -120,7 +125,11 @@ class _PeopleScreenState extends State<PeopleScreen> {
 
 /// A list that fetches the next page when the user reaches the end.
 class _PagedPeople extends StatefulWidget {
-  const _PagedPeople({super.key, required this.load, required this.emptyTitle});
+  const _PagedPeople({super.key, required this.load, required this.emptyTitle,
+      required this.asks});
+
+  /// Also say when pairs wait to be told apart.
+  final bool asks;
 
   final Future<EntityPage> Function(int offset) load;
   final String emptyTitle;
@@ -132,10 +141,23 @@ class _PagedPeople extends StatefulWidget {
 class _PagedPeopleState extends State<_PagedPeople> {
   final List<EntityRow> _rows = [];
   int _total = 0;
+  int _pairs = 0;
   bool _loadingMore = false;
 
+  /// The banner is an extra: without its answer (a server older than this
+  /// app, a dropped connection) the list still shows.
+  static Future<int> _waitingPairs(RelationApi api) async {
+    try {
+      return (await api.samePerson(limit: 1)).total;
+    } on ApiException {
+      return 0;
+    }
+  }
+
   Future<EntityPage> _first() async {
+    final pairs = widget.asks ? _waitingPairs(Services.of(context).api) : null;
     final page = await widget.load(0);
+    _pairs = await pairs ?? 0;
     _rows
       ..clear()
       ..addAll(page.entities);
@@ -170,8 +192,13 @@ class _PagedPeopleState extends State<_PagedPeople> {
           return ListView.builder(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
-            itemCount: _rows.length + (_rows.length < _total ? 1 : 0),
-            itemBuilder: (context, i) {
+            itemCount: _rows.length + (_rows.length < _total ? 1 : 0) + (_pairs > 0 ? 1 : 0),
+            itemBuilder: (context, at) {
+              if (at == 0 && _pairs > 0) {
+                return Padding(padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: SamePersonBanner(_pairs));
+              }
+              final i = at - (_pairs > 0 ? 1 : 0);
               if (i == _rows.length) {
                 unawaited(_more());
                 return const Padding(

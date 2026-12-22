@@ -253,10 +253,17 @@ extension type const DueItem(Json raw) {
 
   /// A suggested first message, when the server phrases one.
   String? get opener => _strOr(raw, 'opener');
+
+  /// Only on a claimed item: what to acknowledge once it was shown.
+  List<int> get ledgerIds =>
+      [for (final i in (raw['ledger_ids'] as List<Object?>?) ?? const []) (i as num).toInt()];
 }
 
 extension type const DuePage(Json raw) {
   List<DueItem> get due => [for (final d in _list(raw, 'due')) DueItem(d)];
+
+  /// Only on a claim: seconds until something can next be due.
+  int? get nextIn => _intOr(raw, 'next_in');
 }
 
 // ---- calendar --------------------------------------------------------------
@@ -557,12 +564,67 @@ extension type const NotesPage(Json raw) {
   bool get more => _bool(raw, 'more');
 }
 
+// ---- the week behind -------------------------------------------------------
+
+extension type const RecapPerson(Json raw) {
+  int get entityId => _int(raw, 'entity_id');
+  String get name => _str(raw, 'name');
+
+  /// Only among the names learned: the other name.
+  String? get alias => _strOr(raw, 'alias');
+}
+
+/// `GET /recap`: the last days as the graph kept them, counted by the server.
+extension type const Recap(Json raw) {
+  String get label => _str(raw, 'label');
+  int get people => _int(raw, 'people');
+  int get facts => _int(raw, 'facts');
+  int get newFacts => _int(raw, 'new_facts');
+  int get newPeopleCount => _int(raw['new_people'] as Json, 'count');
+  List<RecapPerson> get newPeople =>
+      [for (final p in _list(raw['new_people'] as Json, 'people')) RecapPerson(p)];
+  List<RecapPerson> get names => [for (final n in _list(raw, 'names')) RecapPerson(n)];
+  int get asked => _int(raw, 'asked');
+  int get askedBefore => _int(raw, 'asked_before');
+  int get done => _int(raw, 'done');
+  int get missed => _int(raw, 'missed');
+  int get catchUps => _int(raw['catch_ups'] as Json, 'count');
+  int get caughtUpWith => _int(raw['catch_ups'] as Json, 'people');
+}
+
 // ---- imports ---------------------------------------------------------------
+
+/// One side of a "same person?" question.
+extension type const SameSide(Json raw) {
+  int get id => _int(raw, 'id');
+  String get name => _str(raw, 'name');
+  String? get hint => _strOr(raw, 'hint');
+  List<String> get contacts =>
+      [for (final c in (raw['contacts'] as List<Object?>?) ?? const []) c as String];
+}
+
+/// Two people an import could not tell apart — or could not join.
+extension type const SamePerson(Json raw) {
+  int get id => _int(raw, 'id');
+  SameSide get a => SameSide(raw['a'] as Json);
+  SameSide get b => SameSide(raw['b'] as Json);
+
+  /// They share a phone number or an email; otherwise only a name.
+  bool get shareContact => _str(raw, 'reason') == 'identifier';
+}
+
+extension type const SamePersonPage(Json raw) {
+  List<SamePerson> get questions => [for (final q in _list(raw, 'questions')) SamePerson(q)];
+  int get total => _int(raw, 'total');
+}
 
 /// What an import added. Only the keys its kind has are set.
 extension type const ImportResult(Json raw) {
   int get people => _count(raw, 'created');
   int get known => _count(raw, 'merged');
+
+  /// Pairs it could not decide (`GET /same-person` holds them).
+  int get unsure => _count(raw, 'needs_review');
   int? get events => _intOr(raw, 'events');
 
   /// A chat's: the days you talked that were not logged yet.

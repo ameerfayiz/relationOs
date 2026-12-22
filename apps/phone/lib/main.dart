@@ -17,11 +17,15 @@ import 'core/auth/id_token.dart';
 import 'core/auth/secret_store.dart';
 import 'core/auth/session.dart';
 import 'core/changes.dart';
+import 'core/lock/app_lock.dart';
+import 'core/lock/device_auth.dart';
 import 'core/outbox/outbox.dart';
 import 'core/outbox/send.dart';
 import 'features/talk/composer.dart';
 import 'features/talk/dictation.dart';
 import 'features/you/files.dart';
+import 'push/pushes.dart';
+import 'push/tray.dart';
 import 'wear/bridge.dart';
 import 'wear/relay.dart';
 
@@ -29,8 +33,9 @@ import 'wear/relay.dart';
 /// other file depends on the contracts these satisfy.
 ///
 /// The same entrypoint runs in two ways and builds the same objects both
-/// times: with the app on screen, and headless when the watch wakes the
-/// phone (`WearRelayService` starts the shared engine without an activity).
+/// times: with the app on screen, and headless when the watch or a reminder
+/// wakes the phone (`WearRelayService` and `PushJob` start the shared engine
+/// without an activity).
 /// One engine means one outbox file and one session — never two writers.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -65,7 +70,13 @@ Future<void> main() async {
     if (account.state == AccountState.signedIn) outbox.resume();
   });
 
+  final relay = WearRelay(api: api, outbox: outbox);
+  final pushes = Pushes(api: api, account: account, changes: changes,
+      store: SecureSecretStore(), tray: const SystemTray(), perform: relay.handle);
+  final lock = AppLock(store: SecureSecretStore(), auth: const SystemDeviceAuth());
+
   await outbox.load();
+  await lock.start();               // before the first frame: nothing shows and then hides
   runApp(Services(
     api: api,
     account: account,
@@ -74,11 +85,13 @@ Future<void> main() async {
     dictation: const SystemDictation(),
     composer: Composer(),
     files: const DeviceFiles(),
+    pushes: pushes,
+    lock: lock,
     telegramBot: config.telegramBot,
     child: const RelationApp(),
   ));
   await account.start();
-  await WearBridge(relay: WearRelay(api: api, outbox: outbox), account: account,
-      changes: changes).attach();
+  await WearBridge(relay: relay, account: account, changes: changes).attach();
+  await pushes.start();
   unawaited(outbox.drain());
 }

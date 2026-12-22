@@ -1,0 +1,45 @@
+{
+  "asked": 2,
+  "asked_before": 0,
+  "catch_ups": {
+    "count": 1,
+    "people": 1
+  },
+  "days": 7,
+  "done": 1,
+  "end": "2026-12-22",
+  "facts": 10,
+  "label": "Wed 16 Dec – Tue 22 Dec",
+  "missed": 0,
+  "names": [
+    {
+      "alias": "Mummy",
+      "entity_id": 5,
+      "name": "Mom"
+    }
+  ],
+  "new_facts": 10,
+  "new_people": {
+    "count": 4,
+    "people": [
+      {
+        "entity_id": 7,
+        "name": "Meera"
+      },
+      {
+        "entity_id": 5,
+        "name": "Mom"
+      },
+      {
+        "entity_id": 2,
+        "name": "Meera"
+      },
+      {
+        "entity_id": 1,
+        "name": "Arjun Rao"
+      }
+    ]
+  },
+  "people": 4,
+  "start": "2026-12-16"
+}

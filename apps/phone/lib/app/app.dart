@@ -5,6 +5,7 @@ import '../features/dev/server_screen.dart';
 import '../features/sign_in/sign_in_screen.dart';
 import '../ui/pip.dart';
 import '../ui/theme.dart';
+import 'lock_gate.dart';
 import 'services.dart';
 import 'shell.dart';
 
@@ -18,6 +19,7 @@ class RelationApp extends StatelessWidget {
         title: 'relationOs',
         debugShowCheckedModeBanner: false,
         theme: buildTheme(),
+        builder: (context, child) => LockGate(child: child!),
         home: const _Gate(),
       );
 }

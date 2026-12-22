@@ -19,7 +19,10 @@ import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:relationos/core/lock/app_lock.dart';
 import 'package:relationos/features/talk/composer.dart';
+import 'package:relationos/push/pushes.dart';
+import 'package:relationos/wear/relay.dart';
 
 import 'support.dart';
 
@@ -56,15 +59,14 @@ void main() {
     }
   });
 
-  test('only a debug build may ask for a server or skip sign-in', () {
-    final debug = AppConfig.of(debug: true, release: false);
-    expect(debug.server, isNull);
-    expect(() => AppConfig.of(debug: false, release: true), throwsStateError);
-    expect(() => AppConfig.of(debug: false, release: false), throwsStateError);
-    expect(() => AppConfig.of(server: 'http://192.168.1.5:8321', debug: false, release: true),
+  test('only a test build may ask for a server or skip sign-in', () {
+    expect(AppConfig.of(release: false).server, isNull);
+    expect(AppConfig.of(devUser: 'dev:me', release: false).devUser, 'dev:me');
+    expect(() => AppConfig.of(release: true), throwsStateError);
+    expect(() => AppConfig.of(server: 'http://192.168.1.5:8321', release: true),
         throwsStateError);
-    expect(AppConfig.of(server: 'https://x.test', devUser: 'dev:me', debug: false,
-        release: true).devUser, isNull);
+    expect(AppConfig.of(server: 'https://x.test', devUser: 'dev:me', release: true).devUser,
+        isNull);
   });
 
   test('a server is used only once it answered; a failed try keeps the last one', () async {
@@ -116,7 +118,12 @@ void main() {
       data: const MediaQueryData(disableAnimations: true),
       child: Services(api: api, account: account, outbox: outbox, changes: changes,
           dictation: FakeDictation(),
-          composer: Composer(), files: FakeFiles(), child: const RelationApp()),
+          composer: Composer(), files: FakeFiles(),
+          pushes: Pushes(api: api, account: account, changes: changes,
+              store: MemorySecretStore(), tray: FakeTray(),
+              perform: WearRelay(api: api, outbox: outbox).handle),
+          lock: AppLock(store: MemorySecretStore(), auth: FakeDeviceAuth()),
+          child: const RelationApp()),
     ));
     await account.start();
     Future<void> settle() async {           // Pip never stops moving

@@ -11,7 +11,7 @@ enum AccountState { starting, signedOut, signedIn }
 /// Who is using the app: signed in with a session of the server's, or not.
 ///
 /// Sign-in is the server's flow (`POST /auth/sign-in` with a provider's ID
-/// token); this class sequences it and remembers the outcome. A debug build
+/// token); this class sequences it and remembers the outcome. A test build
 /// has a [dev] server instead of a [session]: "signed in" is then "connected
 /// to it". With neither (a fixed development user) it is always signed in.
 class Account extends ChangeNotifier {
@@ -34,6 +34,9 @@ class Account extends ChangeNotifier {
   final String device;
   final ApiClient _anonymous;
   final Future<String?> Function()? _deviceTimezone;
+
+  /// Run while the server can still be told, before a sign-out forgets it.
+  Future<void> Function()? leaving;
 
   AccountState _state = AccountState.starting;
   AccountState get state => _state;
@@ -62,7 +65,7 @@ class Account extends ChangeNotifier {
     await _syncTimezone();
   }
 
-  /// Debug builds: use the server the user typed. Throws the `ApiException`
+  /// Test builds: use the server the user typed. Throws the `ApiException`
   /// when it does not answer; the state then stays as it was.
   Future<void> connect(DevConnection connection) async {
     await dev!.connect(connection);
@@ -73,6 +76,7 @@ class Account extends ChangeNotifier {
   /// End this device's session. The server is told when it can be reached;
   /// the tokens are dropped here either way.
   Future<void> signOut() async {
+    await leaving?.call();
     final d = dev;
     if (d != null) {
       await d.disconnect();
