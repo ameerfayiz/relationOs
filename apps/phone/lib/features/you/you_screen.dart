@@ -7,6 +7,8 @@ import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../people/person_screen.dart';
+import '../people/why_screen.dart';
+import 'settings_screen.dart';
 
 /// You: the note-taker as the graph knows them (`GET /facts?person=me` —
 /// computed by the server, no model unless the summary is on), the devices
@@ -59,10 +61,12 @@ class _You extends StatelessWidget {
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
       children: [
-        const Row(children: [
-          Pip(mood: Mood.happy, size: 64),
-          SizedBox(width: 12),
-          Expanded(child: Text('You', style: Txt.title)),
+        Row(children: [
+          const Pip(mood: Mood.happy, size: 64),
+          const SizedBox(width: 12),
+          const Expanded(child: Text('You', style: Txt.title)),
+          Pill('Settings', icon: Icons.settings_rounded, onPressed: () => Navigator.of(context)
+              .push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()))),
         ]),
         if (summary != null && summary.sentences.isNotEmpty) ...[
           const SectionLabel('What I have learned'),
@@ -74,7 +78,10 @@ class _You extends StatelessWidget {
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               for (final f in profile.about)
                 Padding(padding: const EdgeInsets.symmetric(vertical: 3),
-                    child: Text('· ${f.text}', style: Txt.body)),
+                    child: InkWell(
+                      onTap: () => WhyScreen.open(context, f.factId),
+                      child: Text('· ${f.text}', style: Txt.body),
+                    )),
             ]),
           ),
         ],
@@ -84,8 +91,8 @@ class _You extends StatelessWidget {
             for (final r in profile.relationships)
               ActionChip(
                 avatar: Avatar(r.name, size: 24),
-                label: Text(r.direction == 'out' ? '${r.relation} · ${r.name}'
-                    : '${r.name} · ${r.relation}', style: Txt.body),
+                label: Text(r.direction == 'out' ? '${r.relationWords} · ${r.name}'
+                    : '${r.name} · ${r.relationWords}', style: Txt.body),
                 backgroundColor: Palette.chip,
                 side: BorderSide.none,
                 shape: const StadiumBorder(),

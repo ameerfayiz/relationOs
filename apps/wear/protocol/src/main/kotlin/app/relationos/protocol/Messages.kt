@@ -100,6 +100,19 @@ data class Select(
 @SerialName("refresh")
 data class Refresh(override val id: String) : Request
 
+/** Read a list aloud, so to speak: the reply's lines, and what a tap can finish. */
+@Serializable
+@SerialName("show")
+data class Show(override val id: String, val what: Shelf) : Request
+
+/** The lists the phone has a screen for and the wrist a button. */
+@Serializable
+enum class Shelf {
+    @SerialName("todos") TODOS,
+    @SerialName("week") WEEK,
+    @SerialName("routines") ROUTINES,
+}
+
 /** The phone's answer to one request (same `id`). */
 @Serializable
 data class Reply(

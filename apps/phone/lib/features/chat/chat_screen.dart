@@ -4,11 +4,15 @@ import '../../ui/theme.dart';
 import '../talk/conversation.dart';
 import 'search_screen.dart';
 
-/// Ask: the conversation, keyboard first. The server tells a question from
-/// a note (invariant 9) — "what's Arjun's number?" is answered, "Arjun's
-/// number changed" is saved — so Ask and Talk are one conversation.
-class AskScreen extends StatelessWidget {
-  const AskScreen({super.key});
+/// Chat: the one place to tell Pip something or ask it, typed or spoken.
+/// The server tells a question from a note (invariant 9) — "what's Arjun's
+/// number?" is answered, "Arjun's number changed" is saved — so the user
+/// never picks which it is.
+class ChatScreen extends StatelessWidget {
+  const ChatScreen({super.key, this.conversation});
+
+  /// How the shell's mic reaches the conversation.
+  final GlobalKey<ConversationState>? conversation;
 
   static const suggestions = [
     'My open to-dos',
@@ -21,7 +25,7 @@ class AskScreen extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
           child: Row(children: [
-            const Expanded(child: Text('Ask', style: Txt.title)),
+            const Expanded(child: Text('Chat', style: Txt.title)),
             TextButton.icon(
               icon: const Icon(Icons.format_quote_rounded),
               label: const Text('Your words'),
@@ -30,10 +34,10 @@ class AskScreen extends StatelessWidget {
             ),
           ]),
         ),
-        const Expanded(
+        Expanded(
           child: Conversation(
+            key: conversation,
             suggestions: suggestions,
-            hint: 'Ask me anything about your people…',
           ),
         ),
       ]);

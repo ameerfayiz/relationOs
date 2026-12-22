@@ -7512,3 +7512,510 @@ def test_a_v15_file_upgraded_looks_at_everyone_first(tmp_path, monkeypatch):
     e = Engine(con, None, _db.ensure_tenant(con, _db.Identity("telegram", "61")))
     e.claim_due(_LIVING, now=_T)
     assert _db.push_roster(con, "telegram", due_by=_T) == ["62"]
+
+
+# ============ the misheard: "Amir is not my name, remove it" =================
+# Live finding (a phone screenshot): "My name is Meer", then "my name is Amir",
+# then "Its ameer" — and "What's my name?" answered with all three. "Meer and
+# amir is not my name, remove them" got "I couldn't tell what to fix": names
+# were insert-only, so no correction could take one back, and the corrector saw
+# no context at all because the message names nobody.
+
+def _me_named(name):
+    return Extraction(entities=[EntityOut("user")], aliases={"user": [name]},
+                      facts=[FactOut("user", f"name is {name}", "pre")])
+
+
+def _person_named(who, *names):
+    return Extraction(entities=[EntityOut(who)], aliases={who: list(names)})
+
+
+def _live_facts(e):
+    return [r[0] for r in e.con.execute(
+        "SELECT text FROM fact WHERE tenant_id=? AND status='active' ORDER BY id",
+        (e.tenant_id,))]
+
+
+def _pid(e, name):
+    return e.con.execute("SELECT id FROM entity WHERE tenant_id=? AND "
+                         "canonical_name=?", (e.tenant_id, name)).fetchone()[0]
+
+
+def _rule_corrector(e):
+    from relation_os.correct import RuleCorrector
+    return RuleCorrector(e)
+
+
+def _not_names(*pairs, retract=(), restated=None):
+    return json.dumps({"retract_fact_ids": list(retract), "wrong_person": None,
+                       "restated": restated,
+                       "not_names": [dict(zip(("id", "name", "right"), p)) for p in pairs]})
+
+
+def test_the_screenshot_a_misheard_name_corrected_then_the_rest_removed():
+    e = make_engine("7")
+    e.extractor = _ByText({"My name is Meer": _me_named("Meer"),
+                           "my name is Amir": _me_named("Amir"),
+                           "Its ameer": _me_named("Ameer")})
+    e.ingest("My name is Meer")
+    e.ingest("my name is Amir")
+    amir = e.con.execute("SELECT id FROM fact WHERE text='name is Amir'").fetchone()[0]
+    corr, model = _corrector(e, _not_names((e.self_id, "Amir"), retract=[amir]))
+    res = corr.apply("Its ameer")
+    # nobody is named in "Its ameer": the last thing said is still in front of
+    # the model, and so are the names it may take back
+    assert "name is Amir" in model.prompts[0]
+    assert f"P{e.self_id} (the user): Meer, Amir" in model.prompts[0]
+    assert [n["name"] for n in res.retired_names] == ["Amir"]
+    assert e.alias_names(e.self_id) == ["Meer", "Ameer"]
+
+    corr, _ = _corrector(e, _not_names())          # the model misses it entirely
+    res = corr.apply("Meer and amir is not my name, remove them")
+    assert [n["name"] for n in res.retired_names] == ["Meer"]
+    assert e.alias_names(e.self_id) == ["Ameer"]
+    assert _live_facts(e) == ["name is Ameer"]
+    assert _names(e) == []                         # no person called "Meer"
+    # history keeps every name, and which note took it back
+    gone = e.con.execute("SELECT name, retracted_note_id FROM alias WHERE "
+                         "status='stale' ORDER BY rowid").fetchall()
+    assert [g[0] for g in gone] == ["Meer", "Amir"] and all(g[1] for g in gone)
+
+
+def test_the_screenshot_through_the_server_and_the_bot(tmp_path, monkeypatch):
+    fixes = iter([_not_names(), _not_names()])
+    said = {"My name is Meer": _me_named("Meer"), "my name is Amir": _me_named("Amir")}
+    _flaky_model(monkeypatch, "never", {
+        "Classify what the user wants": lambda p: json.dumps(
+            {"kind": "correction" if "not my name" in p.split('Message: "', 1)[1]
+             else "note", "person": None, "list": None}),
+        "The user is CORRECTING": lambda p: next(fixes)})
+    c = _served(tmp_path, monkeypatch)
+    c.app.state.make_engine("telegram:7")
+    real = Engine.prepare_note
+
+    def prepare(self, transcript, *a, **k):
+        self.extractor = _ByText(said)
+        return real(self, transcript, *a, **k)
+    monkeypatch.setattr(Engine, "prepare_note", prepare)
+    bot = _bot_on(c, monkeypatch)
+    for i, t in enumerate(said):
+        assert "name is" in bot.route(7, _msg(i + 1, t))
+    fix = _msg(3, "Meer is not my name, remove it")
+    out = bot.route(7, fix)
+    assert "removed the name: Meer" in out and "Amir" not in out, out
+    assert bot.route(7, fix) == out                # redelivered: the same answer
+    me = c.get("/v1/facts?person=me", headers=_H7).json()
+    assert [f["text"] for f in me["facts"]] == ["name is Amir"]
+    # another tenant's Meer is untouched and unseen
+    other = {"X-User-Id": "telegram:8"}
+    c.post("/v1/notes", json={"text": "My name is Meer"}, headers=other)
+    r = c.post("/v1/message", json={"text": "Amir is not my name"}, headers=other)
+    assert r.json()["retired_names"] == []
+
+
+@pytest.mark.parametrize("said, whose, gone, left", [
+    ("Meer and amir is not my name, remove them", "me", ["Meer", "Amir"], ["Ameer"]),
+    ("my name isn't Meer", "me", ["Meer"], ["Amir", "Ameer"]),
+    ("my name is not Amir. it's Ameer", "me", ["Amir"], ["Meer", "Ameer"]),
+    ("dont call me meer!!", "me", ["Meer"], ["Amir", "Ameer"]),
+    ("stop calling me AMIR, its ameer", "me", ["Amir"], ["Meer", "Ameer"]),
+    ("Raju is not Rajeev's name", "Rajeev", ["Raju"], ["Rajeev", "Raj"]),
+    ("Rajeev's name is not raj", "Rajeev", ["Raj"], ["Rajeev", "Raju"]),
+    ("Raju and Raj are not Rajeev's names", "Rajeev", ["Raju", "Raj"], ["Rajeev"]),
+])
+def test_a_name_denied_in_any_phrasing_is_taken_back(said, whose, gone, left):
+    e = make_engine()
+    for n in ("Meer", "Amir", "Ameer"):
+        e.extractor = _ByText({n: _me_named(n)})
+        e.ingest(n)
+    e.extractor = _ByText({"r": _person_named("Rajeev", "Raju", "Raj")})
+    e.ingest("r")
+    pid = e.self_id if whose == "me" else _pid(e, whose)
+    res = _rule_corrector(e).apply(said)
+    assert sorted(n["name"] for n in res.retired_names) == sorted(gone)
+    assert e.alias_names(pid) == left
+    assert _names(e) == ["Rajeev"]                  # nobody minted
+
+
+@pytest.mark.parametrize("said", [
+    "I'm not happy", "this is not my car", "I also go by Raju",
+    "Sahal is not my friend", "that's not my name", "not my name lol",
+    "Zubin is not my name", "my name is not important", "", "   ", "'s name is not",
+])
+def test_words_that_deny_no_name_i_hold_take_none(said):
+    e = make_engine()
+    e.extractor = _ByText({"x": _me_named("Ameer")})
+    e.ingest("x")
+    before = e.alias_names(e.self_id)
+    res = _rule_corrector(e).apply(said)
+    assert res.retired_names == [] and e.alias_names(e.self_id) == before
+
+
+@pytest.mark.parametrize("extracted", [
+    _person_named("Sahal", "Shahal"),               # one person, two names
+    Extraction(entities=[EntityOut("Shahal")]),     # "somebody called Shahal"
+    Extraction(entities=[EntityOut("Shahal"), EntityOut("Sahal")]),
+    Extraction()])
+@pytest.mark.parametrize("model_answers", [True, False])
+def test_a_wrong_name_for_someone_else_promotes_the_right_one(extracted, model_answers):
+    """"His name is Shahal, not Sahal": he is shown as Shahal from then on,
+    his facts stay his, and neither spelling becomes a second person —
+    however the extractor read the sentence, and even if the corrector's
+    model returned junk."""
+    e = make_engine()
+    e.ingest("person: Sahal; hea: knee surgery")
+    pid = _pid(e, "Sahal")
+    fix = "his name is Shahal, not Sahal"
+    e.extractor = _ByText({fix: extracted})
+    corr, model = _corrector(e, _not_names((pid, "Sahal", "Shahal"))
+                             if model_answers else "sorry, what?")
+    res = corr.apply(fix)
+    assert res.retired_names == [{"entity_id": pid, "name": "Sahal", "entity": "Shahal"}]
+    assert _names(e) == ["Shahal"] and _live_facts(e) == ["knee surgery"]
+    assert res.reattributed is None
+
+
+def test_an_only_name_waits_for_the_right_one():
+    e = make_engine()
+    e.ingest("person: Sahal; int: chess")
+    res = _rule_corrector(e).apply("Sahal is not his name")
+    assert res.retired_names == [] and "Sahal is the only name" in res.hint
+    assert _names(e) == ["Sahal"]
+
+
+def test_a_nickname_added_removes_nothing_even_when_the_model_corrects():
+    e = make_engine()
+    e.extractor = _ByText({"a": _me_named("Ameer"),
+                           "I also go by Raju": _me_named("Raju")})
+    e.ingest("a")
+    corr, _ = _corrector(e, _not_names())
+    res = corr.apply("I also go by Raju")
+    assert res.retired_names == []
+    assert e.alias_names(e.self_id) == ["Ameer", "Raju"]
+
+
+def test_only_the_names_the_model_was_shown_can_go():
+    """Ids are grounded: a bystander, an invented id, another tenant's row,
+    a name nobody holds and garbage shapes all take nothing."""
+    con = _db.connect(":memory:")
+    a, b = make_engine("1", con=con), make_engine("2", con=con)
+    b.ingest("person: Zara; alias: Zee")
+    a.ingest("person: Priya; alias: Pri")
+    a.ingest("person: Meera; int: chess")
+    zara, priya = _pid(b, "Zara"), _pid(a, "Priya")
+    for answer in (_not_names((zara, "Zee"), (priya, "Pri"), (999, "Zee"),
+                              (_pid(a, "Meera"), "Nobody")),
+                   '{"retract_fact_ids":[],"not_names":["Meera"]}',
+                   '{"retract_fact_ids":[],"not_names":[{"id":"x","name":null}]}',
+                   '{"retract_fact_ids":[],"not_names":"Pri"}'):
+        corr, _ = _corrector(a, answer)
+        assert corr.apply("no thats wrong about Meera").retired_names == [], answer
+    assert a.alias_names(priya) == ["Priya", "Pri"]
+    assert b.alias_names(zara) == ["Zara", "Zee"]
+
+
+@pytest.mark.parametrize("wrong, right", [
+    ("അമീർ", "അമീറ"), ("अमित", "अमिता"), ("李雷", "李磊"), ("José", "Joseph"),
+    ("O'Brien", "Obrian"), ("Amir Khan", "Amir")])
+def test_names_in_any_script_are_taken_back_whole(wrong, right):
+    e = make_engine()
+    for n in (right, wrong):
+        e.extractor = _ByText({n: _me_named(n)})
+        e.ingest(n)
+    res = _rule_corrector(e).apply(f"{wrong} is not my name")
+    assert [n["name"] for n in res.retired_names] == [wrong]
+    assert e.alias_names(e.self_id) == [right]
+
+
+def test_a_name_taken_back_finds_nobody_anywhere():
+    e = make_engine()
+    e.ingest("person: Rajeev; alias: Bunty; int: chess")
+    pid = _pid(e, "Rajeev")
+    _rule_corrector(e).apply("Bunty is not Rajeev's name")
+    assert e.resolve_lookup("Bunty")[0] != e.ASK
+    assert e.resolve_lookup("Bunty")[1] is None
+    assert e._exact_candidates("Bunty", "person") == []
+    assert not e.search_entities("bun")
+    synth = Synthesizer(e, None)
+    assert synth.detect_people("what about Bunty?") == []
+    from relation_os.cli import slice_entity_id
+    assert "Bunty" not in slice_entity_id(e, pid)
+    e.ingest("person: Bunty; int: golf")            # free for somebody else
+    assert _names(e) == ["Rajeev", "Bunty"]
+
+
+def test_only_the_user_brings_a_name_back():
+    """A contact file that still spells it the old way does not undo the
+    correction; the user saying it again does, on the same row."""
+    e = make_engine()
+    e.ingest("person: Rajeev; alias: Rajeev Kumar; contact: phone +91 98450 11111")
+    pid = _pid(e, "Rajeev")
+    _rule_corrector(e).apply("Rajeev Kumar is not Rajeev's name")
+    e.import_contacts([{"name": "Rajeev Kumar", "contacts": [
+        {"channel": "phone", "value": "+91 98450 11111"}]}])
+    assert _names(e) == ["Rajeev"]                  # the shared number: him
+    assert "Rajeev Kumar" not in e.alias_names(pid)
+    e.add_alias_explicit("Rajeev", "Rajeev Kumar")
+    assert "Rajeev Kumar" in e.alias_names(pid)
+    assert e.con.execute("SELECT count(*) FROM alias WHERE entity_id=? AND "
+                         "name='Rajeev Kumar'", (pid,)).fetchone()[0] == 1
+    assert e.resolve_lookup("Rajeev Kumar")[1] == pid
+
+
+def test_an_edited_introduction_takes_its_old_name_back():
+    e = make_engine("7")
+    e.extractor = _ByText({"my name is Amir": _me_named("Amir"),
+                           "my name is Ameer": _me_named("Ameer")})
+    from relation_os.engine import ClientRequest
+    e.defer_or_ingest("my name is Amir", request=ClientRequest.of("k1", "a"))
+    e.defer_or_ingest("my name is Ameer", request=ClientRequest.of("k2", "b"),
+                      revises="k1")
+    assert e.alias_names(e.self_id) == ["Ameer"]
+    assert _live_facts(e) == ["name is Ameer"]
+
+
+def test_retired_names_round_trip_a_restore_and_a_bad_one_is_refused():
+    e = make_engine()
+    e.ingest("person: Rajeev; alias: Bunty; int: chess")
+    _rule_corrector(e).apply("Bunty is not Rajeev's name")
+    dump = e.export()
+    f = make_engine("9")
+    f.import_graph(f.prepare_import(copy.deepcopy(dump)))
+    pid = _pid(f, "Rajeev")
+    assert f.alias_names(pid) == ["Rajeev"]
+    assert f.resolve_lookup("Bunty")[1] is None
+    row = f.con.execute("SELECT status, retracted_note_id FROM alias "
+                        "WHERE name='Bunty'").fetchone()
+    assert row[0] == "stale" and f.con.execute(
+        "SELECT raw_transcript FROM note WHERE id=?", (row[1],)).fetchone()[0] \
+        == "Bunty is not Rajeev's name"
+    bad = copy.deepcopy(dump)
+    bad["aliases"][0]["status"] = "gone"
+    with pytest.raises(ValueError):
+        f.import_graph(f.prepare_import(bad))
+    assert f.alias_names(pid) == ["Rajeev"]         # refused whole
+    f.clear()
+    assert f.con.execute("SELECT count(*) FROM alias WHERE tenant_id=? AND "
+                         "entity_id!=?", (f.tenant_id, f.self_id)).fetchone()[0] == 0
+
+
+def test_merging_keeps_a_name_the_duplicate_really_goes_by():
+    e = make_engine()
+    e.ingest("person: Rajeev; alias: Bunty")
+    _rule_corrector(e).apply("Bunty is not Rajeev's name")
+    e.ingest("person: Bunty; int: golf")
+    pid = _pid(e, "Rajeev")
+    e.merge_entity(_pid(e, "Bunty"), pid)           # the user: they are one
+    assert "Bunty" in e.alias_names(pid)
+    assert e.resolve_lookup("Bunty")[1] == pid
+
+
+def test_a_v16_file_upgraded_keeps_every_name_and_can_retire_them(tmp_path):
+    path = str(tmp_path / "v16.db")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(_db, "MIGRATIONS", _db.MIGRATIONS[:16])
+        m.setattr(_db, "SCHEMA_VERSION", 16)
+        con = _db.connect(path)
+        tid = _db.ensure_tenant(con, _db.CLI_IDENTITY)
+        me = _db.tenant_self_id(con, tid)
+        for n in ("Meer", "Ameer"):
+            con.execute("INSERT INTO alias(tenant_id,entity_id,name) VALUES(?,?,?)",
+                        (tid, me, n))
+        con.commit()
+        con.close()
+    _db.upgrade_file(path)
+    con = _db.connect(path)
+    e = Engine(con, None, _db.ensure_tenant(con, _db.CLI_IDENTITY))
+    assert [n for n in e.alias_names(e.self_id) if n != "me"] == ["Meer", "Ameer"]
+    from relation_os.extract import RuleExtractor
+    e.extractor = RuleExtractor()
+    _rule_corrector(e).apply("Meer is not my name")
+    assert [n for n in e.alias_names(e.self_id) if n != "me"] == ["Ameer"]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_random_people_renaming_themselves_and_others(seed):
+    """Names given, denied, given again in any order and phrasing: what a
+    person goes by is always exactly what was last said, the index finds
+    exactly those names, nobody is minted or left nameless, and every other
+    person keeps theirs."""
+    rng = random.Random(f"names:{seed}")
+    e = make_engine()
+    pool = ["Meer", "Amir", "Ameer", "Raju", "Bunty", "Kunju", "Zee", "അമീർ"]
+    e.ingest("person: Rajeev; alias: Rajkumar; int: chess")
+    e.ingest("person: Kavitha; alias: Kavi; int: tennis")
+    rajeev, kavitha = _pid(e, "Rajeev"), _pid(e, "Kavitha")
+    held = {e.self_id: [], rajeev: ["Rajeev", "Rajkumar"]}
+    for step in range(25):
+        who = rng.choice([e.self_id, rajeev])
+        mine = held[who]
+        taken = {n for names in held.values() for n in names}
+        free = [n for n in pool if n not in taken]
+        whose = "my" if who == e.self_id else "Rajeev's"
+        droppable = [n for n in mine if n != "Rajeev"]
+        if free and (not droppable or rng.random() < .5):
+            n = rng.choice(free)
+            t = f"say {step}"
+            e.extractor = _ByText({t: _me_named(n) if who == e.self_id
+                                   else _person_named("Rajeev", n)})
+            e.defer_or_ingest(t)
+            mine.append(n)
+        elif droppable:
+            n = rng.choice(droppable)
+            shown = rng.choice([n, n.lower(), n.upper()])
+            text = rng.choice([f"{shown} is not {whose} name",
+                               f"{whose} name isn't {shown}",
+                               f"no no, {shown} is not {whose} name, remove it"])
+            e.extractor = _ByText({})
+            res = _rule_corrector(e).apply(text)
+            assert [r["name"] for r in res.retired_names] == [n], (text, res)
+            mine.remove(n)
+        for pid, names in held.items():
+            assert sorted(x for x in e.alias_names(pid) if x != "me") == sorted(names)
+        for n in pool:
+            holder = [p for p, names in held.items() if n in names]
+            assert e._exact_candidates(n, "person") == [p for p in holder
+                                                        if p != e.self_id]
+    assert _names(e) == ["Rajeev", "Kavitha"]
+    assert e.alias_names(kavitha) == ["Kavitha", "Kavi"]
+
+
+def test_reading_and_retiring_names_seeks_its_indexes():
+    e = make_engine()
+    e.ingest("person: Rajeev; alias: Bunty; int: chess")
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    e.alias_names(_pid(e, "Rajeev"))
+    e.last_said()
+    _rule_corrector(e).apply("Bunty is not Rajeev's name")
+    e.con.set_trace_callback(None)
+    for sql in traced:
+        if not sql.lstrip().startswith(("SELECT", "UPDATE", "DELETE")):
+            continue
+        for row in e.con.execute("EXPLAIN QUERY PLAN " + sql):
+            assert not ("SCAN" in row[3] and ("alias" in row[3] or "fact" in row[3])
+                        and "INDEX" not in row[3]), (sql, row[3])
+            assert "alias_tenant (" not in row[3], sql
+
+
+# ============ the map reader: "how do I know her?", on a screen ==============
+# The designed map, to-do list and "why do you think this?" read the graph the
+# person tapped into — bounded, tenant-scoped, computed by the server.
+
+def _web(e, edges):
+    e.ingest("; ".join(["person: me"] + [f"edge: {x}" for x in edges]))
+
+
+def test_the_map_shows_your_ties_and_the_chain_to_someone_far():
+    e = make_engine()
+    _web(e, ["me friend Arjun", "Arjun colleague Vikram", "Vikram works_at Zoho",
+             "Leena parent Arjun"])
+    m = e.neighborhood(e.self_id)
+    assert {n["name"] for n in m["nodes"]} == {"me", "Arjun"}
+    assert m["path"] is None and m["more"] is False
+    wide = e.neighborhood(e.self_id, depth=2)
+    assert {n["name"] for n in wide["nodes"]} == {"me", "Arjun", "Vikram", "Leena"}
+    far = e.neighborhood(_pid(e, "Zoho"))
+    assert [(s["name"], s["relation"]) for s in far["path"]] == [
+        ("Arjun", "friend"), ("Vikram", "colleague"), ("Zoho", "workplace")]
+    # read from the other side of the same kind of edge
+    assert [s["relation"] for s in e.neighborhood(_pid(e, "Leena"))["path"]] \
+        == ["friend", "parent"]
+    e.ingest("person: Stranger; int: golf")
+    lone = e.neighborhood(_pid(e, "Stranger"))
+    assert [n["name"] for n in lone["nodes"]] == ["Stranger"] and lone["path"] is None
+    assert lone["nodes"][0]["hint"] == "golf"
+
+
+def test_a_hub_s_map_is_bounded_and_keeps_its_own_ties():
+    """300 friends who also know each other: the map holds a screenful, all of
+    it the hub's own ties, says there is more, and reads by node."""
+    from relation_os.engine import GRAPH_EDGES
+    e = make_engine()
+    from relation_os import er
+    e.ingest("person: me; int: chess")
+    pids = [er.create_entity(e.con, f"Friend {i}", "person", e.tenant_id)
+            for i in range(300)]
+    rows = [(e.self_id, p) for p in pids] + list(zip(pids, pids[1:]))
+    e.con.executemany(
+        "INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,"
+        "created_at) VALUES(?,?,?,'friend',1,0)", [(e.tenant_id, a, b) for a, b in rows])
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    m = e.neighborhood(e.self_id)
+    e.con.set_trace_callback(None)
+    assert len(m["edges"]) == GRAPH_EDGES and m["more"] is True
+    assert all(e.self_id in (x["entity_a"], x["entity_b"]) for x in m["edges"])
+    assert len(m["nodes"]) == GRAPH_EDGES + 1
+    assert len(traced) < 12 * GRAPH_EDGES
+    # one friend with an employer of hundreds: every tie drawn hangs together
+    m = e.neighborhood(pids[150], depth=2)
+    assert len(m["edges"]) == GRAPH_EDGES and m["more"] is True
+    drawn, left = {pids[150]}, list(m["edges"])
+    while left:
+        joined = [x for x in left if drawn & {x["entity_a"], x["entity_b"]}]
+        assert joined, "an island: an edge that hangs off nothing on the map"
+        drawn |= {i for x in joined for i in (x["entity_a"], x["entity_b"])}
+        left = [x for x in left if x not in joined]
+
+
+def test_every_directed_relation_has_a_name_for_both_ends():
+    from relation_os.extract import (RELATION_ENDS, RELATIONS, ROLE_WALK,
+                                     relation_label)
+    assert set(RELATION_ENDS) == {r for r in RELATIONS if ROLE_WALK[r] != "either"}
+    assert relation_label("friend", True) == relation_label("friend", False) == "friend"
+    assert relation_label("plays_chess_with", True) == "plays chess with"
+
+
+def test_why_reads_back_every_version_in_the_users_own_words(tmp_path):
+    c = _client(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Arjun; hea: knee surgery @2031-08-03"},
+           headers=_H7)
+    r = c.post("/v1/correct", json={
+        "text": "person: Arjun; hea: knee surgery @2031-08-10"}, headers=_H7).json()
+    fid = r["facts"][0]["id"]
+    why = c.get(f"/v1/facts/{fid}", headers=_H7).json()
+    assert (why["entity"], why["text"], why["label"]) == (
+        "Arjun", "knee surgery", "Sun 10 Aug")
+    assert [s["label"] for s in why["sources"]] == ["Sun 10 Aug", "Sun 3 Aug"]
+    assert [s["words"] for s in why["sources"]] == [
+        "person: Arjun; hea: knee surgery @2031-08-10",
+        "person: Arjun; hea: knee surgery @2031-08-03"]
+    assert all(s["said"] and s["ago"] for s in why["sources"])
+    other = {"X-User-Id": "telegram:8"}
+    for bad in (f"/v1/facts/{fid}", "/v1/facts/999999"):
+        assert c.get(bad, headers=other).status_code == 404
+    assert c.get("/v1/facts/nope", headers=_H7).status_code == 422
+    # forgotten since: still answerable, and says so
+    c.post(f"/v1/forget/{fid}", headers=_H7)
+    assert c.get(f"/v1/facts/{fid}", headers=_H7).json()["status"] == "stale"
+
+
+def test_the_to_do_list_is_every_open_loop_paged_and_nothing_else(tmp_path):
+    c = _client(tmp_path)
+    for i in range(7):
+        c.post("/v1/notes", json={"text": f"person: Rahul; loop: errand {i}"}, headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Rahul; int: chess"}, headers=_H7)
+    c.post("/v1/notes", json={"text": "person: Zed; loop: not yours"},
+           headers={"X-User-Id": "telegram:8"})
+    seen, before = [], None
+    while True:
+        q = {"open": True, "limit": 3, **({"before": before} if before else {})}
+        page = c.get("/v1/facts", params=q, headers=_H7).json()
+        assert page["total"] == 7
+        seen += [f["text"] for f in page["facts"]]
+        before = page["next_before"]
+        if before is None:
+            break
+    assert seen == [f"errand {i}" for i in reversed(range(7))]
+    first = c.get("/v1/facts", params={"open": True, "limit": 1}, headers=_H7).json()
+    c.post(f"/v1/loops/{first['facts'][0]['fact_id']}/resolve", headers=_H7)
+    assert c.get("/v1/facts", params={"open": True}, headers=_H7).json()["total"] == 6
+
+
+def test_the_offline_classifier_knows_a_denied_name_from_a_note():
+    from relation_os.intent import RuleIntentClassifier
+    kind = {t: RuleIntentClassifier().classify(t).kind for t in (
+        "Raju is not my name", "Bunty is not Rajeev's name",
+        "don't call him tonight, he's in surgery", "Arjun is not coming")}
+    assert list(kind.values()) == ["correction", "correction", "note", "note"]

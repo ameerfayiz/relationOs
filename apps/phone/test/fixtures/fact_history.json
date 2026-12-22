@@ -1,0 +1,24 @@
+{
+  "entity": "Arjun Rao",
+  "entity_id": 1,
+  "fact_id": 13,
+  "label": "Thu 31 Dec",
+  "sources": [
+    {
+      "ago": "just now",
+      "label": "Thu 31 Dec",
+      "said": "Tue 22 Dec, 02:26",
+      "text": "knee surgery",
+      "words": "person: Arjun Rao; hea: knee surgery @2026-12-31"
+    },
+    {
+      "ago": "just now",
+      "label": "Thu 24 Dec",
+      "said": "Tue 22 Dec, 02:26",
+      "text": "knee surgery",
+      "words": "person: Arjun Rao; fam: daughter got into med school; hea: knee surgery @2026-12-24; contact: phone +91 98450 00000; gift: Deep Work; loop: return his tripod; edge: me friend Arjun Rao"
+    }
+  ],
+  "status": "active",
+  "text": "knee surgery"
+}

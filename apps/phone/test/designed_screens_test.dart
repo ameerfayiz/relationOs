@@ -1,0 +1,476 @@
+// The map, the to-do list, circles, "why", what is coming up, settings and
+// the first day — over real server answers, tapped the way people tap:
+// twice, too early, out of order, and changing their minds.
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:relationos/app/shell.dart';
+import 'package:relationos/core/api/api_client.dart';
+import 'package:relationos/core/outbox/outbox.dart';
+import 'package:relationos/features/calendar/upcoming_screen.dart';
+import 'package:relationos/features/people/circle_screen.dart';
+import 'package:relationos/features/people/map_view.dart';
+import 'package:relationos/features/people/people_screen.dart';
+import 'package:relationos/features/people/person_screen.dart';
+import 'package:relationos/features/people/why_screen.dart';
+import 'package:relationos/features/today/today_screen.dart';
+import 'package:relationos/features/today/todos_screen.dart';
+import 'package:relationos/features/you/files.dart';
+import 'package:relationos/features/you/settings_screen.dart';
+import 'package:relationos/ui/theme.dart';
+
+import 'support.dart';
+
+Future<FakeServer> _show(WidgetTester tester, Widget screen,
+    {FakeServer? server, Files? files, Outbox? outbox}) async {
+  final s = server ?? FakeServer();
+  await tester.binding.setSurfaceSize(const Size(430, 1800));
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await tester.pumpWidget(services(s, files: files, outbox: outbox,
+      child: MaterialApp(
+        theme: buildTheme(),
+        builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(disableAnimations: true), child: child!),
+        home: Scaffold(body: screen),
+      )));
+  await tester.pumpAndSettle();
+  return s;
+}
+
+Iterable<Seen> _calls(FakeServer s, String method, String path) =>
+    s.seen.where((r) => r.method == method && r.path == path);
+
+/// The map's server: your own map, and Zoho's when asked about it.
+FakeServer _mapServer({Object? Function(Seen)? other}) => FakeServer()
+  ..answers['GET /v1/graph'] = (Seen r) =>
+      r.query['person'] == 'me' ? fixture('graph_me')
+          : other?.call(r) ?? fixture('graph_far');
+
+int _id(String fixtureName, String name) => ((fixture(fixtureName)['nodes']! as List)
+    .cast<Json>().firstWhere((n) => n['name'] == name)['id']! as num).toInt();
+
+Finder _node(String name) => find.descendant(
+    of: find.byType(InteractiveViewer), matching: find.text(name));
+
+void main() {
+  group('the map', () {
+    testWidgets('is one tap from People: you in the middle, your people and theirs',
+        (tester) async {
+      final s = await _show(tester, const PeopleScreen(), server: _mapServer());
+      await tester.tap(find.text('Map'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'GET', '/v1/graph').single.query, {'person': 'me', 'depth': '2'});
+      for (final n in (fixture('graph_me')['nodes']! as List).cast<Json>()) {
+        expect(_node(n['kind'] == 'self' ? 'You' : n['name']! as String), findsOneWidget);
+      }
+      expect(find.textContaining('Tap anyone'), findsOneWidget);
+      await tester.tap(find.text('List'));
+      await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsOneWidget);
+    });
+
+    testWidgets('a tap shows the way there in the server\'s words, and opens them',
+        (tester) async {
+      await _show(tester, const MapView(), server: _mapServer());
+      await tester.tap(_node('Zoho'));
+      await tester.pumpAndSettle();
+      expect(find.text('HOW YOU REACH ZOHO · 2 STEPS'), findsOneWidget);
+      expect(find.textContaining('Zoho · workplace', findRichText: true), findsOneWidget);
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      expect(find.byType(PersonScreen), findsOneWidget);
+    });
+
+    testWidgets('two quick taps: the slow first answer never lands on the second',
+        (tester) async {
+      final slow = Completer<void>();
+      final meera = _id('graph_me', 'Meera');
+      final s = _mapServer();
+      final gated = s.answers['GET /v1/graph']!;
+      await _show(tester, const MapView(), server: s);
+      s.answers['GET /v1/graph'] = (Seen r) => r.query['entity_id'] == '$meera'
+          ? fixture('graph')          // no way there
+          : (gated as Object? Function(Seen))(r);
+      s.hold = (r) => r.query['entity_id'] == '$meera' ? null : slow.future;
+      await tester.tap(_node('Zoho'));
+      await tester.pump();
+      await tester.tap(_node('Meera'));
+      await tester.pumpAndSettle();
+      slow.complete();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('HOW YOU REACH ZOHO'), findsNothing);
+      expect(find.widgetWithText(Column, 'Meera'), findsWidgets);
+    });
+
+    testWidgets('someone put in the middle, then back to you', (tester) async {
+      final s = await _show(tester, const MapView(), server: _mapServer());
+      await tester.tap(_node('Zoho'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Put Zoho in the middle'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'GET', '/v1/graph').last.query,
+          {'entity_id': '${_id('graph_me', 'Zoho')}', 'depth': '2'});
+      expect(find.text('HOW YOU REACH ZOHO · 2 STEPS'), findsOneWidget,
+          reason: 'their map opens on how you reach them');
+      await tester.tap(find.text('Back to you'));
+      await tester.pumpAndSettle();
+      expect(_node('You'), findsOneWidget);
+    });
+
+    testWidgets('offline on a tap says so and keeps the map; a stranger has no chain',
+        (tester) async {
+      final s = _mapServer(other: (_) => 503);
+      await _show(tester, const MapView(), server: s);
+      await tester.tap(_node('Meera'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(_node('Meera'), findsOneWidget);
+    });
+
+    testWidgets('nobody yet, and a map with more than fits', (tester) async {
+      final alone = FakeServer()
+        ..answers['GET /v1/graph'] = {
+          'nodes': [{'id': 0, 'name': 'me', 'kind': 'self', 'importance': 1.0, 'hint': null}],
+          'edges': <Object>[], 'path': null, 'more': false,
+        };
+      await _show(tester, const MapView(), server: alone);
+      expect(find.text('Nobody on the map yet'), findsOneWidget);
+    });
+
+    testWidgets('a full map says not everyone fits', (tester) async {
+      await _show(tester, const MapView(),
+          server: FakeServer()..answers['GET /v1/graph'] = {...fixture('graph_me'), 'more': true});
+      expect(find.textContaining('Not everyone fits'), findsOneWidget);
+    });
+  });
+
+  testWidgets('To-dos: the count, a tick, and "I finished something" lands in Chat',
+      (tester) async {
+    final s = FakeServer()
+      ..answers['GET /v1/facts'] =
+          (Seen r) => fixture(r.query['open'] == 'true' ? 'todos' : 'card_me');
+    await _show(tester, const Shell(), server: s);
+    await tester.tap(find.text('To-dos'));
+    await tester.pumpAndSettle();
+    final todos = fixture('todos');
+    expect(find.text('${todos['total']} open'), findsOneWidget);
+    await tester.tap(find.byTooltip('Done').first);
+    await tester.pumpAndSettle();
+    final first = ((todos['facts']! as List).first as Json)['fact_id'];
+    expect(_calls(s, 'POST', '/v1/loops/$first/resolve'), hasLength(1));
+    await tester.tap(find.text('I finished something'));
+    await tester.pumpAndSettle();
+    expect(find.byType(TodosScreen), findsNothing);
+    expect(find.widgetWithText(TextField, 'I finished '), findsOneWidget);
+    expect(_calls(s, 'POST', '/v1/message'), isEmpty, reason: 'nothing is sent unread');
+  });
+
+  testWidgets('To-dos: a second page follows the server\'s link', (tester) async {
+    final s = FakeServer()
+      ..answers['GET /v1/facts'] = (Seen r) => r.query['before'] == null
+          ? {...fixture('todos'), 'next_before': 9} : fixture('todos');
+    await _show(tester, const TodosScreen(), server: s);
+    await tester.tap(find.text('Show more'));
+    await tester.pumpAndSettle();
+    expect(_calls(s, 'GET', '/v1/facts').last.query['before'], '9');
+    expect(find.text('Show more'), findsNothing);
+  });
+
+  group('why', () {
+    FakeServer server() => FakeServer()
+      ..prefixAnswers['GET /v1/facts/'] = fixture('fact_history')
+      ..prefixAnswers['POST /v1/forget/'] = {'retracted': 1}
+      ..prefixAnswers['POST /v1/split/'] = {'moved_facts': 1};
+
+    testWidgets('every version in your own words; backing out forgets nothing',
+        (tester) async {
+      final s = await _show(tester, const WhyScreen(13), server: server());
+      final sources = (fixture('fact_history')['sources']! as List).cast<Json>();
+      for (final v in sources) {
+        expect(find.text('“${v['words']}”'), findsOneWidget);
+      }
+      await tester.tap(find.text('Forget this'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Keep it'));
+      await tester.pumpAndSettle();
+      expect(s.seen.where((r) => r.method == 'POST'), isEmpty);
+      await tester.tap(find.text('Forget this'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Forget it'));
+      await tester.pumpAndSettle();
+      final id = fixture('fact_history')['fact_id'];
+      expect(_calls(s, 'POST', '/v1/forget/$id'), hasLength(1));
+    });
+
+    testWidgets('a different person of the same name asks, then splits', (tester) async {
+      final s = await _show(tester, const WhyScreen(13), server: server());
+      await tester.tap(find.text('A different Arjun Rao'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Yes, someone else'));
+      await tester.pumpAndSettle();
+      expect(s.seen.last.path == '/v1/split/${fixture('fact_history')['fact_id']}' ||
+          s.seen.any((r) => r.path.startsWith('/v1/split/')), isTrue);
+    });
+
+    testWidgets('a forgotten fact offers nothing more to undo', (tester) async {
+      await _show(tester, const WhyScreen(13), server: FakeServer()
+        ..prefixAnswers['GET /v1/facts/'] = {...fixture('fact_history'), 'status': 'stale'});
+      expect(find.text('No longer current.'), findsOneWidget);
+      expect(find.text('Forget this'), findsNothing);
+    });
+
+    testWidgets('"That\'s wrong" starts the correction in Chat, but never over a draft',
+        (tester) async {
+      final s = server()
+        ..answers['GET /v1/facts'] = fixture('todos');
+      await _show(tester, const Shell(), server: s);
+      Future<void> wrong() async {
+        await tester.tap(find.text('Today'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('To-dos'));
+        await tester.pumpAndSettle();
+        final fact = (fixture('todos')['facts']! as List).first as Json;
+        await tester.tap(find.text(fact['text']! as String).last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text("That's wrong"));
+        await tester.pumpAndSettle();
+      }
+
+      await wrong();
+      expect(find.widgetWithText(TextField, 'Actually, Arjun Rao '), findsOneWidget);
+      await tester.enterText(find.byType(TextField).last, 'my own half-written thought');
+      await wrong();
+      expect(find.text('my own half-written thought'), findsOneWidget);
+    });
+  });
+
+  group('a new circle', () {
+    FakeServer server() => FakeServer()
+      ..answers['GET /v1/entities'] =
+          ((Seen r) => fixture(r.query['kind'] == 'group' ? 'circles' : 'entities'))
+      ..answers['POST /v1/circles/tag'] = fixture('message_note');
+
+    testWidgets('needs a name and someone in it; then its rhythm is set', (tester) async {
+      final s = await _show(tester, const NewCircleScreen(), server: server());
+      await tester.tap(find.text('Make the circle'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/circles/tag'), isEmpty);
+      await tester.enterText(find.byType(TextField).first, '  book club ');
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Arjun Rao'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Monthly'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Make the circle'));
+      await tester.pumpAndSettle();
+      final tag = _calls(s, 'POST', '/v1/circles/tag').single;
+      expect(tag.body, {'members': ['Arjun Rao'], 'circle': 'book club'});
+      expect(tag.key, startsWith('app:'));
+      final circle = ((fixture('circles')['entities']! as List).first as Json)['id'];
+      expect(_calls(s, 'PUT', '/v1/entities/$circle/cadence').single.body, {'every_days': 30});
+    });
+
+    testWidgets('a busy server: the retry is the same circle, a changed one is not',
+        (tester) async {
+      final s = server()..answers['POST /v1/circles/tag'] = 503;
+      await _show(tester, const NewCircleScreen(), server: s);
+      await tester.enterText(find.byType(TextField).first, 'College');
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Arjun Rao'));
+      await tester.pumpAndSettle();
+      for (var i = 0; i < 2; i++) {
+        await tester.tap(find.text('Make the circle'));
+        await tester.pumpAndSettle();
+      }
+      await tester.enterText(find.byType(TextField).first, 'College gang');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Make the circle'));
+      await tester.pumpAndSettle();
+      final keys = [for (final r in _calls(s, 'POST', '/v1/circles/tag')) r.key];
+      expect(keys, hasLength(3));
+      expect(keys[0], keys[1]);
+      expect(keys[2], isNot(keys[1]));
+    });
+
+    testWidgets('"which Arjun?" is asked before anything is made', (tester) async {
+      final s = server()..answers['POST /v1/circles/tag'] = fixture('message_parked');
+      await _show(tester, const NewCircleScreen(), server: s);
+      await tester.enterText(find.byType(TextField).first, 'Book club');
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Arjun Rao'));
+      await tester.tap(find.text('Monthly'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Make the circle'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('did you mean?'), findsOneWidget);
+      expect(s.seen.where((r) => r.method == 'PUT'), isEmpty);
+      await tester.tap(find.text('Arjun Rao').last);
+      await tester.pumpAndSettle();
+      expect(s.seen.where((r) => r.method == 'PUT'), hasLength(1));
+    });
+  });
+
+  testWidgets('People: circles and things are asked of the server by kind', (tester) async {
+    final s = await _show(tester, const PeopleScreen());
+    await tester.tap(find.text('Overdue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Circles'));
+    await tester.pumpAndSettle();
+    expect(_calls(s, 'GET', '/v1/entities').last.query,
+        containsPair('kind', 'group'));
+    expect(_calls(s, 'GET', '/v1/entities').last.query['view'], 'name');
+    expect(find.text('New circle'), findsOneWidget);
+    await tester.tap(find.text('Things'));
+    await tester.pumpAndSettle();
+    expect(_calls(s, 'GET', '/v1/entities').last.query['kind'], 'thing');
+    expect(find.text('Overdue'), findsNothing, reason: 'nobody is overdue with a car');
+  });
+
+  testWidgets('A circle\'s page lists who is in it and takes a rhythm, never a touch',
+      (tester) async {
+    final s = FakeServer()
+      ..answers['GET /v1/facts'] = {...fixture('card'), 'kind': 'group',
+        'name': 'Book club', 'touchable': false, 'facts': <Object>[],
+        'briefing': <Object>[], 'rhythm': null, 'every_days': null, 'last_touch': null};
+    await _show(tester, const PersonScreen(1, 'Book club'), server: s);
+    expect(find.textContaining("WHO'S IN"), findsOneWidget);
+    expect(_calls(s, 'GET', '/v1/entities').single.query['circle'], '1');
+    expect(find.text('Called'), findsNothing);
+    expect(find.text('Monthly'), findsOneWidget);
+  });
+
+  testWidgets('A stored number is called in the phone\'s own app; none installed says so',
+      (tester) async {
+    final launched = <Object?>[];
+    const channel = MethodChannel('plugins.flutter.io/url_launcher');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      launched.add((call.arguments as Map)['url']);
+      return false;
+    });
+    addTearDown(() =>
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, null));
+    await _show(tester, const PersonScreen(1, 'Arjun Rao'));
+    await tester.tap(find.byTooltip('Call'));
+    await tester.pumpAndSettle();
+    expect(launched, ['tel:+919845000000']);
+    expect(find.text('No app on this phone opens that'), findsOneWidget);
+  });
+
+  testWidgets('Coming up: birthdays apart, no to-dos, and the server\'s own links',
+      (tester) async {
+    final s = FakeServer()..answers['GET /v1/agenda'] = fixture('agenda_month');
+    await _show(tester, const UpcomingScreen(), server: s);
+    final agenda = fixture('agenda_month');
+    expect(find.text('BIRTHDAYS & YEARLY DAYS'), findsOneWidget);
+    expect(find.text('birthday'), findsOneWidget);
+    for (final i in (agenda['items']! as List).cast<Json>()) {
+      if (i['is_loop'] == true || i['is_loop'] == 1) {
+        expect(find.text(i['text']! as String), findsNothing);
+      }
+    }
+    await tester.tap(find.text('Later'));
+    await tester.pumpAndSettle();
+    expect(_calls(s, 'GET', '/v1/agenda').last.query,
+        {'start': agenda['next'], 'days': '31'});
+  });
+
+  group('settings', () {
+    testWidgets('clearing asks; "keep it" keeps it; yes takes the unsent words too',
+        (tester) async {
+      final s = FakeServer()..answers['POST /v1/clear'] = {'scope': 'graph', 'removed': <String, int>{}};
+      final box = Outbox(store: MemoryOutboxStore(),
+          send: (_) async => throw StateError('not in this test'));
+      await box.load();
+      await _show(tester, const SettingsScreen(), server: s, outbox: box);
+      await tester.tap(find.text('Clear everything'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Keep it'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/clear'), isEmpty);
+      await tester.tap(find.text('Clear everything'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Clear everything').last);
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/clear').single.body,
+          {'confirm': 'delete everything', 'scope': 'graph'});
+      expect(box.waiting, isEmpty);
+    });
+
+    testWidgets('export hands over exactly what the server sent', (tester) async {
+      final files = FakeFiles();
+      final dump = {'format_version': 1, 'entities': [{'name': 'അമ്മ'}]};
+      await _show(tester, const SettingsScreen(), files: files,
+          server: FakeServer()..answers['GET /v1/export'] = dump);
+      await tester.tap(find.text('Export everything'));
+      await tester.pumpAndSettle();
+      expect(jsonDecode(files.saved.values.single), dump);
+    });
+
+    testWidgets('contacts go up as a file; backing out sends nothing', (tester) async {
+      final s = FakeServer()
+        ..answers['POST /v1/import/contacts'] =
+            {'created': ['Ravi', 'Asha'], 'merged': ['Arjun'], 'needs_review': <Object>[]};
+      await _show(tester, const SettingsScreen(), server: s,
+          files: FakeFiles([(name: 'mine.vcf', bytes: utf8.encode('BEGIN:VCARD'))]));
+      await tester.tap(find.text('Contacts'));
+      await tester.pumpAndSettle();
+      final up = _calls(s, 'POST', '/v1/import/contacts').single;
+      expect(up.body, allOf(contains('filename="mine.vcf"'), contains('BEGIN:VCARD')));
+      expect(find.text('2 new people · 1 already known'), findsOneWidget);
+      await tester.tap(find.text('Contacts'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/import/contacts'), hasLength(1));
+    });
+
+    testWidgets('a chat with one of two Meeras asks who, then sends the answer',
+        (tester) async {
+      final s = FakeServer()
+        ..answers['POST /v1/import/chat'] = (Seen r) => '${r.body}'.contains('entity_id')
+            ? {'entity_id': 4, 'name': 'Meera', 'days': 12, 'skipped': <String, int>{}, 'note_id': 9}
+            : {'ambiguous': {'reference': 'Meera', 'candidates': [
+                {'id': 3, 'name': 'Meera', 'kind': 'person', 'hint': 'works at Zoho'},
+                {'id': 4, 'name': 'Meera', 'kind': 'person', 'hint': 'your sister'}]}};
+      await _show(tester, const SettingsScreen(), server: s,
+          files: FakeFiles([(name: 'WhatsApp Chat with Meera.txt', bytes: [65])]));
+      await tester.tap(find.text('A WhatsApp chat'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Meera · your sister'));
+      await tester.pumpAndSettle();
+      expect('${_calls(s, 'POST', '/v1/import/chat').last.body}',
+          matches(RegExp(r'name="entity_id"\s+4')));
+      expect(find.text('Meera: logged 12 days you talked'), findsOneWidget);
+    });
+
+    testWidgets('the wrong kind of file: the server\'s own reason', (tester) async {
+      await _show(tester, const SettingsScreen(),
+          files: FakeFiles([(name: 'cat.jpg', bytes: [255, 216])]),
+          server: FakeServer()..answers['POST /v1/import/calendar'] =
+              refused(422, 'no events found in file'));
+      await tester.tap(find.text('Calendar'));
+      await tester.pumpAndSettle();
+      expect(find.text('no events found in file'), findsOneWidget);
+    });
+  });
+
+  group('the first day', () {
+    FakeServer empty(int total) => FakeServer()
+      ..answers['GET /v1/due-briefings'] = {'due': <Object>[]}
+      ..answers['GET /v1/references'] = {'references': <Object>[]}
+      ..answers['GET /v1/entities'] = {'entities': <Object>[], 'total': total};
+
+    testWidgets('Pip says hello, and a suggestion waits in Chat to be sent', (tester) async {
+      final s = await _show(tester, const Shell(), server: empty(0));
+      expect(find.text("Hi, I'm Pip."), findsOneWidget);
+      await tester.tap(find.textContaining('birthday is 12 August'));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(TextField, "Meera's birthday is 12 August"), findsOneWidget);
+      expect(_calls(s, 'POST', '/v1/message'), isEmpty);
+    });
+
+    testWidgets('a quiet day for someone with people is not a first day', (tester) async {
+      await _show(tester, const TodayScreen(), server: empty(3));
+      expect(find.text("Hi, I'm Pip."), findsNothing);
+      expect(find.text('Nothing needs you right now'), findsOneWidget);
+    });
+  });
+}

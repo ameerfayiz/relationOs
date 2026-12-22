@@ -16,46 +16,56 @@
     {
       "category": "evt",
       "entity": "Arjun Rao",
+      "entity_id": 1,
       "event_date": null,
       "event_time": null,
       "fact_id": 9,
       "is_loop": false,
+      "label": null,
       "text": "returned his tripod"
     },
     {
       "category": "wrk",
       "entity": "Arjun Rao",
+      "entity_id": 1,
       "event_date": null,
       "event_time": null,
       "fact_id": 8,
       "is_loop": false,
+      "label": null,
       "text": "works at Zoho"
     },
     {
       "category": "evt",
       "entity": "Arjun Rao",
+      "entity_id": 1,
       "event_date": null,
       "event_time": null,
       "fact_id": 3,
       "is_loop": true,
+      "label": null,
       "text": "return his tripod"
     },
     {
       "category": "hea",
       "entity": "Arjun Rao",
-      "event_date": "2026-12-23",
+      "entity_id": 1,
+      "event_date": "2026-12-24",
       "event_time": null,
       "fact_id": 2,
       "is_loop": false,
+      "label": "Thu 24 Dec",
       "text": "knee surgery"
     },
     {
       "category": "fam",
       "entity": "Arjun Rao",
+      "entity_id": 1,
       "event_date": null,
       "event_time": null,
       "fact_id": 1,
       "is_loop": false,
+      "label": null,
       "text": "daughter got into med school"
     }
   ],

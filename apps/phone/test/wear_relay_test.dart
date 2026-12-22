@@ -118,6 +118,34 @@ void main() {
     expect(server.seen.single.body, {'candidate_id': null}, reason: 'someone new');
   });
 
+  test('show: each list, with a tick only where the phone\'s own screen has one', () async {
+    server.answers['GET /v1/facts'] = fixture('todos');
+    final todos = await ask('request_show');
+    expectShape(todos, 'reply_saved');
+    expect(todos['message'], '${fixture('todos')['total']} open');
+    expect((todos['offers']! as List).length, (fixture('todos')['facts']! as List).length);
+    expect(server.seen.single.query['open'], 'true');
+
+    final week = await relay.handle({'op': 'show', 'id': 'wear:1', 'what': 'week'});
+    // the plumber (one-shot) and today's meds; not the meds of later days
+    expect((week['offers']! as List).length, 2);
+    expect((week['lines']! as List).length, lessThanOrEqualTo(12));
+    expect(week['message'], fixture('agenda')['label']);
+
+    final routines = await relay.handle({'op': 'show', 'id': 'wear:2', 'what': 'routines'});
+    expect([for (final o in (routines['offers']! as List).cast<Json>()) o['text']],
+        ['take BP meds'], reason: 'the rent is not due today');
+  });
+
+  test('show: nothing there, a list this phone does not know, and offline', () async {
+    server.answers['GET /v1/facts'] = {'facts': <Object>[], 'total': 0, 'next_before': null};
+    expect((await ask('request_show'))['message'], 'Nothing open');
+    final odd = await relay.handle({'op': 'show', 'id': 'wear:3', 'what': 'horoscope'});
+    expect(odd['status'], 'refused');
+    server.answers['GET /v1/facts'] = 503;
+    expect((await ask('request_show'))['status'], 'offline');
+  });
+
   test('a touch from the watch carries the watch\'s key', () async {
     await ask('request_touch');
     expect(server.seen.single.key, protocol('request_touch')['id']);
@@ -163,12 +191,17 @@ void main() {
     expect([today['signed_in'], today['items'], server.seen], [false, isEmpty, isEmpty]);
   });
 
-  test('every request example is one the relay answers', () {
-    final requests = Directory('../protocol/v1')
-        .listSync()
-        .map((f) => f.uri.pathSegments.last)
-        .where((n) => n.startsWith('request_'));
-    expect(requests, hasLength(7));
+  test('every request example is one the relay answers', () async {
+    server.answers['GET /v1/facts'] = fixture('todos');
+    final requests = [
+      for (final f in Directory('../protocol/v1').listSync())
+        if (f.uri.pathSegments.last.startsWith('request_'))
+          f.uri.pathSegments.last.replaceAll('.json', ''),
+    ];
+    expect(requests, contains('request_show'));
+    for (final r in requests) {
+      expect((await ask(r))['message'], isNot(contains('older than the watch')), reason: r);
+    }
   });
 }
 

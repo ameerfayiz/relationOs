@@ -1201,6 +1201,8 @@ class Bot:
             lines.append(f"🚫 forgot: {f['text']}  (#{f['id']})")
         for e in r["retracted_edges"]:
             lines.append(f"🚫 unlinked: {e['relation']}")
+        for n in r.get("retired_names") or []:
+            lines.append(f"🚫 removed the name: {n['name']} (now {n['entity']})")
         for f in r["facts"]:
             lines.append(f"✅ [{f['canonical_name']}] {f['text']}{event_suffix(f)}")
         for p in r["pending_retractions"]:

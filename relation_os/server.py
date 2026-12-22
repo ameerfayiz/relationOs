@@ -561,7 +561,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         goes to `POST /loops/{id}/resolve`.
         """
         nid = result["note_id"]
-        writeset = eng.note_writeset(nid, result.get("applied_aliases", []))
+        writeset = eng.note_writeset(nid)
         confirms = [                           # describe_entity reads the DB
             {"mention": p.mention, "entity_id": p.entity_id,
              "p": round(p.p, 2), "dup_id": p.dup_id,
@@ -840,6 +840,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 # wrong-person correction: facts MOVED (split_fact summary),
                 # none died. hint = understood but not safely applicable.
                 "reattributed": r.reattributed,
+                # names taken back, each with what they are called now
+                "retired_names": r.retired_names,
                 "hint": r.hint,
             }
             eng.record_receipt(r.note_id, answer)
@@ -1182,6 +1184,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             person: str | None = None,
             entity_id: SqlInt | None = None,
             kind: str | None = None,
+            open: bool = False,
             before: SqlInt | None = None,
             limit: SqlInt | None = None,
             caller: db.Identity = CALLER,
@@ -1202,7 +1205,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         end) — never OFFSET, which re-reads every skipped row. Scoped to one
         entity, the answer is that person's card (`Engine.card`). `kind`
         narrows the name to one entity kind; without it the name may be
-        anyone or anything (`resolve_lookup(kind=None)`).
+        anyone or anything (`resolve_lookup(kind=None)`). `open` lists only
+        open loops — the to-do list — with their `total`.
         """
         if kind is not None and kind not in KINDS:
             raise HTTPException(422, f"kind: one of {', '.join(KINDS)}")
@@ -1230,6 +1234,13 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
                 held, args = eng.facts_held([entity_id])
                 where = f"AND {held} "
+            total = {}
+            if open:        # seeks fact_open; within one entity, their facts
+                where += f"AND {'+' if entity_id is not None else ''}f.is_loop=1 "
+                total = {"total": con.execute(
+                    "SELECT COUNT(*) FROM fact f WHERE f.tenant_id=? "
+                    "AND f.status='active' " + where,
+                    (eng.tenant_id, *args)).fetchone()[0]}
             if before is not None:
                 where += "AND f.id < ? "
                 args = (*args, before)
@@ -1238,8 +1249,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 limit = max(1, min(limit, FACTS_MAX_PAGE))
                 page = f"LIMIT {limit + 1}"       # one more: is there a next page?
             rows = con.execute(
-                "SELECT f.id, f.text, f.category, f.is_loop, f.event_date, "
-                "f.event_time, p.canonical_name "
+                "SELECT f.id, f.entity_id, f.text, f.category, f.is_loop, "
+                "f.event_date, f.event_time, f.recurrence, p.canonical_name "
                 "FROM fact f JOIN entity p ON p.id=f.entity_id "
                 "WHERE f.tenant_id=? AND f.status='active' " + where
                 + "ORDER BY f.id DESC " + page,
@@ -1257,17 +1268,50 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 card["last_touch"] = _touch_body(eng, card["last_touch"])
         if "profile" in card and profile_writer is not None:   # your own card
             card["summary"] = _profile_summary(eng, card["profile"])
-        return {**paging, "facts": [
+        return {**paging, **total, "facts": [
             {"fact_id": r["id"], "entity": r["canonical_name"],
+             "entity_id": r["entity_id"], "label": eng.fact_label(r),
              "category": r["category"], "text": r["text"],
              "is_loop": bool(r["is_loop"]),
              "event_date": r["event_date"], "event_time": r["event_time"]}
             for r in rows], **card}
 
+    @api.get("/facts/{fact_id}")
+    def fact_history(
+            fact_id: SqlInt,
+            caller: db.Identity = CALLER,
+    ):
+        """Why does it think this? The fact and what you said, version by
+        version (`Engine.fact_history`)."""
+        with lock:
+            eng = _require_tenant(caller)
+            try:
+                return eng.fact_history(fact_id)
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+
+    def _edge_rows(edges) -> list[dict]:
+        """Graph edges as /graph answers them."""
+        out_edges = []
+        for e in edges:
+            try:
+                attrs = json.loads(e["attrs"]) if e["attrs"] else None
+            except (ValueError, TypeError):
+                attrs = None
+            out_edges.append({
+                "edge_id": e["id"],
+                "a": e["entity_a"], "a_name": e["na"],
+                "relation": e["relation"],
+                "b": e["entity_b"], "b_name": e["nb"],
+                "attrs": attrs or None,
+            })
+        return out_edges
+
     @api.get("/graph")
     def graph(
             person: str | None = None,
             entity_id: SqlInt | None = None,
+            depth: Annotated[int, Query(ge=1, le=2)] = 1,
             caller: db.Identity = CALLER,
     ):
         """Nodes + active edges for inspection.
@@ -1275,7 +1319,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         Unscoped, this is the full tenant dump — including SELF as 'me' so
         friend-of-a-friend chains are visible. `person` (or a resolved
         `entity_id`) narrows this to just that entity's connected
-        neighborhood (`Engine.edges_within`, 1 hop): "/graph arjun" is a
+        neighborhood (`Engine.neighborhood`, 1 hop — with a hint per node, the
+        `path` from you to them and `more` when some ties are left out: what a
+        map draws; `depth=2` adds their people's own ties while there is
+        room): "/graph arjun" is a
         lookup of Arjun's own graph, not a whole-tenant dump — the same
         distinction `GET /facts?person=` already draws.
 
@@ -1308,17 +1355,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 if con.execute("SELECT 1 FROM entity WHERE id=? AND tenant_id=?",
                                (entity_id, eng.tenant_id)).fetchone() is None:
                     raise HTTPException(404, f"unknown person: #{entity_id}")
-                edges = eng.edges_within([entity_id], depth=1)
-                node_ids = {entity_id}
-                for e in edges:
-                    node_ids.add(e["entity_a"])
-                    node_ids.add(e["entity_b"])
-                ph = ",".join("?" * len(node_ids))
-                nodes = con.execute(
-                    f"SELECT id, canonical_name, kind, importance FROM entity "
-                    f"WHERE tenant_id=? AND id IN ({ph}) "
-                    f"ORDER BY kind='self' DESC, kind='person' DESC, canonical_name",
-                    (eng.tenant_id, *node_ids)).fetchall()
+                near = eng.neighborhood(entity_id, depth)
+                return {**near, "edges": _edge_rows(near["edges"])}
             else:
                 nodes = con.execute(
                     "SELECT id, canonical_name, kind, importance FROM entity "
@@ -1334,24 +1372,11 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     "WHERE e.tenant_id=? AND e.status='active' "
                     "ORDER BY e.entity_a, e.relation, e.entity_b",
                     (eng.tenant_id,)).fetchall()
-        out_edges = []
-        for e in edges:
-            try:
-                attrs = json.loads(e["attrs"]) if e["attrs"] else None
-            except (ValueError, TypeError):
-                attrs = None
-            out_edges.append({
-                "edge_id": e["id"],
-                "a": e["entity_a"], "a_name": e["na"],
-                "relation": e["relation"],
-                "b": e["entity_b"], "b_name": e["nb"],
-                "attrs": attrs or None,
-            })
         return {
             "nodes": [{"id": n["id"], "name": n["canonical_name"],
                        "kind": n["kind"],
                        "importance": n["importance"]} for n in nodes],
-            "edges": out_edges,
+            "edges": _edge_rows(edges),
         }
 
     @api.get("/export")

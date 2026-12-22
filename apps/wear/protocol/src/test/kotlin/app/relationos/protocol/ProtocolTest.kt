@@ -28,7 +28,7 @@ class ProtocolTest {
             assertEquals(tree(example(name)), tree(Wire.encode(request)), name)
         }
         // one example per op the watch can send
-        assertEquals(setOf("say", "done", "snooze", "touch", "quiet", "select", "refresh"), ops)
+        assertEquals(setOf("say", "done", "snooze", "touch", "quiet", "select", "refresh", "show"), ops)
     }
 
     @Test

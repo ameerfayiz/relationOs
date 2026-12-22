@@ -1,35 +1,20 @@
 {
   "days": 7,
-  "end": "2026-12-27",
+  "end": "2026-12-28",
   "items": [
     {
       "category": "evt",
-      "date": "2026-12-21",
+      "date": "2026-12-22",
       "done": false,
       "entity": "me",
       "entity_id": 0,
       "fact_id": 5,
       "is_loop": true,
-      "label": "Mon 21 Dec",
+      "label": "Tue 22 Dec",
       "recurrence": null,
       "repeat": null,
       "text": "call the plumber",
-      "time": "15:51",
-      "when": "today"
-    },
-    {
-      "category": "evt",
-      "date": "2026-12-21",
-      "done": false,
-      "entity": "me",
-      "entity_id": 0,
-      "fact_id": 7,
-      "is_loop": true,
-      "label": "Mon 21 Dec",
-      "recurrence": "daily",
-      "repeat": "daily",
-      "text": "take BP meds",
-      "time": "23:59",
+      "time": "02:21",
       "when": "today"
     },
     {
@@ -45,22 +30,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
-      "when": "tomorrow"
-    },
-    {
-      "category": "evt",
-      "date": "2026-12-23",
-      "done": false,
-      "entity": "me",
-      "entity_id": 0,
-      "fact_id": 6,
-      "is_loop": true,
-      "label": "Wed 23 Dec",
-      "recurrence": "monthly",
-      "repeat": "monthly on the 23rd",
-      "text": "pay rent",
-      "time": "09:00",
-      "when": "in 2d"
+      "when": "today"
     },
     {
       "category": "evt",
@@ -75,21 +45,21 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
-      "when": "in 2d"
+      "when": "tomorrow"
     },
     {
-      "category": "hea",
-      "date": "2026-12-23",
-      "done": null,
-      "entity": "Arjun Rao",
-      "entity_id": 1,
-      "fact_id": 2,
-      "is_loop": false,
-      "label": "Wed 23 Dec",
-      "recurrence": null,
-      "repeat": null,
-      "text": "knee surgery",
-      "time": null,
+      "category": "evt",
+      "date": "2026-12-24",
+      "done": false,
+      "entity": "me",
+      "entity_id": 0,
+      "fact_id": 6,
+      "is_loop": true,
+      "label": "Thu 24 Dec",
+      "recurrence": "monthly",
+      "repeat": "monthly on the 24th",
+      "text": "pay rent",
+      "time": "09:00",
       "when": "in 2d"
     },
     {
@@ -105,7 +75,37 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
-      "when": "in 3d"
+      "when": "in 2d"
+    },
+    {
+      "category": "hea",
+      "date": "2026-12-24",
+      "done": null,
+      "entity": "Arjun Rao",
+      "entity_id": 1,
+      "fact_id": 2,
+      "is_loop": false,
+      "label": "Thu 24 Dec",
+      "recurrence": null,
+      "repeat": null,
+      "text": "knee surgery",
+      "time": null,
+      "when": "in 2d"
+    },
+    {
+      "category": "fam",
+      "date": "2026-12-24",
+      "done": null,
+      "entity": "Meera",
+      "entity_id": 2,
+      "fact_id": 10,
+      "is_loop": false,
+      "label": "Thu 24 Dec",
+      "recurrence": "yearly",
+      "repeat": "yearly on 24 Dec",
+      "text": "birthday",
+      "time": null,
+      "when": "in 2d"
     },
     {
       "category": "evt",
@@ -120,7 +120,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
-      "when": "in 4d"
+      "when": "in 3d"
     },
     {
       "category": "evt",
@@ -135,7 +135,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
-      "when": "in 5d"
+      "when": "in 4d"
     },
     {
       "category": "evt",
@@ -150,12 +150,27 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "when": "in 5d"
+    },
+    {
+      "category": "evt",
+      "date": "2026-12-28",
+      "done": false,
+      "entity": "me",
+      "entity_id": 0,
+      "fact_id": 7,
+      "is_loop": true,
+      "label": "Mon 28 Dec",
+      "recurrence": "daily",
+      "repeat": "daily",
+      "text": "take BP meds",
+      "time": "23:59",
       "when": "in 6d"
     }
   ],
-  "label": "Mon 21 Dec – Sun 27 Dec",
-  "next": "2026-12-28",
-  "prev": "2026-12-14",
-  "start": "2026-12-21",
-  "today": "2026-12-21"
+  "label": "Tue 22 Dec – Mon 28 Dec",
+  "next": "2026-12-29",
+  "prev": "2026-12-15",
+  "start": "2026-12-22",
+  "today": "2026-12-22"
 }

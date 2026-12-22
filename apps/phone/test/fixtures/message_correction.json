@@ -1,0 +1,18 @@
+{
+  "facts": [],
+  "hint": null,
+  "intent": "correction",
+  "note_id": 13,
+  "pending_retractions": [],
+  "reattributed": null,
+  "replayed": false,
+  "retired_names": [
+    {
+      "entity": "Meera",
+      "entity_id": 2,
+      "name": "Meeru"
+    }
+  ],
+  "retracted_edges": [],
+  "retracted_facts": []
+}

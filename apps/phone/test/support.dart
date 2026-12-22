@@ -13,7 +13,9 @@ import 'package:relationos/core/auth/account.dart';
 import 'package:relationos/core/changes.dart';
 import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
-import 'package:relationos/features/talk/recorder.dart';
+import 'package:relationos/features/talk/composer.dart';
+import 'package:relationos/features/talk/dictation.dart';
+import 'package:relationos/features/you/files.dart';
 
 /// A real server answer, written by `python -m tests.test_app_contract`.
 Json fixture(String name) =>
@@ -43,7 +45,8 @@ class FakeServer {
 
   final List<Seen> seen = [];
 
-  /// `"METHOD /path"` → a JSON answer, or a status code to fail with.
+  /// `"METHOD /path"` → a JSON answer, a status code to fail with, or a
+  /// function of the request.
   final Map<String, Object> answers = {
     'GET /v1/due-briefings': fixture('due_briefings'),
     'GET /v1/references': fixture('references'),
@@ -67,20 +70,28 @@ class FakeServer {
     'POST /v1/references/': fixture('select_reference'),
   };
 
+  /// Makes an answer wait: the future to await before sending it.
+  Future<void>? Function(Seen)? hold;
+
   late final http.Client client = MockClient((request) async {
     Object? body;
     final type = request.headers['content-type'] ?? '';
     if (type.startsWith('application/json') && request.body.isNotEmpty) {
       body = jsonDecode(request.body);
+    } else if (type.startsWith('multipart/')) {
+      body = utf8.decode(request.bodyBytes, allowMalformed: true);
     }
-    seen.add(Seen(request.method, request.url.path, request.url.queryParameters,
-        request.headers, body));
+    final mine = Seen(request.method, request.url.path, request.url.queryParameters,
+        request.headers, body);
+    seen.add(mine);
+    await hold?.call(mine);
     final route = '${request.method} ${request.url.path}';
-    final answer = answers[route] ??
+    var answer = answers[route] ??
         prefixAnswers.entries
             .where((e) => route.startsWith(e.key))
             .map((e) => e.value)
             .firstOrNull;
+    if (answer is Object? Function(Seen)) answer = answer(mine);
     if (answer == null) return http.Response('{"detail":"no route $route"}', 404);
     if (answer is int) return http.Response('{"detail":"status $answer"}', answer);
     if (answer is http.Response) return answer;
@@ -93,17 +104,43 @@ class FakeServer {
           client: client);
 }
 
-class NoRecorder implements VoiceRecorder {
+/// A recognizer that hears [takes] in turn (null = the user backed out),
+/// then nothing; [installed] false is a phone without one.
+class FakeDictation implements Dictation {
+  FakeDictation([this.takes = const [], this.installed = true]);
+  final List<String?> takes;
+  final bool installed;
+  int heard = 0;
+
   @override
-  Future<bool> start(String key) async => false;
+  Future<String?> listen() async {
+    if (!installed) throw const DictationUnavailable();
+    return heard < takes.length ? takes[heard++] : null;
+  }
+}
+
+/// The server's refusal, with its reason.
+http.Response refused(int status, String detail) =>
+    http.Response(jsonEncode({'detail': detail}), status);
+
+/// Files the user [chooses] in turn (none left = backed out) and what was
+/// handed over to be [saved].
+class FakeFiles implements Files {
+  FakeFiles([this.chooses = const []]);
+  final List<PickedFile> chooses;
+  final Map<String, String> saved = {};
+  int _at = 0;
+
   @override
-  Future<String?> stop() async => null;
+  Future<PickedFile?> pick() async => _at < chooses.length ? chooses[_at++] : null;
+
   @override
-  Future<void> cancel() async {}
+  Future<void> save(String name, String json) async => saved[name] = json;
 }
 
 /// The app's services over a [FakeServer], as `main.dart` wires them.
-Services services(FakeServer server, {required Widget child, Outbox? outbox}) {
+Services services(FakeServer server, {required Widget child, Outbox? outbox,
+    Dictation? dictation, Composer? composer, Files? files}) {
   final client = server.api();
   final api = RelationApi(client);
   final changes = Changes();
@@ -116,7 +153,9 @@ Services services(FakeServer server, {required Widget child, Outbox? outbox}) {
     account: Account(api: api, anonymous: server.api(credential: const NoCredential())),
     outbox: box,
     changes: changes,
-    recorder: NoRecorder(),
+    dictation: dictation ?? FakeDictation(),
+    composer: composer ?? Composer(),
+    files: files ?? FakeFiles(),
     telegramBot: 'relationos_bot',
     child: child,
   );

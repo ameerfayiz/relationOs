@@ -26,6 +26,8 @@ fun WatchApp(model: WatchModel) {
     val pending by model.pending.collectAsStateWithLifecycle()
     val outcome by model.outcome.collectAsStateWithLifecycle()
 
+    val shown by model.shown.collectAsStateWithLifecycle()
+
     // Every action lands on the result screen, replacing the screen it came from.
     fun showResult() = nav.navigate(Route.RESULT) {
         popUpTo(Route.HOME)
@@ -41,6 +43,7 @@ fun WatchApp(model: WatchModel) {
                         onTalk = { model.say(it); showResult() },
                         onItem = { nav.navigate(Route.item(it)) },
                         onQuestion = { nav.navigate(Route.which(it)) },
+                        onShow = { model.show(it); showResult() },
                     )
                 }
                 composable(Route.ITEM) { entry ->
@@ -64,6 +67,7 @@ fun WatchApp(model: WatchModel) {
                 composable(Route.RESULT) {
                     ResultScreen(
                         outcome = outcome,
+                        shown = shown,
                         onAct = { make -> model.act(make) },
                         onClose = { nav.popBackStack(Route.HOME, inclusive = false) },
                     )

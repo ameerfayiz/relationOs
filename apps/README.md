@@ -6,7 +6,7 @@ on the server; the apps render what its answers carry.
 
 | Folder | What | Built with |
 |---|---|---|
-| `phone/` | The Android phone app: Today, Talk, People, Ask, You, Week, Routines, Review | Flutter |
+| `phone/` | The Android phone app: Today, People, Chat (tell or ask, typed or spoken), You, Week, Routines, Review | Flutter |
 | `wear/` | The Wear OS app: talk, today, one-tap actions, a tile | Kotlin, Compose for Wear OS |
 | `protocol/` | The watch ↔ phone contract (example messages both sides test against) | JSON |
 

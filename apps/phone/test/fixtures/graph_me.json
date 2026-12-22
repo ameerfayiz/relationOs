@@ -1,0 +1,88 @@
+{
+  "edges": [
+    {
+      "a": 0,
+      "a_name": "me",
+      "attrs": null,
+      "b": 2,
+      "b_name": "Meera",
+      "edge_id": 3,
+      "relation": "friend"
+    },
+    {
+      "a": 0,
+      "a_name": "me",
+      "attrs": null,
+      "b": 1,
+      "b_name": "Arjun Rao",
+      "edge_id": 1,
+      "relation": "friend"
+    },
+    {
+      "a": 2,
+      "a_name": "Meera",
+      "attrs": null,
+      "b": 4,
+      "b_name": "Book club",
+      "edge_id": 5,
+      "relation": "member_of"
+    },
+    {
+      "a": 1,
+      "a_name": "Arjun Rao",
+      "attrs": null,
+      "b": 4,
+      "b_name": "Book club",
+      "edge_id": 4,
+      "relation": "member_of"
+    },
+    {
+      "a": 2,
+      "a_name": "Meera",
+      "attrs": null,
+      "b": 3,
+      "b_name": "Zoho",
+      "edge_id": 2,
+      "relation": "works_at"
+    }
+  ],
+  "more": false,
+  "nodes": [
+    {
+      "hint": null,
+      "id": 0,
+      "importance": 1.0,
+      "kind": "self",
+      "name": "me"
+    },
+    {
+      "hint": "your friend",
+      "id": 1,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Arjun Rao"
+    },
+    {
+      "hint": "your friend",
+      "id": 2,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Meera"
+    },
+    {
+      "hint": "Arjun Rao member of",
+      "id": 4,
+      "importance": 1.0,
+      "kind": "group",
+      "name": "Book club"
+    },
+    {
+      "hint": "Meera works at",
+      "id": 3,
+      "importance": 1.0,
+      "kind": "org",
+      "name": "Zoho"
+    }
+  ],
+  "path": null
+}

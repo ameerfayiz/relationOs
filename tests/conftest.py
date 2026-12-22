@@ -62,11 +62,26 @@ class V1Engine(Engine):
     files: the current engine reads and writes columns later migrations added
     (note `client_key`, v3; note `client_fingerprint`/`revises_note_id` and
     `tenant.generation`, v4; fact `interaction`, v6; pending_reference
-    `extraction`, v10; er_log `note_id`, v13), which a v1 file does not
+    `extraction`, v10; er_log `note_id`, v13; alias `status` and its notes,
+    v17), which a v1 file does not
     have. Each later
     migration that adds a column the engine touches extends this double, so the
     upgrade tests keep starting from data an old release could really have
     written."""
+
+    def __init__(self, con, *args, **kw):
+        # Every name read and write goes through alias columns v17 added. A
+        # TEMP view on this connection answers for them (every name active)
+        # over the v1 table; the file itself keeps its v1 shape.
+        con.execute("CREATE TEMP VIEW IF NOT EXISTS alias AS SELECT rowid AS "
+                    "rowid, tenant_id, entity_id, name, 'active' AS status, "
+                    "NULL AS source_note_id, NULL AS retracted_note_id "
+                    "FROM main.alias")
+        con.execute("CREATE TEMP TRIGGER IF NOT EXISTS alias_v1 INSTEAD OF "
+                    "INSERT ON alias BEGIN INSERT OR IGNORE INTO "
+                    "main.alias(tenant_id, entity_id, name) VALUES("
+                    "NEW.tenant_id, NEW.entity_id, NEW.name); END")
+        super().__init__(con, *args, **kw)
 
     def _read_generation(self):              # tenant.generation is v4
         return 0

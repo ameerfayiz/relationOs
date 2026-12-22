@@ -64,23 +64,6 @@ class ApiClient {
 
   Future<Json> delete(String path) => _send('DELETE', path);
 
-  /// A multipart upload (a voice note): one file field plus text fields.
-  Future<Json> upload(String path,
-      {required String field,
-      required List<int> bytes,
-      required String filename,
-      Map<String, String> fields = const {},
-      String? key}) {
-    return _withRenewal(() async {
-      final request = http.MultipartRequest('POST', _uri(path, const {}))
-        ..headers.addAll(await _headers(key))
-        ..fields.addAll(fields)
-        ..files.add(http.MultipartFile.fromBytes(field, bytes,
-            filename: filename));
-      return http.Response.fromStream(await _http.send(request));
-    });
-  }
-
   Future<Json> _send(String method, String path,
       {Map<String, Object?> query = const {}, Object? body, String? key}) {
     return _withRenewal(() async {
@@ -93,6 +76,17 @@ class ApiClient {
       return http.Response.fromStream(await _http.send(request));
     });
   }
+
+  /// A file, as a multipart form (the server's imports).
+  Future<Json> upload(String path, String filename, List<int> bytes,
+          {Map<String, String> fields = const {}}) =>
+      _withRenewal(() async {
+        final request = http.MultipartRequest('POST', _uri(path, const {}))
+          ..headers.addAll(await _headers(null))
+          ..fields.addAll(fields)
+          ..files.add(http.MultipartFile.fromBytes('file', bytes, filename: filename));
+        return http.Response.fromStream(await _http.send(request));
+      });
 
   Future<Json> _withRenewal(Future<http.Response> Function() call) async {
     var response = await _guard(call);

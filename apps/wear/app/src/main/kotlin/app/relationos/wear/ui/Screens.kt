@@ -33,6 +33,7 @@ import app.relationos.protocol.Quiet
 import app.relationos.protocol.Reply
 import app.relationos.protocol.Request
 import app.relationos.protocol.Select
+import app.relationos.protocol.Shelf
 import app.relationos.protocol.Snooze
 import app.relationos.protocol.SnoozeBy
 import app.relationos.protocol.Status
@@ -77,6 +78,7 @@ fun HomeScreen(
     onTalk: (String) -> Unit,
     onItem: (Int) -> Unit,
     onQuestion: (Int) -> Unit,
+    onShow: (Shelf) -> Unit,
 ) {
     val talk = rememberTalk(stringResource(R.string.listening_prompt), onTalk)
     val questions = today?.questions.orEmpty()
@@ -124,7 +126,25 @@ fun HomeScreen(
                 }
             }
         }
+        if (today?.signedIn == true) {
+            item { ListHeader { Text(stringResource(R.string.look_at)) } }
+            Shelf.entries.forEach { shelf ->
+                item {
+                    OutlinedButton(
+                        onClick = { onShow(shelf) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(stringResource(labelOf(shelf))) },
+                    )
+                }
+            }
+        }
     }
+}
+
+private fun labelOf(shelf: Shelf) = when (shelf) {
+    Shelf.TODOS -> R.string.todos
+    Shelf.WEEK -> R.string.week
+    Shelf.ROUTINES -> R.string.routines
 }
 
 /** One thing on today, with the buttons its kind has (the phone's Today chips). */
@@ -211,7 +231,7 @@ private fun TransformingLazyColumnScope.whichItems(question: Question, onAct: (M
 
 /** What the phone said back: the receipt, an answer, or a question. */
 @Composable
-fun ResultScreen(outcome: Outcome?, onAct: (Make) -> Unit, onClose: () -> Unit) {
+fun ResultScreen(outcome: Outcome?, shown: Shelf?, onAct: (Make) -> Unit, onClose: () -> Unit) {
     val reply = (outcome as? Outcome.Answered)?.reply
     if (reply == null) {
         Column(
@@ -239,14 +259,14 @@ fun ResultScreen(outcome: Outcome?, onAct: (Make) -> Unit, onClose: () -> Unit) 
         }
         reply.lines.forEach { line -> item { Centered("· $line", MaterialTheme.typography.labelSmall) } }
         if (reply.offers.isNotEmpty()) {
-            item { ListHeader { Text(stringResource(R.string.finish_this)) } }
+            item { ListHeader { Text(stringResource(if (shown == null) R.string.finish_this else R.string.tap_when_done)) } }
             reply.offers.forEach { offer ->
                 item {
                     FilledTonalButton(
                         onClick = { onAct { id -> Done(id, offer.factId) } },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text(stringResource(R.string.yes_done)) },
-                        secondaryLabel = { Text(offer.text, maxLines = 2) },
+                        label = { Text(if (shown == null) stringResource(R.string.yes_done) else offer.text, maxLines = 2) },
+                        secondaryLabel = if (shown == null) ({ Text(offer.text, maxLines = 2) }) else null,
                     )
                 }
             }

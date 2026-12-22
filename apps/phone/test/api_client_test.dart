@@ -148,20 +148,4 @@ void main() {
     await expectLater(c.get('/x'), throwsA(isA<SignedOut>()));
     expect(calls, 1);
   });
-
-  test('a voice note is multipart with its key', () async {
-    late http.BaseRequest seen;
-    final c = ApiClient(
-        server: Uri.parse('https://x.test'),
-        credential: const NoCredential(),
-        client: MockClient.streaming((request, body) async {
-          seen = request;
-          final bytes = await body.toBytes();
-          expect(String.fromCharCodes(bytes), contains('filename="note.m4a"'));
-          return http.StreamedResponse(Stream.value('{"facts": []}'.codeUnits), 200);
-        }));
-    await RelationApi(c).audioNote([1, 2, 3], 'note.m4a', key: 'app:v');
-    expect(seen.url.path, '/v1/notes/audio');
-    expect(seen.headers['Idempotency-Key'], 'app:v');
-  });
 }

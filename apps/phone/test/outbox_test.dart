@@ -24,14 +24,14 @@ class _Server {
     final f = failNext ?? failAlways;
     failNext = null;
     if (f != null) throw f;
-    final text = c.text ?? 'voice:${c.audioPath}';
+    final text = c.text;
     if (refuse[text] case final why?) throw Refused(422, why);
     if (!saved.contains(c.key)) saved.add(c.key);
     return {'intent': 'note', 'text': text, 'key': c.key};
   }
 }
 
-Capture _say(String text) => Capture.text(text, key: newActionKey());
+Capture _say(String text) => Capture(text, key: newActionKey());
 
 void main() {
   late _Server server;
@@ -43,7 +43,7 @@ void main() {
         store: store,
         send: server.send,
         backoff: (_) => const Duration(hours: 1),     // tests drain by hand
-        onDelivered: (c, _) => delivered.add(c.text ?? c.key),
+        onDelivered: (c, _) => delivered.add(c.text),
       );
 
   setUp(() {
@@ -152,23 +152,20 @@ void main() {
     expect(delivered, ['a', 'b']);
   });
 
-  test('a voice note keeps its file until delivered, then the file is gone', () async {
-    final dir = await Directory.systemTemp.createTemp('voice');
+  test('a queue left by the build that recorded audio still opens', () async {
+    final dir = await Directory.systemTemp.createTemp('outbox');
     addTearDown(() => dir.delete(recursive: true));
-    final file = File('${dir.path}/n.m4a')..writeAsBytesSync([1, 2, 3]);
-    server.failAlways = const Offline();
-    await outbox.submit(Capture.audio(file.path, key: newActionKey()));
-    expect(file.existsSync(), isTrue);
-    server.failAlways = null;
-    await outbox.drain();
-    expect(file.existsSync(), isFalse);
+    final file = File('${dir.path}/outbox.json')..writeAsStringSync(
+        '[{"key":"app:1","text":null,"audio":"/voice/1.m4a","revises":null,"at":1,"failure":null},'
+        '{"key":"app:2","text":"met Leena","audio":null,"revises":null,"at":2,"failure":null}]');
+    expect((await FileOutboxStore(file).load()).map((c) => c.text), ['met Leena']);
   });
 
   test('a file store replaces the queue whole and reads it back', () async {
     final dir = await Directory.systemTemp.createTemp('outbox');
     addTearDown(() => dir.delete(recursive: true));
     final fileStore = FileOutboxStore(File('${dir.path}/q/outbox.json'));
-    final c = Capture.text('remind me to pay rent on the 1st',
+    final c = Capture('remind me to pay rent on the 1st',
         key: 'app:1', revises: 'app:0');
     await fileStore.save([c]);
     final back = (await fileStore.load()).single;

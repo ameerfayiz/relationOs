@@ -1,8 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- The server (/v1) and Google sign-in. -->
     <uses-permission android:name="android.permission.INTERNET"/>
-    <!-- Voice notes: asked for the first time the user taps the mic. -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <!-- allowBackup off: the session's refresh token must never leave the
          device in a cloud backup (a copy is what ends a session). -->
     <application

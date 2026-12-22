@@ -10,18 +10,30 @@
       "relation": "friend"
     }
   ],
+  "more": false,
   "nodes": [
     {
+      "hint": null,
       "id": 0,
       "importance": 1.0,
       "kind": "self",
       "name": "me"
     },
     {
+      "hint": "your friend",
       "id": 1,
       "importance": 1.0,
       "kind": "person",
       "name": "Arjun Rao"
+    }
+  ],
+  "path": [
+    {
+      "id": 1,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Arjun Rao",
+      "relation": "friend"
     }
   ]
 }

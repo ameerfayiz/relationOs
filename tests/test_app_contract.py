@@ -114,6 +114,18 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
     out["card"] = call("GET", "/facts", entity_id=arjun, limit=20)
     out["card_me"] = call("GET", "/facts", person="me", limit=20)
     out["graph"] = call("GET", "/graph", entity_id=arjun)
+    call("POST", "/message", {"text": "person: Meera; org: Zoho; edge: Meera works_at Zoho; "
+                                      "edge: me friend Meera"}, keyed=True)
+    call("POST", "/message", {"text": f"person: Meera; fam: birthday @1990-{soon[5:]} "
+                                      "!yearly"}, keyed=True)
+    call("POST", "/circles/tag", {"members": ["Arjun Rao", "Meera"],
+                                  "circle": "Book club"}, keyed=True)
+    out["graph_me"] = call("GET", "/graph", person="me", depth=2)
+    zoho = next(e["id"] for e in call("GET", "/entities", q="zoho")["entities"])
+    out["graph_far"] = call("GET", "/graph", entity_id=zoho)
+    out["circles"] = call("GET", "/entities", kind="group", limit=50)
+    out["todos"] = call("GET", "/facts", open=True, limit=50)
+    out["agenda_month"] = call("GET", "/agenda", days=31)
     out["agenda"] = call("GET", "/agenda", days=7)
     out["routines"] = call("GET", "/routines")
     out["notes_search"] = call("GET", "/notes", q="tripod")
@@ -125,6 +137,13 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
                          {"by": "1h"})
     loop = next(f for f in out["card"]["facts"] if f["is_loop"])
     out["resolve"] = call("POST", f"/loops/{loop['fact_id']}/resolve")
+    call("POST", "/alias", {"name": "Meera", "alias": "Meeru"})
+    out["message_correction"] = call(
+        "POST", "/message", {"text": "Meeru is not Meera's name"}, keyed=True)
+    later = (now + dt.timedelta(days=9)).date().isoformat()
+    moved = call("POST", "/correct", {
+        "text": f"person: Arjun Rao; hea: knee surgery @{later}"}, keyed=True)
+    out["fact_history"] = call("GET", f"/facts/{moved['facts'][0]['id']}")
     out["auth_sessions"] = call("GET", "/auth/sessions")
     out["auth_link"] = call("POST", "/auth/link")
     return out
@@ -214,6 +233,12 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert live["card"]["contacts"] and live["card"]["gifts"]
     assert live["agenda"]["items"] and live["routines"]["routines"]
     assert live["notes_search"]["notes"]
+    assert [n["name"] for n in live["message_correction"]["retired_names"]] == ["Meeru"]
+    assert live["graph_me"]["edges"] and live["graph_me"]["path"] is None
+    assert len(live["graph_far"]["path"]) == 2      # you -> Meera -> Zoho
+    assert live["todos"]["total"] == len(live["todos"]["facts"]) > 0
+    assert any(i["recurrence"] == "yearly" for i in live["agenda_month"]["items"])
+    assert live["circles"]["entities"] and len(live["fact_history"]["sources"]) == 2
 
 
 def _placeholders(value):

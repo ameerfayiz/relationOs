@@ -305,6 +305,32 @@ ROLE_WALK = {
     "created": "subject",        # "Deep Work's author" → entity_a
 }
 
+# What each end of a directed relation is to the other, for a chain or a map
+# read from one side: (the object to the subject, the subject to the object).
+# "Arjun works_at Zoho": from Arjun, Zoho is his workplace; from Zoho, he works
+# there. The symmetric relations (ROLE_WALK "either") read the same both ways.
+RELATION_ENDS = {
+    "parent": ("child", "parent"), "child": ("parent", "child"),
+    "works_at": ("workplace", "works there"),
+    "studied_at": ("place of study", "studied there"),
+    "member_of": ("circle", "member"), "leads": ("led by them", "leads it"),
+    "located_in": ("location", "located there"),
+    "reports_to": ("manager", "reports to them"),
+    "manages": ("managed by them", "manager"),
+    "client_of": ("supplier", "client"), "vendor_of": ("customer", "supplier"),
+    "invested_in": ("investment", "investor"), "advises": ("advisee", "advisor"),
+    "owns": ("theirs", "owner"), "recommended": ("recommended by them", "recommended it"),
+    "created": ("made by them", "made it"),
+}
+
+
+def relation_label(relation: str, forward: bool) -> str:
+    """What the far end of an edge is to the near one; `forward` = the near end
+    is the edge's subject. A relation outside the vocabulary reads as stored."""
+    ends = RELATION_ENDS.get(relation)
+    return ends[0 if forward else 1] if ends else relation.replace("_", " ")
+
+
 # Role words that flip the default org/place walk (object vs subject).
 _ROLE_WALK_OVERRIDE = {
     "employer": "object", "company": "object", "workplace": "object",
@@ -400,6 +426,13 @@ def mentions_self(text: str) -> bool:
     """Whether a user question explicitly refers to the note-taker."""
     tokens = set(re.findall(r"[a-z]+", text.lower()))
     return bool(tokens & _SELF_QUERY_TOKENS)
+
+
+def name_fact(name: str) -> str:
+    """The fact text that states a name — the extraction prompt's own wording
+    ("my name is Ameer" -> "name is Ameer"). A name and the fact stating it are
+    one claim: a correction that retires either retires both."""
+    return f"name is {name}"
 
 
 def is_self_mention(mention: str) -> bool:

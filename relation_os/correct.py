@@ -9,6 +9,10 @@
 Nothing is ever deleted or rewritten (invariant 1): a correction is a status
 flip plus a link. "Why did it once think this?" stays answerable forever.
 
+A NAME is corrected the same way ("its Ameer", "Amir is not my name"): the name
+flips stale through `Engine.retire_names` and the reply says which — only a
+correction retires a name; "I also go by Raju" adds one.
+
 Target selection mirrors ER's gray zone (invariant 3): a confident match is
 superseded automatically, an uncertain one is returned for the user to confirm.
 Never silently retract — deleting the wrong memory is worse than keeping both.
@@ -22,15 +26,16 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
-from . import embed
+from . import embed, er
 from .db import now
 from .engine import SEM_TOP_K
 # FUNCTIONAL_RELATIONS moved to extract.py (the relation vocabulary's one home:
 # ingest's conflict guard needs it too, and engine importing correct would be
 # upside-down). Re-exported here so existing callers keep their import path.
-from .extract import (FUNCTIONAL_RELATIONS, Extraction, is_self_mention,
-                      normalize_relation)
+from .extract import (FUNCTIONAL_RELATIONS, KIND_ORDER, Extraction,
+                      is_self_mention, name_fact, normalize_relation)
 
 # A relation with ONE current target: a new value replaces the old one.
 # Multi-valued relations (friend, knows, attended, member_of, client_of,
@@ -95,6 +100,53 @@ def detect_reattribution(text: str) -> dict | None:
     return None
 
 
+# ---- "that is not the name" phrasing ----
+# Three shapes, each split into whose name it is and the words DENIED. The
+# denied words are never parsed into names here: `_denied_names` looks for the
+# names that person actually holds among them, so any script and any filler
+# work, and a phrase that names nothing they hold ("I'm not happy") is nothing.
+_WHOSE = r"(?P<whose>my|his|her|their|[^\s,.;!?]+(?:\s+[^\s,.;!?]+)?['’]s)"
+_NOT = r"(?:\s+(?:is|are|was|were)\s+not|\s*(?:is|are|was|were)n['’]?t|\s+not)"
+_CLAUSE = re.compile(r"[.;!?\n]|\bnames?\b|\b(?:but|rather)\b", re.I)
+_REPLACED_BY = re.compile(
+    r"[.;!?\n]|\b(?:it['’]?s|but|rather|call|i['’]?m|i am|he['’]?s|she['’]?s)\b",
+    re.I)
+_NAME_DENIED_BEFORE = re.compile(          # "Meer and Amir is not my name"
+    rf"^(?P<denied>.*?){_NOT}\s+{_WHOSE}\s+(?:real\s+|actual\s+)?names?\b",
+    re.I | re.S)
+_NAME_DENIED_AFTER = (
+    re.compile(rf"\b{_WHOSE}\s+names?{_NOT}\s+(?P<denied>.+)$", re.I | re.S),
+    re.compile(                            # "his name is Shahal, not Sahal"
+        rf"\b{_WHOSE}\s+names?\s+(?:is|was)\s+(?P<right>[^.;,!?\n]*?),?\s+"
+        r"(?:and\s+|but\s+)?not\s+(?P<denied>.+)$",
+        re.I | re.S),
+    re.compile(r"\b(?:do\s+not|don['’]?t|stop|never)\s+call(?:ing)?\s+"
+               r"(?P<whose>me|him|her|them)\s+(?P<denied>.+)$", re.I | re.S))
+
+
+def detect_name_denial(text: str) -> tuple[str, str, str | None] | None:
+    """(whose, denied words, the right name when the sentence gives it) when the
+    correction says a name is not someone's, or None. The offline reading, and the net under the model's: resolution
+    (`RuleCorrector._denied_names`) decides whether it means anything."""
+    m = _NAME_DENIED_BEFORE.search(text)
+    if m:
+        return m["whose"], _CLAUSE.split(m["denied"])[-1], None
+    for pat in _NAME_DENIED_AFTER:
+        m = pat.search(text)
+        if m:
+            right = (m.groupdict().get("right") or "").strip() or None
+            return m["whose"], _REPLACED_BY.split(m["denied"])[0], right
+    return None
+
+
+class NameDrop(NamedTuple):
+    """One name a correction takes back from one entity, and the name it says
+    is right instead (None when it only denies)."""
+    entity_id: int
+    name: str
+    right: str | None = None
+
+
 @dataclass
 class PendingRetraction:
     """An uncertain target: the user decides. Mirrors ER's confirm chip."""
@@ -116,6 +168,8 @@ class CorrectionResult:
     # reattribution was understood but could not be applied safely.
     reattributed: dict | None = None
     hint: str | None = None
+    # Names taken back: {entity_id, entity (what they are called now), name}.
+    retired_names: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -140,6 +194,8 @@ class CorrectionPlan:
     retract_ids: list[int] = field(default_factory=list)
     use_llm: bool = False
     reattribute: dict | None = None
+    # Names the correction says are not theirs.
+    drop_names: list[NameDrop] = field(default_factory=list)
 
 
 class RuleCorrector:
@@ -165,18 +221,20 @@ class RuleCorrector:
         """DB read (under lock): the snapshot marker before the new truth.
         `prepared` = the note prepared outside the lock, when the caller has
         it already (the server does); else phase_b prepares it."""
-        return self._snapshot(), prepared
+        return self._snapshot(), prepared, self._denied_names(text)
 
     def phase_b(self, text: str, ctx) -> CorrectionPlan:
         """Prepare the note. RuleCorrector is only ever paired with RuleExtractor
         (config.build_corrector), so this is offline — no network target-select.
         `prepared` is built even when reattribution is detected: the detection
         is tentative, and phase_c's fallthrough needs the note."""
-        before, prepared = ctx
+        before, prepared, drops = ctx
         return CorrectionPlan(before=before,
                               prepared=prepared or self.eng.prepare_note(text),
                               retract_ids=[], use_llm=False,
-                              reattribute=detect_reattribution(text))
+                              reattribute=(None if drops
+                                           else detect_reattribution(text)),
+                              drop_names=drops)
 
     def phase_c(self, text: str, plan: CorrectionPlan,
                 request=None) -> CorrectionResult:
@@ -192,7 +250,69 @@ class RuleCorrector:
         note_id, new_rows, res = self._ingest_new(plan, request)
         self._retract_by_conflict(plan, new_rows, res)
         res.retracted_edges = self._retract_conflicting_edges(note_id)
+        self._retire_names(plan, res)
         return res
+
+    # ---- names ----
+    def _denied_names(self, text: str) -> list[NameDrop]:
+        """The names a "that is not my/his/Sahal's name" correction denies —
+        only names that one known person holds. Whose it
+        is resolves the way a note's mention does (SELF, an exact name, a
+        pronoun's one antecedent); no single answer is no reading."""
+        found = detect_name_denial(text)
+        if found is None:
+            return []
+        whose, denied, right = found
+        eng = self.eng
+        whose = re.sub(r"['’]s$", "", whose)
+        if is_self_mention(whose):
+            holders = [eng.self_id]
+        elif whose.lower() in ("his", "him", "her", "their", "them"):
+            holders = eng._last_note_people()
+        else:
+            # the pattern may have caught a leading word ("actually Sahal")
+            holders = next((h for name in (whose, whose.split()[-1])
+                            if (h := [i for kind in KIND_ORDER
+                                      for i in eng._exact_candidates(name, kind)])),
+                           [])
+        if len(holders) != 1:
+            return []
+        said = er.words(denied.casefold())
+        hits = []                              # (start, end, name) in the words
+        for name in eng.alias_names(holders[0]):
+            w = er.words(name.casefold())
+            hits += [(i, i + len(w), name) for i in range(len(said) - len(w) + 1)
+                     if w and said[i:i + len(w)] == w]
+        # "Amir Khan" denied is not "Amir" denied: the longest name wins.
+        return [NameDrop(holders[0], n, right) for a, b, n in hits
+                if not any(c <= a and b <= d and d - c > b - a for c, d, _ in hits)]
+
+    def _retire_names(self, plan: CorrectionPlan, res: CorrectionResult) -> None:
+        """Retire the names this correction takes back, after its new truth is
+        written (so a replacement can become the name they are shown under):
+        those it denies, and those whose stating fact it retracted — "name is
+        Amir" superseded by "name is Ameer" is one claim replaced, not two —
+        unless the correction itself gives that name."""
+        eng, ext = self.eng, plan.prepared.extraction
+        given = {a.strip().casefold() for names in ext.aliases.values()
+                 for a in names if a}
+        drops = [(d.entity_id, d.name) for d in plan.drop_names]
+        if res.retracted_facts:
+            for r in eng.con.execute(
+                    "SELECT entity_id, text FROM fact WHERE tenant_id=? AND id IN "
+                    f"({','.join('?' * len(res.retracted_facts))})",
+                    (eng.tenant_id, *res.retracted_facts)).fetchall():
+                drops += [(r["entity_id"], n)
+                          for n in eng.alias_names(r["entity_id"])
+                          if n.casefold() not in given
+                          and name_fact(n).casefold() == r["text"].casefold()]
+        if not drops:
+            return
+        res.retired_names, kept = eng.retire_names(drops, res.note_id)
+        if kept:
+            who = " and ".join(k["name"] for k in kept)
+            res.hint = (f"{who} is the only name I have there — tell me the "
+                        f"right one and I'll swap it.")
 
     # ---- wrong-person reattribution ----
     def _apply_reattribution(self, text: str, reatt: dict,
@@ -275,8 +395,19 @@ class RuleCorrector:
         con = self.eng.con
         note_id = self.eng._new_note(plan.prepared.transcript, plan.prepared.ts,
                                      request)
+        # "His name is Shahal, not Sahal" is about one person's names, not about
+        # two people: both words are his, however the extractor listed them —
+        # read alone, either would mint somebody.
+        bindings: dict[str, int] = {}
+        for eid, name, right in plan.drop_names:
+            if name.casefold() not in {n.casefold() for n in self.eng.alias_names(eid)}:
+                continue                       # not a name they hold: says nothing
+            bindings[self.eng._reference_key(name)] = eid
+            if right:
+                bindings[self.eng._reference_key(right)] = eid
+                self.eng._apply_alias(eid, right, note_id)
         self.eng.ingest(plan.prepared.transcript, auto_confirm=True,
-                        note_id=note_id, prepared=plan.prepared)
+                        note_id=note_id, prepared=plan.prepared, bindings=bindings)
         new_rows = con.execute(
             "SELECT * FROM fact WHERE tenant_id=? AND source_note_id=?",
             (self.eng.tenant_id, note_id)).fetchall()
@@ -392,12 +523,19 @@ it replaces, with the user's new value (e.g. "Priya is moving to Berlin in
 April for a job at SAP"). null when the user's words state the claim in full,
 or assert nothing new.
 
+not_names: names from the "names on record" lines that the user says are NOT
+that person's — denied ("Amir is not my name", "stop calling her Dish") or
+replaced by the right spelling ("its Ameer" when Amir was misheard). Give the
+P id, the name as listed, and right = the name given instead (or null). A name ADDED beside the others ("I also go by
+Raju") removes none. Correcting a name is never wrong_person.
+
 Respond with ONLY this JSON, no markdown, no commentary:
-{{"retract_fact_ids":[1,2],"wrong_person":null,"restated":null}}"""
+{{"retract_fact_ids":[1,2],"wrong_person":null,"restated":null,"not_names":[{{"id":7,"name":"Amir","right":"Ameer"}}]}}"""
 
 
-# The answer carries a restated sentence beside the ids (~30 tokens).
+# The answer carries a restated sentence and the names beside the ids.
 RESTATE_MAX_TOKENS = 300
+NAMES_SHOWN = 8          # newest names per person the correction prompt lists
 
 
 class LLMCorrector:
@@ -425,13 +563,35 @@ class LLMCorrector:
         `prepared` (made outside the lock) carries the text's own vector, the
         query its content retrieval ranks by — so no embedding call is made
         under the lock. Without it, retrieval embeds here (offline default)."""
-        people = self.synth.detect_people(text)
-        context = ""
-        if people:
-            nearest = (None if prepared is None else
-                       self.eng.vectors().nearest(prepared.note_vec, SEM_TOP_K))
-            context = self.synth.context(text, people, nearest=nearest)
-        return context, self.fallback._snapshot(), prepared
+        eng, people = self.eng, self.synth.detect_people(text)
+        near = own = None
+        if prepared is not None:
+            near = eng.vectors().nearest(prepared.note_vec, SEM_TOP_K)
+        if not people:
+            # Nobody named ("no, Kochi", "its Ameer"): the correction is about
+            # the last thing said, which leads whatever is close in content —
+            # an empty context left the model nothing it could retract.
+            said = eng.last_said()
+            near = said + [i for i in near or [] if i not in said]
+            if prepared is not None:            # your own facts, ranked apart
+                own = eng.vectors(eng.self_id).nearest(prepared.note_vec, SEM_TOP_K)
+        context = self.synth.context(text, people, nearest=near, own_nearest=own)
+        ids = [eng.self_id, *(pid for pid, _ in people)]
+        if not people:
+            ids += eng._last_note_people()
+        return (context + self._name_lines(ids), self.fallback._snapshot(),
+                prepared, set(ids), self.fallback._denied_names(text))
+
+    def _name_lines(self, ids) -> str:
+        """The names a correction may take back, by the id it answers with:
+        yours, and those of whoever it is about (~10 tokens a person)."""
+        lines = []
+        for pid in dict.fromkeys(ids):
+            names = self.eng.alias_names(pid)[-NAMES_SHOWN:]
+            if names:
+                who = " (the user)" if pid == self.eng.self_id else ""
+                lines.append(f"P{pid}{who}: {', '.join(names)}")
+        return "\n# names on record:\n" + "\n".join(lines) if lines else ""
 
     def phase_b(self, text: str, ctx) -> CorrectionPlan:
         """Network (OUTSIDE lock): the target-selection LLM call AND extraction.
@@ -440,9 +600,10 @@ class LLMCorrector:
         deterministic reattribution patterns, so "that was another Sahal" still
         works when the model misbehaves."""
         from .llm import clean_json
-        context, before, prepared = ctx
+        context, before, prepared, about, denied = ctx
         prepared = prepared or self.eng.prepare_note(text)   # outside the lock
         reattribute = restated = None
+        drops: list[NameDrop] = []
         # The call stands outside the fallback: a provider that gave NO answer
         # raises its ProviderError to the server's one boundary (503, nothing
         # written, retried with the same key). Only an answer that cannot be
@@ -461,10 +622,18 @@ class LLMCorrector:
                                     if wp.get("moved_to") else None),
                     "other": bool(wp.get("other"))}
             restated = j.get("restated")
+            drops = [NameDrop(int(str(n["id"]).lstrip("Pp")), str(n["name"]).strip(),
+                              str(n["right"]).strip() if n.get("right") else None)
+                     for n in j.get("not_names") or []]
             use_llm = True
         except Exception:                                          # noqa: BLE001
-            ids, use_llm = [], False
-        if reattribute is None:
+            ids, drops, use_llm = [], [], False
+        # Only names of the people it was shown (an id is grounded or ignored);
+        # the deterministic reading runs beside it, as for wrong_person below.
+        drops = [d for d in drops if d.entity_id in about]
+        said = {(d.entity_id, d.name.casefold()) for d in drops}
+        drops += [d for d in denied if (d.entity_id, d.name.casefold()) not in said]
+        if reattribute is None and not drops:
             # The deterministic net runs regardless: a model that answered the
             # retract question correctly but missed the wrong-person reading
             # must not turn "another Sahal" into a lost correction. Tentative
@@ -482,7 +651,7 @@ class LLMCorrector:
                                              extract_from=restated.strip())
         return CorrectionPlan(before=before, prepared=prepared,
                               retract_ids=ids, use_llm=use_llm,
-                              reattribute=reattribute)
+                              reattribute=reattribute, drop_names=drops)
 
     def phase_c(self, text: str, plan: CorrectionPlan,
                 request=None) -> CorrectionResult:
@@ -506,4 +675,5 @@ class LLMCorrector:
                     self.eng.supersede_fact(fid, new_first)
                     res.retracted_facts.append(fid)
         res.retracted_edges = self.fallback._retract_conflicting_edges(note_id)
+        self.fallback._retire_names(plan, res)
         return res

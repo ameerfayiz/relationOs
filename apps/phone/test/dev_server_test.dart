@@ -19,6 +19,8 @@ import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:relationos/features/talk/composer.dart';
+
 import 'support.dart';
 
 const _token = 'a-token-of-24-characters!';
@@ -113,7 +115,8 @@ void main() {
     await tester.pumpWidget(MediaQuery(
       data: const MediaQueryData(disableAnimations: true),
       child: Services(api: api, account: account, outbox: outbox, changes: changes,
-          recorder: NoRecorder(), child: const RelationApp()),
+          dictation: FakeDictation(),
+          composer: Composer(), files: FakeFiles(), child: const RelationApp()),
     ));
     await account.start();
     Future<void> settle() async {           // Pip never stops moving
