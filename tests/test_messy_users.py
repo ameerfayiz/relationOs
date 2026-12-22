@@ -7966,6 +7966,126 @@ def test_a_hub_s_map_is_bounded_and_keeps_its_own_ties():
         left = [x for x in left if x not in joined]
 
 
+def _town(e, random, people):
+    """`people` friends of friends, a few hubs, an employer of most: the ids."""
+    from relation_os import er
+    ids = [er.create_entity(e.con, f"T{i}", random.choice(["person"] * 5 + ["org", "place"]),
+                            e.tenant_id) for i in range(people)]
+    ties = {(e.self_id if i < 12 else ids[random.randrange(i)], p)
+            for i, p in enumerate(ids)}
+    ties |= {(p, ids[3]) for p in ids[20:] if random.random() < .5}
+    e.con.executemany(
+        "INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,"
+        "created_at) VALUES(?,?,?,'friend',1,0)",
+        [(e.tenant_id, a, b) for a, b in ties if a != b])
+    return ids
+
+
+def test_a_map_asked_for_more_reaches_further_one_ring_at_a_time():
+    """The phone's map: every tie within `depth` hops up to `limit`, checked
+    against a plain walk; whatever is left out, all it draws hangs together."""
+    from collections import deque
+    from random import Random
+    rng = Random(5)
+    e = make_engine()
+    e.ingest("person: me; int: chess")
+    ids = _town(e, rng, 400)
+    ties = {(r[0], (r[1], r[2])) for r in e.con.execute(
+        "SELECT rowid, entity_a, entity_b FROM edge WHERE tenant_id=?", (e.tenant_id,))}
+    beside: dict[int, set[int]] = {}
+    for _, (a, b) in ties:
+        beside.setdefault(a, set()).add(b)
+        beside.setdefault(b, set()).add(a)
+    for _ in range(40):
+        root = rng.choice([e.self_id, *ids])
+        depth, limit = rng.randint(1, 6), rng.choice([5, 20, 90, 400, 3000])
+        far, queue = {root: 0}, deque([root])
+        while queue:
+            n = queue.popleft()
+            for m in beside[n]:
+                if m not in far:
+                    far[m] = far[n] + 1
+                    queue.append(m)
+        # A tie is drawn when it hangs off someone nearer than `depth`, or
+        # joins two of the first ring (a map of one hop shows those too).
+        within = {i for i, (a, b) in ties
+                  if min(far.get(a, 99), far.get(b, 99)) < depth
+                  or depth == 1 and far.get(a) == far.get(b) == 1}
+        m = e.neighborhood(root, depth, limit)
+        drawn = {x["id"] for x in m["edges"]}
+        assert len(drawn) == len(m["edges"]) == min(limit, len(drawn))
+        assert drawn <= {i for i, _ in ties}
+        if len(within) <= limit:
+            assert within <= drawn
+        else:
+            assert len(drawn) == limit and m["more"] is True
+        assert m["more"] or drawn >= within
+        # one piece, with the one asked about in it
+        reach, left = {root}, list(m["edges"])
+        while left:
+            joined = [x for x in left if reach & {x["entity_a"], x["entity_b"]}]
+            assert joined, "an island"
+            reach |= {i for x in joined for i in (x["entity_a"], x["entity_b"])}
+            left = [x for x in left if x not in joined]
+        assert {n["id"] for n in m["nodes"]} == reach
+
+
+def test_a_large_map_stays_cheap_and_leaves_the_hints_to_a_tap(tmp_path):
+    """Thousands on one map: the read seeks by node, never walks the tenant;
+    no per-node description; the server bounds what may be asked of it; a hub
+    of 40,000 is no statement too large; other users are on nobody's map."""
+    from random import Random
+    e = make_engine()
+    e.ingest("person: me; int: chess")
+    ids = _town(e, Random(2), 2500)
+    # someone else's town in the same file
+    other = make_engine("stranger", con=e.con)
+    _town(other, Random(9), 300)
+    traced: list[str] = []
+    e.con.set_trace_callback(traced.append)
+    m = e.neighborhood(e.self_id, 6, 3000)
+    e.con.set_trace_callback(None)
+    assert len(m["edges"]) == 3000 and m["more"] is True
+    assert {n["id"] for n in m["nodes"]} <= {e.self_id, *ids}
+    assert all(n["hint"] is None for n in m["nodes"])
+    # one read a node, and a handful for the rings
+    assert len(traced) < len(m["nodes"]) + 80
+    for sql in {q for q in traced if "json_each" in q}:
+        plan = [r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql)]
+        assert not any("SCAN e" in p.replace("SCAN json_each", "") or "edge_tenant" in p
+                       for p in plan), plan
+    small = e.neighborhood(ids[0], 1, 20)
+    assert any(n["hint"] for n in small["nodes"] if n["kind"] != "self")
+
+
+def test_a_reach_of_forty_thousand_is_one_statement():
+    e = make_engine()
+    e.con.executemany(
+        "INSERT INTO entity(tenant_id,kind,canonical_name,created_at) VALUES(?,'person',?,0)",
+        [(e.tenant_id, f"F{i}") for i in range(40_000)])
+    e.con.execute("INSERT INTO note(tenant_id,raw_transcript,created_at) VALUES(?,'x',0)",
+                  (e.tenant_id,))
+    e.con.execute(
+        "INSERT INTO edge(tenant_id,entity_a,entity_b,relation,source_note_id,created_at) "
+        "SELECT tenant_id, ?, id, 'friend', 1, 0 FROM entity "
+        "WHERE tenant_id=? AND kind='person'", (e.self_id, e.tenant_id))
+    m = e.neighborhood(e.self_id, 6, 3000)
+    assert len(m["edges"]) == 3000 and m["more"] is True
+
+
+def test_the_map_route_bounds_what_is_asked(tmp_path):
+    from tests.conftest import tenant_headers
+    client = _client(tmp_path)
+    h = tenant_headers(42)
+    client.post("/v1/notes", json={"text": "person: Arjun; edge: me friend Arjun"}, headers=h)
+    for q, code in (("depth=6&limit=3000", 200), ("limit=1", 200), ("depth=7", 422),
+                    ("depth=0", 422), ("limit=3001", 422), ("limit=0", 422),
+                    ("limit=-5", 422), ("limit=many", 422), ("limit=99999999999999999999", 422)):
+        assert client.get(f"/v1/graph?person=me&{q}", headers=h).status_code == code, q
+    assert len(client.get("/v1/graph?person=me&depth=6&limit=3000",
+                          headers=h).json()["edges"]) == 1
+
+
 def test_every_directed_relation_has_a_name_for_both_ends():
     from relation_os.extract import (RELATION_ENDS, RELATIONS, ROLE_WALK,
                                      relation_label)

@@ -127,7 +127,7 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
         "text": "person: Disha; edge: Disha spouse me"}, keyed=True)
     out["message_known"] = call("POST", "/message", {
         "text": "person: Disha; edge: me spouse Disha"}, keyed=True)
-    out["graph_me"] = call("GET", "/graph", person="me", depth=2)
+    out["graph_me"] = call("GET", "/graph", person="me", depth=6, limit=3000)
     zoho = next(e["id"] for e in call("GET", "/entities", q="zoho")["entities"])
     out["graph_far"] = call("GET", "/graph", entity_id=zoho)
     out["rename_taken"] = call("PUT", f"/entities/{meera}/name", {"name": "Disha"})

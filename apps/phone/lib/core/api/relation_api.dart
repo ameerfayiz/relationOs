@@ -77,10 +77,12 @@ class RelationApi {
   Future<PersonCard> me() async =>
       PersonCard(await client.get('/facts', query: {'person': 'me', 'limit': 20}));
 
-  /// Someone's ties; [depth] 2 adds their people's own (the map). Null is you.
-  Future<Graph> graph(int? entityId, {int depth = 1}) async =>
+  /// Someone's ties; [depth] adds their people's own, and theirs, up to
+  /// [limit] ties in all (the map). Null is you.
+  Future<Graph> graph(int? entityId, {int depth = 1, int? limit}) async =>
       Graph(await client.get('/graph', query: {
         'entity_id': entityId, 'person': entityId == null ? 'me' : null, 'depth': depth,
+        'limit': limit,
       }));
 
   Future<TodoPage> todos({int limit = 50, int? before}) async =>
