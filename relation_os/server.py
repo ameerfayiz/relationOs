@@ -224,6 +224,12 @@ class AckIn(BaseModel):
     ids: list[SqlInt] = Field(max_length=500)
 
 
+class NameIn(BaseModel):
+    name: str = Field(max_length=120)
+    keep_old: bool = True            # the old name still finds them
+    distinct: bool = False           # yes, another one of that name
+
+
 class ConfirmIn(BaseModel):
     dup_id: SqlInt
     target_id: SqlInt
@@ -715,6 +721,30 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                     else _note_response(eng, result))
             # So the client can offer a rhythm to someone who has none.
             return {**body, "every_days": eng.cadence_of(entity_id)}
+
+    @api.put("/entities/{entity_id}/name")
+    def rename(
+            entity_id: SqlInt, body: NameIn,
+            caller: db.Identity = CALLER,
+            idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
+    ):
+        """Retype what someone or something is called (`Engine.rename_entity`).
+        `renamed: false` + `candidates` = somebody else already is: join them
+        (`POST /confirm`) or send it again with `distinct`."""
+        eng, req, replay = _replay(caller, idempotency_key, "rename", str(entity_id),
+                                   body.name, str(body.keep_old), str(body.distinct))
+        with _relock(eng):
+            # Again under the write lock: a retry may have raced the original.
+            replay = replay or eng.replay_note(req)
+            if replay is not None:
+                return _replayed(eng, replay)[1]
+            try:
+                return {**eng.rename_entity(entity_id, body.name, body.keep_old,
+                                            body.distinct, req), "replayed": False}
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
 
     @api.post("/circles/tag")
     def tag(

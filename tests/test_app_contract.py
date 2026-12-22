@@ -130,6 +130,8 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
     out["graph_me"] = call("GET", "/graph", person="me", depth=2)
     zoho = next(e["id"] for e in call("GET", "/entities", q="zoho")["entities"])
     out["graph_far"] = call("GET", "/graph", entity_id=zoho)
+    out["rename_taken"] = call("PUT", f"/entities/{meera}/name", {"name": "Disha"})
+    out["rename"] = call("PUT", f"/entities/{zoho}/name", {"name": "Zoho Corp"}, keyed=True)
     out["card_org"] = call("GET", "/facts", entity_id=zoho, limit=20)
     out["circles"] = call("GET", "/entities", kind="group", limit=50)
     out["todos"] = call("GET", "/facts", open=True, limit=50)
@@ -256,6 +258,8 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert live["message_chitchat"]["intent"] == "chitchat"
     assert [p["name"] for p in live["message_named"]["named"]] == ["Disha"]
     assert [p["name"] for p in live["message_known"]["known"]] == ["Disha"]
+    assert live["rename"]["renamed"] and live["card_org"]["also"] == ["Zoho"]
+    assert [c["name"] for c in live["rename_taken"]["candidates"]] == ["Disha"]
     assert (live["card_org"]["touchable"], live["card_org"]["rhythmic"]) == (False, False)
     assert (live["card"]["touchable"], live["card"]["rhythmic"]) == (True, True)
     assert live["card"]["contacts"] and live["card"]["gifts"]

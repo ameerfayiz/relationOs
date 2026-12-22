@@ -1,4 +1,7 @@
 {
+  "also": [
+    "Zoho"
+  ],
   "briefing": [],
   "contacts": [],
   "entity_id": 3,
@@ -7,7 +10,7 @@
   "gifts": [],
   "kind": "org",
   "last_touch": null,
-  "name": "Zoho",
+  "name": "Zoho Corp",
   "next_before": null,
   "rhythm": null,
   "rhythmic": false,

@@ -1,0 +1,13 @@
+{
+  "candidates": [],
+  "entity": {
+    "hint": "Meera works at",
+    "id": 3,
+    "kind": "org",
+    "name": "Zoho Corp"
+  },
+  "note_id": 15,
+  "renamed": true,
+  "replayed": false,
+  "was": "Zoho"
+}

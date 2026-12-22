@@ -280,6 +280,27 @@ async function peopleView() {
   show(h("div", { class: "bar" }, input, pick), list);
   await load();
 }
+// Rename: the server decides whether the name is somebody else's already.
+function renameForm(card) {
+  const name = h("input", { type: "text", value: card.name });
+  const keep = h("input", { type: "checkbox", checked: true });
+  const ask = h("div");
+  const send = async (distinct) => {
+    const said = { name: name.value.trim(), keep_old: keep.checked, distinct };
+    if (!said.name) return;
+    const r = await api("PUT", `/entities/${card.entity_id}/name`, said, newKey());
+    if (r.renamed) { toast(`✎ ${r.entity.name}`); go("person", card.entity_id, false); return; }
+    ask.replaceChildren(h("p", { class: "small" }, `There is already a ${said.name}. The same one?`),
+      h("div", { class: "chips" }, r.candidates.map((c) =>
+        h("button", { class: "chip primary", onclick: guard(async () => {
+          await api("POST", "/confirm", { dup_id: card.entity_id, target_id: c.id });
+          toast("✓ joined"); go("person", c.id, false);
+        }) }, `yes, join with ${c.name}${c.hint ? ` (${c.hint})` : ""}`)),
+        h("button", { class: "chip", onclick: guard(() => send(true)) }, "no, a different one")));
+  };
+  return [name, h("label", { class: "small" }, keep, ` still answer to “${card.name}”`),
+    h("div", { class: "bar" }, h("button", { class: "chip primary", onclick: guard(() => send(false)) }, "save")), ask];
+}
 function personRows(rows) {
   return rows.map((e) => h("div", { class: "row tap", onclick: () => go("person", e.id) },
     h("div", { class: "grow" },
@@ -316,7 +337,13 @@ async function person(id) {
   // The server says who you talk to (`touchable`: people) and what a rhythm can
   // be set on (`rhythmic`: people and circles). A company's, a place's or a
   // thing's page is its facts and connections.
-  nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind)));
+  const editor = h("div", { class: "card", hidden: true });
+  nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind), " ",
+    card.kind === "self" ? null : h("button", { class: "chip", onclick: () => {
+      editor.hidden = !editor.hidden;
+      if (!editor.hidden) editor.replaceChildren(...renameForm(card));
+    } }, "✏️ rename")), editor);
+  if (card.also.length) nodes.push(h("div", { class: "small muted" }, "also: " + card.also.join(", ")));
   if (card.rhythmic) nodes.push(h("div", { class: "small muted" },
     card.touchable ? `${touchLine(card.last_touch)} · ${rhythm}` : rhythm));
   if (card.touchable) nodes.push(h("div", { class: "chips" }, touchChips(id)));

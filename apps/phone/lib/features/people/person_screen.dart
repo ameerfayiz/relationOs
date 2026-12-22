@@ -8,28 +8,52 @@ import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
 import '../today/actions.dart';
 import 'map_view.dart';
+import 'rename.dart';
 import 'why_screen.dart';
 
 /// One person (or thing, or circle): the card the server builds — the
 /// top-3 briefing, the rhythm, the last touch, contacts, gifts — their
-/// connections (`GET /graph`) and their timeline, newest first.
-class PersonScreen extends StatelessWidget {
+/// connections (`GET /graph`) and their timeline, newest first. The pencil
+/// renames it, whatever it is.
+class PersonScreen extends StatefulWidget {
   const PersonScreen(this.entityId, this.name, {super.key});
 
   final int entityId;
+
+  /// What it was called where it was tapped, shown until the card is here.
   final String name;
+
+  @override
+  State<PersonScreen> createState() => _PersonScreenState();
+}
+
+class _PersonScreenState extends State<PersonScreen> {
+  PersonCard? _card;
 
   @override
   Widget build(BuildContext context) {
     final api = Services.of(context).api;
+    final entityId = widget.entityId;
+    final card = _card;
     return Scaffold(
-      appBar: AppBar(title: Text(name)),
+      appBar: AppBar(
+        title: Text(card?.name ?? widget.name),
+        actions: [
+          if (card != null && card.kind != 'self')
+            IconButton(
+              tooltip: 'Rename',
+              icon: const Icon(Icons.edit_rounded),
+              onPressed: () => rename(context, card),
+            ),
+        ],
+      ),
       body: Loader<(PersonCard, Graph, List<EntityRow>)>(
         load: () async {
           final (card, graph) = await (api.card(entityId), api.graph(entityId)).wait;
           final members = card.kind == 'group'
               ? (await api.entities(circle: entityId, limit: 100)).entities
               : const <EntityRow>[];
+          if (mounted) setState(() => _card = card);
           return (card, graph, members);
         },
         builder: (context, data, _) => _Card(data.$1, data.$2, data.$3),
@@ -79,6 +103,7 @@ class _Card extends StatelessWidget {
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(card.name, style: Txt.title),
               if (card.kind != 'person') Text(card.kind, style: Txt.small),
+              if (card.also.isNotEmpty) Text('also ${card.also.join(', ')}', style: Txt.small),
               if (status.isNotEmpty) Text(status, style: Txt.small),
             ]),
           ),

@@ -345,7 +345,8 @@ void main() {
       (tester) async {
     final s = FakeServer()..answers['GET /v1/facts'] = fixture('card_org');
     await _show(tester, const PersonScreen(1, 'Zoho'), server: s);
-    expect(find.text('Zoho'), findsWidgets);
+    expect(find.text('Zoho Corp'), findsWidgets);
+    expect(find.text('also Zoho'), findsOneWidget);
     for (final gone in ['Called', 'Met', 'Messaged', 'Monthly', 'KEEP IN TOUCH',
         'no conversation logged yet']) {
       expect(find.textContaining(gone), findsNothing, reason: gone);
@@ -363,6 +364,114 @@ void main() {
     expect(find.text('I already have that'), findsOneWidget);
     expect(find.textContaining('Disha · your spouse', findRichText: true), findsNWidgets(2));
     expect(find.textContaining('Nothing worth saving'), findsNothing);
+  });
+
+  group('the pencil', () {
+    // Meera's page on a server where a Disha exists already.
+    FakeServer server(String kind, {bool taken = false}) {
+      var name = 'Meera';
+      return FakeServer()
+        ..answers['GET /v1/facts'] =
+            ((Seen r) => {...fixture('card_org'), 'kind': kind, 'name': name})
+        ..answers['POST /v1/confirm'] = {'entity_id': 5}
+        ..prefixAnswers['PUT /v1/entities/'] = (Seen r) {
+          final said = r.body! as Json;
+          if (taken && said['distinct'] != true) return fixture('rename_taken');
+          name = said['name']! as String;
+          return {...fixture('rename'), 'entity': {'name': name, 'hint': null}};
+        };
+    }
+
+    Future<void> retype(WidgetTester tester, String name) async {
+      await tester.tap(find.byTooltip('Rename'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), name);
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+    }
+
+    Iterable<Json> sent(FakeServer s) =>
+        s.seen.where((r) => r.method == 'PUT').map((r) => r.body! as Json);
+
+    for (final kind in ['person', 'org', 'place', 'event', 'group', 'thing']) {
+      testWidgets('renames a $kind, and the page says the new name', (tester) async {
+        final s = await _show(tester, const PersonScreen(1, 'Meera'), server: server(kind));
+        await retype(tester, '  Zoho Corp ');
+        expect(sent(s).single, {'name': 'Zoho Corp', 'keep_old': true, 'distinct': false});
+        expect(s.seen.firstWhere((r) => r.method == 'PUT').key, isNotNull);
+        expect(find.widgetWithText(AppBar, 'Zoho Corp'), findsOneWidget);
+      });
+    }
+
+    testWidgets('not on your own page', (tester) async {
+      await _show(tester, const PersonScreen(1, 'me'), server: server('self'));
+      expect(find.byTooltip('Rename'), findsNothing);
+    });
+
+    testWidgets('the old name can be let go', (tester) async {
+      final s = await _show(tester, const PersonScreen(1, 'Meera'), server: server('person'));
+      await tester.tap(find.byTooltip('Rename'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('still means them'));
+      await tester.enterText(find.byType(TextField), 'Mira');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(sent(s).single['keep_old'], false);
+    });
+
+    testWidgets('nothing typed, nothing changed or cancelled: nothing sent', (tester) async {
+      final s = await _show(tester, const PersonScreen(1, 'Meera'), server: server('person'));
+      await retype(tester, '   ');
+      await retype(tester, 'Meera');
+      await tester.tap(find.byTooltip('Rename'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(sent(s), isEmpty);
+    });
+
+    testWidgets('a name already taken: never mind writes nothing', (tester) async {
+      final s = await _show(tester, const PersonScreen(1, 'Meera'),
+          server: server('person', taken: true));
+      await retype(tester, 'Disha');
+      expect(find.text('You already have a Disha. The same one?'), findsOneWidget);
+      expect(find.textContaining('your spouse'), findsOneWidget);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+      expect(sent(s), hasLength(1));
+      expect(_calls(s, 'POST', '/v1/confirm'), isEmpty);
+    });
+
+    testWidgets('a different one keeps its own page', (tester) async {
+      final s = await _show(tester, const PersonScreen(1, 'Meera'),
+          server: server('person', taken: true));
+      await retype(tester, 'Disha');
+      await tester.tap(find.text('No, a different one'));
+      await tester.pumpAndSettle();
+      expect(sent(s).map((b) => b['distinct']), [false, true]);
+      final keys = s.seen.where((r) => r.method == 'PUT').map((r) => r.key).toSet();
+      expect(keys, hasLength(2));        // another request, another key
+      expect(find.widgetWithText(AppBar, 'Disha'), findsOneWidget);
+    });
+
+    testWidgets('the same one is joined, and the page that stays is shown', (tester) async {
+      final s = await _show(tester, const PersonScreen(1, 'Meera'),
+          server: server('person', taken: true));
+      final card = (fixture('card_org')['entity_id']! as num).toInt();
+      await retype(tester, 'Disha');
+      await tester.tap(find.textContaining('Yes, join with Disha'));
+      await tester.pumpAndSettle();
+      expect(_calls(s, 'POST', '/v1/confirm').single.body, {'dup_id': card, 'target_id': 5});
+      expect(_calls(s, 'GET', '/v1/facts').last.query['entity_id'], '5');
+    });
+
+    testWidgets('no network: it says so and the name stands', (tester) async {
+      final s = server('person')..prefixAnswers['PUT /v1/entities/'] = 503;
+      await _show(tester, const PersonScreen(1, 'Meera'), server: s);
+      await retype(tester, 'Mira');
+      expect(find.widgetWithText(AppBar, 'Meera'), findsOneWidget);
+      expect(find.byType(SnackBar), findsOneWidget);
+    });
   });
 
   testWidgets('A stored number is called in the phone\'s own app; none installed says so',

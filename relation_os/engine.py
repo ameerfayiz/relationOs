@@ -23,7 +23,9 @@ from .extract import (CATEGORIES, CHANNELS, DEFINITE_ROLES, FUNCTIONAL_RELATIONS
                       INTERACTION_TEXT, INTERACTIONS, KIND_ORDER, KINDS,
                       NESTED_RELATIONS, RECURRENCES, ROLE_REF, ROLE_WALK, SOLE_ROLES,
                       Extraction, FactOut, FactParticipantOut, clean_edge_attrs,
-                      is_pronoun_mention, is_role_phrase, own_role, role_sense,
+                      RELATION_OBJECT_KINDS, is_description, is_plain_word, is_pronoun_mention,
+                      is_role_phrase, named_outright, names_many, own_kind, own_noun,
+                      own_role, own_spelling, role_sense, said_mine,
                       is_self_mention, name_fact, normalize_event, normalize_extraction,
                       nearest_occurrence, normalize_interaction, normalize_relation,
                       date_label, occurrence_before, occurrence_from, occurrences,
@@ -292,6 +294,16 @@ class _Analysis:
     suspected_new: bool = False
     conflict: dict | None = None
     pronoun: bool = False
+
+
+@dataclass
+class _Naming:
+    """A note naming what the graph knew only by a description."""
+    name: str
+    kind: str
+    held: list[int]                  # the placeholders it may be
+    known_as: frozenset[str] = frozenset()    # plain words that describe it here
+    sure: bool = True                # False: the words leave it open — ask
 
 
 def _ordered_union(*id_lists: list[int]) -> list[int]:
@@ -1133,7 +1145,9 @@ class Engine:
                 # Already settled — by reference analysis, or by the user
                 # answering a parked question. Do not re-score it.
                 pid_of[ent.mention] = bound
-                self._learn_name(bound, ent.mention, note_id)
+                self._learn_name(bound, ent.mention, note_id, known_as=frozenset(
+                    own_spelling(noun, kind).casefold() for noun in
+                    map(own_noun, ext.aliases.get(ent.mention, [])) if noun))
             else:
                 r = er.resolve(self.con, ent.mention, transcript, kind, self.tenant_id,
                                embedder=self.embedder, note_vec=note_vec)
@@ -1160,7 +1174,7 @@ class Engine:
         # the resolvable ones; this is their safety net and the sole mechanism
         # for the correction/CLI path.
         self._bind_and_strip_pronouns(ext, bindings, pid_of)
-        self._fold_placeholders(ext, bindings, pid_of)
+        self._fold_placeholders(ext, transcript, bindings, pid_of)
 
         # Role-phrase references ("Arjun's daughter") are resolved HERE, never in
         # the entity loop above: normalize_extraction (B1) demotes them from
@@ -1181,7 +1195,9 @@ class Engine:
                                if self._reference_key(m) == key), None)
             if holder is None:
                 holder = self._materialize_role_endpoint(
-                    mention, pid_of, bindings, note_id, ts)
+                    mention, pid_of, bindings, note_id, ts,
+                    named=next((pid_of[a] for a in ext.aliases.get(mention, [])
+                                if a in pid_of), None))
             if holder is None:
                 continue
             pid_of[mention] = holder
@@ -1515,16 +1531,6 @@ class Engine:
         walk = role_walk(m.group("role"), relation)
         return self._walk_related(base_id, relation, walk)
 
-    # Role phrases where "X's <role>" denotes a PERSON related to X (kinship +
-    # close ties). When no holder exists yet — "Arjun's daughter" before the
-    # daughter is named — the holder is materialized as an anonymous person
-    # joined to X by the right edge, then named in place by a later note, rather
-    # than minted as a literal "Arjun's daughter" entity (invariant 10: a role
-    # phrase is a reference, never a name). Work/study/place roles are excluded:
-    # their holder is an org/place, or an anonymous "employee" is pure noise.
-    _ROLE_MATERIALIZE = {"parent", "child", "spouse", "sibling",
-                         "friend", "flatmate", "colleague", "knows"}
-
     def _resolve_base_id(self, base: str, pid_of: dict[str, int],
                          bindings: dict[str, int]) -> int | None:
         """The base of a role phrase → a single entity id, or None if it is
@@ -1549,16 +1555,19 @@ class Engine:
 
     def _materialize_role_endpoint(self, mention: str, pid_of: dict[str, int],
                                    bindings: dict[str, int], note_id: int,
-                                   ts: float) -> int | None:
-        """"Arjun's daughter" with no such holder yet → an anonymous person
-        joined to the resolved base by the correct edge. Returns the holder's id
+                                   ts: float, named: int | None = None) -> int | None:
+        """"Arjun's daughter" / "Arjun's company" with no such holder yet → an
+        anonymous entity of the kind the role denotes, joined to the resolved
+        base by the correct edge and named in place by a later note — never a
+        literal "Arjun's company" node (invariant 10). `named` = who this very
+        note says that is: they get the edge, nobody is made up. Returns the holder's id
         (a lone existing one, or the one just created), or None when the phrase
-        can't be materialized (non-kinship role, unknown/ambiguous base)."""
+        can't be materialized (unknown/ambiguous base)."""
         m = ROLE_REF.match(mention)
         if not m:
             return None
         relation = role_relation(m.group("role"))
-        if relation is None or relation not in self._ROLE_MATERIALIZE:
+        if relation is None:
             return None
         base_id = self._resolve_base_id(m.group("base").strip(), pid_of, bindings)
         if base_id is None:
@@ -1569,15 +1578,19 @@ class Engine:
             return holders[0]           # analysis normally binds this; be safe
         if len(holders) > 1:
             return None                 # ambiguous — leave for the ask path
-        # No holder: create an anonymous person, NO alias (the descriptor must
+        # No holder: create it anonymous, NO alias (the descriptor must
         # never enter blocking), and the edge that makes the role query find her.
-        new_id = er.create_entity(self.con, mention.strip(), "person",
-                                  self.tenant_id, alias=False)
+        kind = (RELATION_OBJECT_KINDS.get(relation, "person")
+                if walk == "object" else "person")
+        new_id = named if named is not None else er.create_entity(
+            self.con, mention.strip(), kind, self.tenant_id, alias=False)
         if walk == "parent_of_base":
             a, b, rel = new_id, base_id, "parent"     # new is base's parent
         elif walk == "child_of_base":
             a, b, rel = base_id, new_id, "parent"     # base is new's parent
-        else:                                          # spouse/sibling/friend/…
+        elif walk == "subject":                        # Zoho's employee
+            a, b, rel = new_id, base_id, relation
+        else:                                          # spouse/friend/his company
             a, b, rel = base_id, new_id, relation
         self.con.execute(
             "INSERT OR IGNORE INTO edge(tenant_id, entity_a, entity_b, relation,"
@@ -1595,7 +1608,13 @@ class Engine:
 
         `note_id` is the name's provenance — what the receipt reports and an
         edit takes back. A mere case variant of a name already held carries
-        none: the note declared nothing new."""
+        none: the note declared nothing new. What someone calls their own ("my
+        doctor") is kept in its one spelling, and one many people answer to
+        ("my friend") is nobody's name."""
+        if (noun := own_noun(alias)) is not None:
+            if names_many(noun):
+                return
+            alias = own_spelling(noun, self._entity_kind(entity_id) or "person")
         existed = self.con.execute(
             "SELECT 1 FROM alias WHERE tenant_id=? AND entity_id=? "
             "AND lower(name)=lower(?) AND status='active'",
@@ -1604,57 +1623,64 @@ class Engine:
                      note_id=None if existed else note_id)
         self._promote(entity_id, alias)
 
-    @staticmethod
-    def _is_placeholder_name(name: str) -> bool:
-        """A name that only says what someone is to somebody — "Arjun's
-        daughter", or the note-taker's own "wife" — until a real one is told."""
-        return is_role_phrase(name) or own_role(name) is not None
-
-    def _promote(self, entity_id: int, name: str) -> None:
-        """Show a person known only by a role under the real name just learned."""
+    def _promote(self, entity_id: int, name: str,
+                 known_as: frozenset[str] = frozenset()) -> None:
+        """Show something known only by a description ("wife", "my doctor", or
+        one of `known_as`, casefolded) under the real name just learned."""
         row = self.con.execute(
             "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
             (entity_id, self.tenant_id)).fetchone()
-        if (row and self._is_placeholder_name(row["canonical_name"])
-                and not self._is_placeholder_name(name)):
+        if (row and self._describes(row["canonical_name"], known_as)
+                and not self._describes(name, known_as)):
             self.con.execute(
                 "UPDATE entity SET canonical_name=? WHERE id=? AND tenant_id=?",
                 (name, entity_id, self.tenant_id))
 
+    @staticmethod
+    def _describes(name: str, known_as: frozenset[str] = frozenset()) -> bool:
+        return is_description(name) or name.casefold() in known_as
+
     def _learn_name(self, entity_id: int, mention: str, note_id: int | None,
-                    declared: bool = False) -> None:
+                    declared: bool = False,
+                    known_as: frozenset[str] = frozenset()) -> None:
         """A mention was tied to `entity_id`: remember it if it is a NAME.
         Aliases are what blocking searches, so an unrecorded one makes the same
         question come back forever. A role phrase is not a name (Abdul does not
-        go by "Disha's father"), nor is a role one person holds at a time ("my
-        wife" is whoever the spouse edge says). The first real name of someone
-        known only by a role is this note's to declare — it is the news."""
-        role = own_role(mention)
-        if self._is_role_reference(mention) or (
-                role is not None and role_relation(role) in SOLE_ROLES):
+        go by "Disha's father"), nor is a role one holds at a time ("my wife" is
+        whoever the spouse edge says) or many hold ("my friend"). The first real
+        name of someone or something known only by a description is this note's
+        to declare — it is the news."""
+        role, noun = own_role(mention), own_noun(mention)
+        if (self._is_role_reference(mention)
+                or role is not None and role_relation(role) in SOLE_ROLES
+                or noun is not None and names_many(noun)):
             return
-        if role is None and self._unnamed(entity_id):
+        if not self._describes(mention, known_as) and self._unnamed(entity_id, known_as):
             self._apply_alias(entity_id, mention, note_id)
+            self._promote(entity_id, mention, known_as)
         else:
             er.add_alias(self.con, entity_id, mention, self.tenant_id,
                          declared=declared)
 
-    def _unnamed(self, entity_id: int) -> bool:
-        """Known only by a role: "wife" before anyone said Disha."""
+    def _unnamed(self, entity_id: int,
+                 known_as: frozenset[str] = frozenset()) -> bool:
+        """Known only by what it is to someone: "wife" before anyone said Disha.
+        `known_as` = plain words the note at hand says are such a description
+        (a thing's "bike", which cannot say so itself)."""
         row = self.con.execute(
             "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=? "
-            "AND kind='person'", (entity_id, self.tenant_id)).fetchone()
-        return row is not None and all(map(
-            self._is_placeholder_name,
-            [row["canonical_name"], *self.alias_names(entity_id)]))
+            "AND kind<>'self'", (entity_id, self.tenant_id)).fetchone()
+        return row is not None and all(
+            self._describes(n, known_as)
+            for n in [row["canonical_name"], *self.alias_names(entity_id)])
 
     def own_role_people(self, mention: str) -> tuple[int | None, list[int]]:
-        """Who "wife" / "my dad" means, from the relationships the graph holds
-        of the note-taker: (the one person it surely is, everyone it may be) —
-        (None, []) when it is no such role or nobody recorded fits. A SOLE role
-        is whoever holds it. A KIN word is matched by sense against the role
-        words each relative answers to: Dad is the "father" meant, Mom is not,
-        and one never described either way may be."""
+        """Who "wife" / "my dad" — or what "my company" — means, from the
+        relationships the graph holds of the note-taker: (the one it surely is,
+        everyone it may be) — (None, []) when it is no such role or nobody
+        recorded fits. A SOLE role is whoever holds it. A KIN word is matched by
+        sense against the role words each holder answers to: Dad is the "father"
+        meant, Mom is not, and one never described either way may be."""
         role = own_role(mention)
         if role is None:
             return None, []
@@ -1677,55 +1703,84 @@ class Engine:
                 unsaid.append(pid)
         return same, unsaid
 
-    def _placeholders_named(self, ext: Extraction, bindings: dict[str, int],
+    def _placeholders_named(self, ext: Extraction, transcript: str,
+                            bindings: dict[str, int],
                             pid_of: dict[str, int] | None = None
-                            ) -> list[tuple[str, list[int]]]:
-        """(name, unnamed people it names) for every name the note relates to
-        someone by a role a placeholder already holds: "Disha is my wife" when
-        only "wife" is on record; "Priya is Arjun's wife" beside "Arjun's
-        wife". For a KIN relation the note must say which one (its role word,
-        kept as an alias by B19) — "Abdul is my father" never names Mom."""
+                            ) -> list[_Naming]:
+        """The placeholders this note gives a name to, found the two ways a
+        description can say who it means: through the RELATIONSHIP ("Disha is my
+        wife" when only "wife" is on record, "Arjun works at Zoho" beside
+        "Arjun's company") — for a KIN relation the note must say which one, so
+        "Abdul is my father" never names Mom — and through the WORDS, for a noun
+        no relation stands for ("my bike is a RE Meteor" beside "bike").
+
+        The words alone are sure when the note says who that IS ("my doctor is
+        Menon"); "Ravi is my uncle" beside a nameless "my uncle" may be another
+        one, which only the user can tell (invariant 3)."""
+        kinds = {self._reference_key(e.mention): e.kind for e in ext.entities}
         out = []
         for e in ext.edges:
             rel = normalize_relation(e.relation)
             if rel not in DEFINITE_ROLES:
                 continue
+            flip = {"parent": "child", "child": "parent"}
+            one_way = ROLE_WALK[rel] in ("object", "subject")    # works_at, reports_to
             for name, other, walk in (
-                    (e.a, e.b, {"parent": "parent_of_base", "child": "child_of_base"}),
-                    (e.b, e.a, {"parent": "child_of_base", "child": "parent_of_base",
-                                "reports_to": "object"})):
+                    (e.a, e.b, f"{rel}_of_base" if rel in flip else "either"),
+                    (e.b, e.a, f"{flip[rel]}_of_base" if rel in flip
+                     else "object" if one_way else "either")):
                 if (is_self_mention(name) or is_pronoun_mention(name)
-                        or self._is_placeholder_name(name)
-                        or rel == "reports_to" and name == e.a):
+                        or is_description(name) or one_way and name == e.a):
                     continue
                 owner = (self.self_id if is_self_mention(other)
                          else bindings.get(self._reference_key(other),
                                            (pid_of or {}).get(other)))
                 if owner is None:
                     continue
-                held = [h for h in self._walk_related(owner, rel, walk.get(rel, "either"))
-                        if self._unnamed(h)]
+                kind = kinds.get(self._reference_key(name), "person")
+                held = [h for h in self._walk_related(owner, rel, walk)
+                        if self._unnamed(h) and self._entity_kind(h) == kind]
                 if held and rel not in SOLE_ROLES:
                     said = [n for n in ext.aliases.get(name, ()) if own_role(n)]
                     held = self._by_sense(held, said[0])[0] if (
                         said and owner == self.self_id) else []
                 if held:
-                    out.append((name, held))
+                    out.append(_Naming(name, kind, held))
+        for name, nicks in ext.aliases.items():
+            if is_role_phrase(name):             # "Arjun's dad is Omar", Omar declared
+                held = [h for h in self._role_candidates(name, bindings) or ()
+                        if self._unnamed(h)]
+                out += [_Naming(n, kinds[self._reference_key(n)], held) for n in nicks
+                        if held and self._reference_key(n) in kinds]
+                continue
+            kind = kinds.get(self._reference_key(name), "person")
+            for noun in filter(None, map(own_noun, nicks)):
+                if is_self_mention(name) or own_role(f"my {noun}"):
+                    continue
+                spelled = own_spelling(noun, kind)
+                known_as = frozenset({spelled.casefold()})
+                held = [h for h in self._exact_candidates(spelled, kind)
+                        if self._unnamed(h, known_as)]
+                if held:
+                    out.append(_Naming(
+                        name, kind, held, known_as,
+                        sure=kind != "person" or named_outright(name, transcript)))
         return out
 
-    def _fold_placeholders(self, ext: Extraction, bindings: dict[str, int],
+    def _fold_placeholders(self, ext: Extraction, transcript: str,
+                           bindings: dict[str, int],
                            pid_of: dict[str, int]) -> None:
-        """The note names a placeholder with someone the graph ALREADY knows
-        (a contact called Disha): what "wife" collected is hers. The user stated
-        the identity, so this is a merge they made, not a guess."""
-        for name, held in self._placeholders_named(ext, bindings, pid_of):
-            pid = bindings.get(self._reference_key(name), pid_of.get(name))
-            if (pid is None or len(held) != 1 or held[0] == pid
-                    or not self._owns_entity(held[0])):
+        """The note names a placeholder with someone or something the graph
+        ALREADY knows (a contact called Disha): what "wife" collected is hers.
+        The user stated the identity, so this is a merge they made, not a guess."""
+        for n in self._placeholders_named(ext, transcript, bindings, pid_of):
+            pid = bindings.get(self._reference_key(n.name), pid_of.get(n.name))
+            if (pid is None or not n.sure or len(n.held) != 1 or n.held[0] == pid
+                    or not self._owns_entity(n.held[0])):
                 continue
-            self._merge_rows(held[0], pid)
+            self._merge_rows(n.held[0], pid)
             for known in (bindings, pid_of):
-                known.update({k: pid for k, v in known.items() if v == held[0]})
+                known.update({k: pid for k, v in known.items() if v == n.held[0]})
 
     def _extraction_references(self, ext: Extraction) -> list[tuple[str, str, bool]]:
         """Every mention the extraction names, deduped, as (mention, kind,
@@ -1808,12 +1863,17 @@ class Engine:
         Writes only to er_log (invariant 7). No entity, alias or fact is created
         here: that is the caller's job once the mention is unambiguous.
         """
+        role, noun = own_role(mention), own_noun(mention)
+        mine = role is not None or said_mine(mention, transcript)
+        if noun and role is None:                # a lookup's "my car" is the "car"
+            mention = own_spelling(noun, kind)
         exact = self._exact_candidates(mention, kind)
-        if kind == "person" and own_role(mention) and not is_new:
+        if role and kind == own_kind(role) and not is_new:
             # "my wife" is whoever the graph says she is, not a string to match
-            # — live, with Disha on record it minted a "wife" who replaced her.
-            # A KIN word someone answers to is their name (exact, below).
-            if not exact or role_relation(own_role(mention)) in SOLE_ROLES:
+            # — live, with Disha on record it minted a "wife" who replaced her
+            # ("my company" did the same to Voicestack). A KIN word someone
+            # answers to is their name (exact, below).
+            if not exact or role_relation(role) in SOLE_ROLES:
                 pid, slate = self.own_role_people(mention)
                 if pid is not None:
                     return self.BIND, pid, []
@@ -1824,6 +1884,10 @@ class Engine:
                        corpus=corpus)
         rivals = (r.rivals if r.decision == "confirm"
                   else [r.entity_id] if r.decision == "match" else [])
+        plausible = [pid for pid in rivals if not self._apart(mention, mine, pid)]
+        if len(plausible) < len(rivals):
+            rivals = plausible
+            r.decision = "confirm" if rivals else "new"
         contested = [pid for pid in rivals if pid not in set(exact)]
 
         if is_new:
@@ -1861,8 +1925,39 @@ class Engine:
         if r.decision == "confirm":
             # rivals first: they are ranked, and invariant 3 wants the whole
             # slate, not the one that happened to win on context.
-            return self.ASK, None, _ordered_union(r.rivals, exact)
+            return self.ASK, None, _ordered_union(rivals, exact)
         return self.NEW, None, []
+
+    # "Arjun's bike": whose it is, and the plain word for what it is. A capital
+    # makes it a name of its own ("Arjun's Cafe", "St. Mary's School").
+    _OWNED = re.compile(r"^(?P<owner>.+?)['\u2019]s\s+(?P<noun>[^\W\d_A-Z].*)$")
+
+    def _apart(self, mention: str, mine: bool, pid: int) -> bool:
+        """A rival ER found on shared words that the words themselves rule out:
+        WHOSE something is tells two apart where token evidence sees only that
+        both say "bike" (or both say "my"). My bike is not Arjun's, Arjun is not
+        "Arjun's uncle", and "my school" is not "my college"."""
+        said = self._OWNED.match(mention)
+
+        def share(a: str, b: str) -> bool:
+            return bool(set(er.tokens(a)) & set(er.tokens(b)))
+
+        def fits(name: str) -> bool:
+            held, noun = self._OWNED.match(name), own_noun(name)
+            if noun is not None or own_noun(mention) is not None:
+                return own_noun(mention) is not None and noun is not None and share(
+                    noun, own_noun(mention))
+            if said is not None:
+                if held is None:                 # a plain "bike" is the user's own
+                    return (share(said["noun"], name)
+                            and name.casefold() != said["noun"].casefold())
+                return share(said["noun"], held["noun"]) and share(said["owner"], held["owner"])
+            if held is not None:
+                return not mine and share(mention, held["noun"])
+            # A common noun is no name to mishear: a "bike" is not a "book".
+            return not (mine and is_plain_word(mention)) or share(mention, name)
+
+        return not any(map(fits, self.alias_names(pid)))
 
     def _entity_kind(self, pid: int) -> str | None:
         row = self.con.execute(
@@ -2211,16 +2306,16 @@ class Engine:
         # different-person collision; only the user can tell which. Checked only
         # for FRESH binds: a binding the user just confirmed (select_reference
         # re-analysis) must not re-ask the question it answers.
-        for name, held in self._placeholders_named(ext, bindings):
+        for n in self._placeholders_named(ext, transcript, bindings):
             # "Disha is my wife": a name nobody has yet, for the person known
             # only as "wife" — it is hers, in place (an edit can take it back).
-            key = self._reference_key(name)
+            key = self._reference_key(n.name)
             if key in bindings or any(e.is_new and self._reference_key(e.mention) == key
                                       for e in ext.entities):
                 continue
-            if len(held) > 1:
-                return _Analysis(ext, bindings, name, "person", held)
-            bindings[key] = held[0]
+            if len(n.held) > 1 or not n.sure:
+                return _Analysis(ext, bindings, n.name, n.kind, n.held)
+            bindings[key] = n.held[0]
         conflict = self._functional_conflict(ext, bindings, fresh)
         if conflict is not None:
             mention, cand_ids, payload = conflict
@@ -3180,6 +3275,53 @@ class Engine:
         return {"new_entity_id": new_pid, "name": new_name_out,
                 "moved_facts": moved_facts, "moved_edges": moved_edges,
                 "target_existed": target_id is not None}
+
+    def rename_entity(self, entity_id: int, name: str, keep_old: bool = True,
+                      distinct: bool = False,
+                      request: ClientRequest | None = None) -> dict:
+        """The user retypes what something is called, on its own page. Like a
+        tag or a tapped touch it is a note that says so, so the name has a
+        provenance (invariant 2); the old one stays a name it answers to, or
+        with `keep_old=False` is retired the way a correction retires one
+        (`_drop_name`) — never rewritten in the facts and notes that used it.
+
+        Somebody else of that kind already called this is a question, not a
+        second namesake made in silence (invariant 3): nothing is written and
+        they come back as `candidates`, for the client to join the two
+        (`merge_entity`) or ask again with `distinct`.
+
+        LookupError: unknown, another tenant's, or the note-taker (always "me").
+        ValueError: not a name."""
+        name = " ".join(name.split())
+        if (not er.tokens(name) or is_self_mention(name) or is_pronoun_mention(name)
+                or is_role_phrase(name)):
+            raise ValueError(f"{name!r} is not a name")
+        row = self.con.execute(
+            "SELECT canonical_name, kind FROM entity WHERE id=? AND tenant_id=?",
+            (entity_id, self.tenant_id)).fetchone()
+        if row is None or row["kind"] == "self":
+            raise LookupError(f"unknown entity: #{entity_id}")
+        old = row["canonical_name"]
+        if name == old:
+            return {"renamed": True, "note_id": None, "was": old, "candidates": [],
+                    "entity": self.describe_entity(entity_id)}
+        others = [i for i in self._exact_candidates(name, row["kind"]) if i != entity_id]
+        if others and not distinct:
+            return {"renamed": False, "note_id": None, "was": old,
+                    "candidates": [self.describe_entity(i) for i in others],
+                    "entity": self.describe_entity(entity_id)}
+        note_id = self._new_note(f"(renamed: {old} = {name})", now(), request)
+        er.add_alias(self.con, entity_id, name, self.tenant_id, declared=True,
+                     note_id=note_id)
+        self.con.execute("UPDATE entity SET canonical_name=? WHERE id=? AND tenant_id=?",
+                         (name, entity_id, self.tenant_id))
+        if not keep_old and old.casefold() != name.casefold():
+            self._drop_name(entity_id, old, note_id)
+        answer = {"renamed": True, "note_id": note_id, "was": old, "candidates": [],
+                  "entity": self.describe_entity(entity_id)}
+        self.record_receipt(note_id, answer)
+        self.con.commit()
+        return answer
 
     def add_alias_explicit(self, name: str, alias: str) -> dict:
         """User-declared nickname: '/alias Dishana = Disha'. Resolves the base
@@ -4475,7 +4617,8 @@ class Engine:
         return {"entities": out, "total": total}
 
     def card(self, entity_id: int) -> dict:
-        """A person page beyond the fact list: who it is, the rhythm in force
+        """A person page beyond the fact list: who it is and what else they are
+        called, the rhythm in force
         (their own or a circle's), the top-3 briefing (fact ids — the facts are
         on the page), live contact details and the gift log. Index reads only.
         LookupError for an entity this tenant does not hold."""
@@ -4488,6 +4631,8 @@ class Engine:
         return {
             "entity_id": entity_id, "name": row["canonical_name"],
             "kind": row["kind"], "every_days": row["touch_every_days"],
+            "also": [n for n in self.alias_names(entity_id)
+                     if n.casefold() != row["canonical_name"].casefold()],
             "touchable": row["kind"] in TOUCHABLE_KINDS,
             "rhythmic": row["kind"] in RHYTHM_KINDS,
             "rhythm": None if rhythm is None else {

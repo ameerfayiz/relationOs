@@ -109,6 +109,17 @@ class RelationApi {
       NoteResult(await client.post('/entities/$entityId/touch',
           body: {'channel': channel}, key: key));
 
+  /// What someone or something is called. [distinct]: yes, another one of
+  /// that name.
+  Future<RenameResult> rename(int entityId, String name,
+          {required bool keepOld, bool distinct = false, required String key}) async =>
+      RenameResult(await client.put('/entities/$entityId/name',
+          body: {'name': name, 'keep_old': keepOld, 'distinct': distinct}, key: key));
+
+  /// Two cards are one: [dupId] is folded into [targetId].
+  Future<Json> merge(int dupId, int targetId) =>
+      client.post('/confirm', body: {'dup_id': dupId, 'target_id': targetId});
+
   /// A keep-in-touch rhythm; null = none.
   Future<CadenceResult> setCadence(int entityId, int? everyDays) async =>
       CadenceResult(await client.put('/entities/$entityId/cadence',

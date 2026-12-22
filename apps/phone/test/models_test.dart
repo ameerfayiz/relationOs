@@ -45,8 +45,13 @@ Object? _agenda(Agenda a) => [
 Object? _fact(CardFact f) => [f.factId, f.entityId, f.text, f.entity, f.category, f.isLoop,
       f.eventDate, f.eventTime, f.label];
 
+Object? _renamed(RenameResult r) => [
+      r.renamed, r.entity.name, r.entity.hint,
+      for (final c in r.candidates) [c.id, c.name, c.kind, c.hint],
+    ];
+
 Object? _card(PersonCard c) => [
-      c.entityId, c.name, c.kind, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
+      c.entityId, c.name, c.kind, c.also, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
       c.ambiguous, c.briefingFacts.length,
       c.rhythm?.everyDays, c.rhythm?.phrase, c.rhythm?.circle,
       c.lastTouch?.date, c.lastTouch?.channel, c.lastTouch?.ago,
@@ -118,6 +123,8 @@ final Map<String, Object? Function(Json)> readers = {
   'card': (j) => _card(PersonCard(j)),
   'card_org': (j) => _card(PersonCard(j)),
   'card_me': (j) => _card(PersonCard(j)),
+  'rename': (j) => _renamed(RenameResult(j)),
+  'rename_taken': (j) => _renamed(RenameResult(j)),
   'graph': (j) => _graph(Graph(j)),
   'graph_me': (j) => _graph(Graph(j)),
   'graph_far': (j) => _graph(Graph(j)),

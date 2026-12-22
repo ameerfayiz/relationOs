@@ -477,6 +477,15 @@ extension type const Summary(Json raw) {
 
 /// `GET /facts?entity_id=` (or `?person=me`): one person's card. A name
 /// two people share answers [ambiguous] instead, with no facts.
+/// `PUT /entities/{id}/name`. Not [renamed]: nothing was written, and
+/// [candidates] already go by that name — the same one, or another?
+extension type const RenameResult(Json raw) {
+  bool get renamed => _bool(raw, 'renamed');
+  Someone get entity => Someone(raw['entity']! as Json);
+  List<Candidate> get candidates =>
+      [for (final c in _list(raw, 'candidates')) Candidate(c)];
+}
+
 extension type const PersonCard(Json raw) {
   Json? get ambiguous => _obj(raw, 'ambiguous');
   List<Candidate> get ambiguousCandidates => [
@@ -486,6 +495,9 @@ extension type const PersonCard(Json raw) {
   int get entityId => _int(raw, 'entity_id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+
+  /// Their other names: a nickname, an old spelling, "my doctor".
+  List<String> get also => [for (final n in raw['also']! as List<Object?>) n! as String];
 
   /// Someone you call, meet or message: a person, never a company or a place.
   bool get touchable => _bool(raw, 'touchable');
