@@ -16,6 +16,7 @@
   ],
   "gifts": [],
   "intent": "note",
+  "known": [],
   "loop_offers": [
     {
       "canonical_name": "Arjun Rao",
@@ -26,6 +27,7 @@
       "text": "return his tripod"
     }
   ],
+  "named": [],
   "note_id": 8,
   "pending_confirms": [],
   "pending_references": [],

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -116,18 +117,54 @@ class FakeServer {
           client: client);
 }
 
-/// A recognizer that hears [takes] in turn (null = the user backed out),
-/// then nothing; [installed] false is a phone without one.
+/// A recognizer that hears [takes] in turn (null = nothing was said), then
+/// nothing; or has [trouble] every time.
 class FakeDictation implements Dictation {
-  FakeDictation([this.takes = const [], this.installed = true]);
+  FakeDictation([this.takes = const [], this.trouble]);
   final List<String?> takes;
-  final bool installed;
+  final DictationTrouble? trouble;
   int heard = 0;
 
   @override
-  Future<String?> listen() async {
-    if (!installed) throw const DictationUnavailable();
+  Future<String?> listen(void Function(String words) onWords) async {
+    if (trouble case final trouble?) throw trouble;
     return heard < takes.length ? takes[heard++] : null;
+  }
+
+  @override
+  Future<void> stop() async {}
+
+  @override
+  Future<void> cancel() async {}
+}
+
+/// A recognizer in the middle of listening: the test says what it hears.
+class LiveDictation implements Dictation {
+  void Function(String words)? hear;
+  Completer<String?>? _end;
+  int stops = 0;
+  int cancels = 0;
+
+  bool get open => _end != null;
+
+  void end(String? words) {
+    _end?.complete(words);
+    _end = null;
+  }
+
+  @override
+  Future<String?> listen(void Function(String words) onWords) {
+    hear = onWords;
+    return (_end = Completer()).future;
+  }
+
+  @override
+  Future<void> stop() async => stops++;
+
+  @override
+  Future<void> cancel() async {
+    cancels++;
+    end(null);
   }
 }
 

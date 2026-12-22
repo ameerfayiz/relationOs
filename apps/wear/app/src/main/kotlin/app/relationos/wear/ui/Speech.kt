@@ -1,5 +1,6 @@
 package app.relationos.wear.ui
 
+import android.Manifest
 import android.app.RemoteInput
 import android.content.Intent
 import android.speech.RecognizerIntent
@@ -8,16 +9,37 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import androidx.wear.input.RemoteInputIntentHelper
+import app.relationos.speech.Ears
 
 private const val TYPED = "said"
 
 /**
- * One tap to talk: the watch's own speech recognizer (the words go to the
- * phone as text; the watch keeps no audio). A watch without one gets the
- * system input sheet — voice, keyboard or a reply — and the same callback.
+ * One tap to talk: our own listening screen ([listen]) once the user allows
+ * the microphone; the system's [sheet] on a watch whose recognizer only comes
+ * with its own screen, or when the microphone was refused (it needs none).
  */
 @Composable
-fun rememberTalk(prompt: String, onHeard: (String) -> Unit): () -> Unit {
+fun rememberTalk(listen: () -> Unit, sheet: () -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) listen() else sheet()
+    }
+    return {
+        when {
+            !Ears.available(context) -> sheet()
+            Ears.allowed(context) -> listen()
+            else -> ask.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+}
+
+/**
+ * The system's own way to say something: its speech recognizer, or on a watch
+ * without one the input sheet — voice, keyboard or a reply. Either way the
+ * words come back as text; the watch keeps no audio.
+ */
+@Composable
+fun rememberSpeechSheet(prompt: String, onHeard: (String) -> Unit): () -> Unit {
     val context = LocalContext.current
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val data = result.data ?: return@rememberLauncherForActivityResult

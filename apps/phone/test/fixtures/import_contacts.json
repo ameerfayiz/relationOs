@@ -1,48 +1,48 @@
 {
   "created": [
     {
-      "entity_id": 6,
+      "entity_id": 7,
       "name": "Amma"
     },
     {
-      "entity_id": 7,
+      "entity_id": 8,
       "name": "Meera"
     }
   ],
   "entities": [
-    6,
-    7
+    7,
+    8
   ],
   "merged": [],
   "needs_review": [
     {
       "dup": {
         "hint": null,
-        "id": 6,
+        "id": 7,
         "kind": "person",
         "name": "Amma"
       },
-      "dup_id": 6,
+      "dup_id": 7,
       "name": "Amma",
       "p": 0.0,
       "target": {
         "hint": "your parent",
-        "id": 5,
+        "id": 6,
         "kind": "person",
         "name": "Mom"
       },
-      "target_id": 5
+      "target_id": 6
     },
     {
       "dup": {
         "hint": null,
-        "id": 7,
+        "id": 8,
         "kind": "person",
         "name": "Meera"
       },
-      "dup_id": 7,
+      "dup_id": 8,
       "name": "Meera",
-      "p": 0.91,
+      "p": 0.93,
       "target": {
         "hint": "your friend",
         "id": 2,
@@ -52,5 +52,5 @@
       "target_id": 2
     }
   ],
-  "note_id": 16
+  "note_id": 20
 }

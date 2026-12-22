@@ -4438,7 +4438,7 @@ def test_a_fact_found_by_content_brings_its_contacts():
         facts=[FactOut("Klaus", "our plumber, fixed the boiler last month",
                        "wrk")],
         contacts=[ContactOut("Klaus", "phone", "+49 151 2345678")]),
-        "our plumber is Klaus, number +49 151 2345678, he fixed the boiler")
+        "our plumber Klaus came, number +49 151 2345678, he fixed the boiler")
     s = Synthesizer(e, None)
     for q in ("what's the plumber's number?", "what's my plumber's number?"):
         assert "C [Klaus] phone +49 151 2345678" in s.prepare(q).context, q
@@ -8400,3 +8400,632 @@ def test_a_lost_phone_signed_out_from_the_chat_stops_taking_the_pushes(tmp_path,
     assert taking() == 1                         # the tablet still can
     assert c.post("/v1/auth/sign-out", headers=_as(b)).status_code == 200
     assert taking() == 0
+
+
+# ============ the newlywed: "Disha is my wife", after "my wife" =================
+# Live finding (a phone screenshot): "I went to Ooty with my wife" kept
+# "me spouse wife", then "Disha is my wife" answered "Nothing worth saving".
+# "wife" had become a person's NAME, so the real one either minted a second
+# person and orphaned the first, or changed something no receipt showed; and
+# with Disha already on record, "my wife" minted a "wife" who REPLACED her.
+
+def _ext(people=(), edges=(), aliases=None, facts=(), new=()):
+    return Extraction(
+        entities=[EntityOut(p, "person", is_new=p in new) for p in people],
+        edges=[EdgeOut(*e) for e in edges], aliases=copy.deepcopy(aliases or {}),
+        facts=[FactOut(p, t, "fam") for p, t in facts])
+
+
+def _tell(e, text, ext):
+    """One message whose model answered `ext`, through the server's write path."""
+    e.extractor = _Fixed(lambda: copy.deepcopy(ext))
+    return e.defer_or_ingest(text)
+
+
+def _ties(e):
+    names = {r[0]: r[1] for r in e.con.execute("SELECT id, canonical_name FROM entity")}
+    return sorted((names[r[0]], r[1], names[r[2]]) for r in e.con.execute(
+        "SELECT entity_a, relation, entity_b FROM edge WHERE tenant_id=? "
+        "AND status='active'", (e.tenant_id,)))
+
+
+# (relation, the word said, the way the edge reads with a name in it)
+_ROLES = [("spouse", w) for w in ("wife", "husband", "partner")] + \
+         [("parent", w) for w in ("dad", "Amma", "achan", "mother")] + \
+         [("child", w) for w in ("daughter", "son")] + \
+         [("sibling", w) for w in ("brother", "chechi", "sis")] + \
+         [("reports_to", w) for w in ("boss", "manager")]
+
+
+def _edge(rel, name):
+    return ("user", rel, name) if rel == "reports_to" else (name, rel, "user")
+
+
+_NAMING_SHAPES = {                       # what a model makes of "Zoya is my <w>"
+    "edge": lambda r, w: _ext(["Zoya"], [_edge(r, "Zoya")]),
+    "edge and fact": lambda r, w: _ext(["Zoya"], [_edge(r, "Zoya")],
+                                       facts=[("Zoya", f"is my {w}")]),
+    "both people": lambda r, w: _ext(["Zoya", w], [_edge(r, "Zoya")]),
+    "each to the other": lambda r, w: _ext(["Zoya", w], [("Zoya", r, w)]),
+    "role as nickname": lambda r, w: _ext(["Zoya"], [_edge(r, "Zoya")], {"Zoya": [f"my {w}"]}),
+    "name as nickname": lambda r, w: _ext([f"my {w}"], [], {f"my {w}": ["Zoya"]}),
+    "user's": lambda r, w: _ext(["Zoya"], [], {f"user's {w}": ["Zoya"]}),
+    "only the person": lambda r, w: _ext(["Zoya"]),
+    "nothing at all": lambda r, w: _ext(),
+}
+
+
+@pytest.mark.parametrize("shape", _NAMING_SHAPES)
+@pytest.mark.parametrize("rel, word", _ROLES)
+def test_naming_someone_known_only_by_a_role(rel, word, shape):
+    e = make_engine()
+    _tell(e, f"went to Ooty with my {word}",
+          _ext([f"my {word}"], [], facts=[(f"my {word}", "loved the Ooty trip")]))
+    assert _names(e) == [word]                   # the reference, not "my wife"
+    before = _pid(e, word)
+    r = _tell(e, f"Zoya is my {word}", _NAMING_SHAPES[shape](rel, word))
+    assert r["pending_reference"] is None
+    assert _names(e) == ["Zoya"] and _pid(e, "Zoya") == before     # one person, renamed
+    assert "loved the Ooty trip" in _live_facts(e)
+    assert len(_ties(e)) == 1                    # one relationship, whichever way said
+    named = e.note_writeset(r["note_id"])["named"]
+    assert [n["name"] for n in named] == ["Zoya"] and named[0]["hint"]
+    # "my <role>" is still a way to reach them, for a note and for a lookup
+    assert e.resolve_lookup(f"my {word}")[:2] == (e.BIND, before)
+    _tell(e, f"my {word} likes tea", _ext([word], facts=[(word, "likes tea")]))
+    assert _names(e) == ["Zoya"]
+
+
+@pytest.mark.parametrize("rel, word", _ROLES)
+def test_a_name_first_then_the_role_never_mints_or_replaces(rel, word):
+    e = make_engine()
+    _tell(e, f"Zoya is my {word}", _ext(["Zoya"], [_edge(rel, "Zoya")]))
+    ties = _ties(e)
+    r = _tell(e, f"went to Ooty with my {word}",
+              _ext([word], [_edge(rel, word)], facts=[("user", "went to Ooty")]))
+    assert r["pending_reference"] is None
+    assert _names(e) == ["Zoya"] and _ties(e) == ties
+    again = _tell(e, f"Zoya is my {word}", _ext(["Zoya"], [_edge(rel, "Zoya")]))
+    assert again["about"] == [_pid(e, "Zoya")]   # understood, nothing new to write
+    assert not any(e.note_writeset(again["note_id"]).values())
+
+
+def test_the_screenshot_through_the_server_the_bot_and_a_retry(tmp_path, monkeypatch):
+    c = _client(tmp_path)
+    said = {"I went to Ooty with my wife on last Friday":
+            _ext(["wife"], [("user", "spouse", "wife")],
+                 facts=[("user", "went to Ooty with wife on last Friday")]),
+            "Disha is my wife": _ext(["Disha"])}
+    real = Engine.prepare_note
+
+    def prepare(self, transcript, *a, **k):
+        self.extractor = _Fixed(lambda: copy.deepcopy(said[transcript]))
+        return real(self, transcript, *a, **k)
+    monkeypatch.setattr(Engine, "prepare_note", prepare)
+    ask = lambda t, key: c.post("/v1/notes", json={"text": t}, headers={**_H7,
+                                "Idempotency-Key": key}).json()
+    ask("I went to Ooty with my wife on last Friday", "a")
+    first = ask("Disha is my wife", "b")
+    assert [(p["name"], p["hint"]) for p in first["named"]] == [("Disha", "your spouse")]
+    assert first["known"] == []
+    replay = ask("Disha is my wife", "b")        # the reply was lost: same receipt
+    assert replay["replayed"] and replay["named"] == first["named"]
+    told = ask("Disha is my wife", "c")          # said again another day
+    assert told["named"] == [] and [p["name"] for p in told["known"]] == ["Disha"]
+    bot = _bot_on(c, monkeypatch)
+    out = bot._render_note(first)
+    assert "Disha (your spouse)" in _text(out) and "nothing worth" not in _text(out)
+    out = _text(bot._render_note(told))
+    assert "I already have that" in out and "Disha (your spouse)" in out
+
+
+@pytest.mark.parametrize("text", [
+    "Disha is my wife's friend", "Disha is not my wife", "Disha is my ex-wife",
+    "I told my wife Disha is coming", "my wife called Disha", "Is Disha coming with my wife",
+    "Disha, my wife and I went out", "Disha met my wife"])
+def test_a_note_that_does_not_say_who_she_is_names_nobody(text):
+    e = make_engine()
+    _tell(e, "with my wife", _ext(["wife"], [("user", "spouse", "wife")]))
+    _tell(e, text, _ext(["Disha"], facts=[("Disha", "came up")]))
+    assert _names(e) == ["wife", "Disha"]
+    assert _ties(e) == [("me", "spouse", "wife")]
+
+
+@pytest.mark.parametrize("text", ["this is my wife", "She is my boss", "the doctor is my sister",
+                                  "hello there", "my wife is pregnant", "who is my boss"])
+def test_an_empty_answer_is_not_filled_with_junk(text):
+    e = make_engine()
+    _tell(e, text, _ext())
+    assert _names(e) == []
+
+
+def test_dad_is_not_mom_and_a_word_never_said_of_anyone_asks():
+    e = make_engine()
+    _tell(e, "Dad has a checkup", _ext(["Dad"], facts=[("Dad", "checkup")]))
+    _tell(e, "Mom called", _ext(["Mom"], facts=[("Mom", "called")]))
+    assert _names(e) == ["Dad", "Mom"]
+    _tell(e, "Abdul is my father", _ext(["Abdul"], [("Abdul", "parent", "user")]))
+    assert _names(e) == ["Abdul", "Mom"]         # Dad's name, never Mom's
+    dad, mom = _pid(e, "Abdul"), _pid(e, "Mom")
+    for w in ("dad", "my father", "achan", "papa"):
+        assert e.resolve_lookup(w)[:2] == (e.BIND, dad), w
+    assert e.resolve_lookup("my mother")[:2] == (e.BIND, mom)
+    # a sister recorded without anyone saying which word: a question, not a guess
+    _tell(e, "Riya and I grew up together", _ext(["Riya"], [("Riya", "sibling", "user")]))
+    r = _tell(e, "my sister called", _ext(["sister"], facts=[("sister", "called")]))
+    assert r["pending_reference"].candidate_ids == [_pid(e, "Riya")]
+    e.select_reference(r["pending_reference"].id, _pid(e, "Riya"))
+    assert _tell(e, "my sister is home", _ext(["sister"], facts=[("sister", "is home")]))[
+        "pending_reference"] is None             # answered once, never again
+    assert _names(e) == ["Abdul", "Mom", "Riya"]
+
+
+def test_two_brothers_and_a_friend_stay_themselves():
+    e = make_engine()
+    for who in ("Rahul", "Arun"):
+        _tell(e, f"{who} is my brother", _ext([who], [(who, "sibling", "user")]))
+    r = _tell(e, "my brother called", _ext(["brother"], facts=[("brother", "called")]))
+    assert sorted(r["pending_reference"].candidate_ids) == sorted(
+        [_pid(e, "Rahul"), _pid(e, "Arun")])
+    for who in ("Neha", "Sara"):                 # "friend" names nobody in particular
+        _tell(e, f"{who} is my friend", _ext([who], [(who, "friend", "user")]))
+    assert {"Neha", "Sara"} <= set(_names(e))
+
+
+def test_a_known_contact_named_as_the_wife_takes_what_the_placeholder_held():
+    e = make_engine()
+    e.import_contacts([{"name": "Disha", "contacts": [{"channel": "phone", "value": "+91 90000 12345"}]}])
+    disha = _pid(e, "Disha")
+    _tell(e, "my wife had surgery", _ext(["wife"], facts=[("wife", "had surgery")]))
+    r = _tell(e, "Disha is my wife", _ext(["Disha"], [("Disha", "spouse", "user")]))
+    assert r["pending_reference"] is None
+    assert _names(e) == ["Disha"] and _pid(e, "Disha") == disha
+    assert e.active_facts(disha)[0]["text"] == "had surgery"
+    assert _ties(e) == [("Disha", "spouse", "me")] or _ties(e) == [("me", "spouse", "Disha")]
+
+
+def test_a_second_wife_by_name_still_asks_and_remarriage_moves_the_word():
+    e = make_engine()
+    _tell(e, "Disha is my wife", _ext(["Disha"], [("Disha", "spouse", "user")]))
+    _tell(e, "met Priya", _ext(["Priya"], facts=[("Priya", "met")]))
+    r = _tell(e, "Priya is my wife", _ext(["Priya"], [("Priya", "spouse", "user")]))
+    ref = r["pending_reference"]                 # a NAMED spouse is a contradiction
+    assert ref is not None and ref.conflict["relation"] == "spouse"
+    e.select_reference(ref.id, _pid(e, "Priya"))
+    assert e.resolve_lookup("my wife")[:2] == (e.BIND, _pid(e, "Priya"))
+
+
+def test_an_edited_name_is_taken_back_and_the_placeholder_waits_again():
+    from relation_os.engine import ClientRequest
+    e = make_engine()
+    _tell(e, "my wife loves Ooty", _ext(["wife"], facts=[("wife", "loves Ooty")]))
+    for text, key, revises in (("Nisha is my wife", "k1", None), ("Disha is my wife", "k2", "k1")):
+        name = text.split()[0]
+        e.extractor = _Fixed(lambda: _ext([name], [(name, "spouse", "user")]))
+        e.defer_or_ingest(text, request=ClientRequest.of(key, text), revises=revises)
+    assert _names(e) == ["Disha"]
+    assert "Nisha" not in e.alias_names(_pid(e, "Disha"))
+    assert e.active_facts(_pid(e, "Disha"))[0]["text"] == "loves Ooty"
+
+
+def test_someone_elses_wife_is_named_the_same_way_and_never_mine():
+    e = make_engine()
+    _tell(e, "my wife is home", _ext(["wife"], facts=[("wife", "is home")]))
+    _tell(e, "Arjun's wife is a doctor", _ext(["Arjun"], facts=[("Arjun's wife", "is a doctor")]))
+    _tell(e, "Priya is Arjun's wife", _ext(["Priya", "Arjun"], [("Priya", "spouse", "Arjun")]))
+    assert sorted(_names(e)) == ["Arjun", "Priya", "wife"]
+    assert e.active_facts(_pid(e, "Priya"))[0]["text"] == "is a doctor"
+    # "my wife's brother" hangs on my wife, not on someone called "my wife"
+    _tell(e, "Disha is my wife", _ext(["Disha"]))
+    _tell(e, "my wife's brother is Kiran", _ext([], aliases={"my wife's brother": ["Kiran"]}))
+    assert ("Disha", "sibling", "Kiran") in _ties(e)
+
+
+def test_naming_survives_a_restore_and_stays_in_its_tenant():
+    e = make_engine("alice")
+    _tell(e, "my wife is home", _ext(["wife"], facts=[("wife", "is home")]))
+    from relation_os.db import ensure_tenant
+    from tests.conftest import identity
+    bob = Engine(e.con, e.extractor, ensure_tenant(e.con, identity("bob")))
+    _tell(bob, "Zoya is my wife", _ext(["Zoya"]))
+    assert _names(e) == ["wife"]
+    e.import_graph(e.prepare_import(json.loads(json.dumps(e.export()))))
+    _tell(e, "Disha is my wife", _ext(["Disha"]))
+    assert _names(e) == ["Disha"] and _names(bob) == ["Zoya"]
+
+
+def test_my_wife_in_a_question_reaches_her_by_the_relationship():
+    from relation_os.answer import Synthesizer
+    e = make_engine()
+    _tell(e, "Disha is my wife", _ext(["Disha"], [("user", "spouse", "Disha")],
+                                      facts=[("Disha", "allergic to peanuts")]))
+    assert "wife" not in e.alias_names(_pid(e, "Disha"))
+    s = Synthesizer(e, None)
+    assert s.detect_people("what is my wife allergic to?") == [(_pid(e, "Disha"), "Disha")]
+    assert s.detect_people("what is my dad allergic to?") == []
+
+
+def test_alias_command_names_a_placeholder():
+    e = make_engine()
+    _tell(e, "my wife is home", _ext(["wife"], facts=[("wife", "is home")]))
+    e.add_alias_explicit("wife", "Disha")
+    assert _names(e) == ["Disha"]
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_a_family_told_in_any_order_any_shape_is_the_same_family(seed):
+    """Each relative is mentioned by role, by name and by "<name> is my <role>",
+    shuffled, each answered in a random model shape. However it was told: one
+    person each, every word reaches the right one, nobody left called a role."""
+    import random
+    rng = random.Random(seed)
+    family = [("spouse", ("wife", "partner"), "Disha"), ("parent", ("dad", "father", "achan"), "Abdul"),
+              ("parent", ("mom", "amma"), "Laila"), ("child", ("daughter",), "Zara"),
+              ("reports_to", ("boss", "manager"), "Ravi")]
+    e = make_engine()
+    says = []
+    for rel, words, name in family:
+        w = rng.choice(words)
+        shape = _NAMING_SHAPES[rng.choice(list(_NAMING_SHAPES))](rel, w)
+        shape = json.loads(json.dumps(shape.to_json()).replace("Zoya", name))
+        says.append((f"{name} is my {w}", Extraction.from_json(shape)))
+        for _ in range(rng.randint(1, 3)):
+            v = rng.choice(words)
+            says.append((f"my {v} said hi", _ext([rng.choice([v, f"my {v}"])],
+                                                 facts=[(v, f"said hi {len(says)}")])))
+    rng.shuffle(says)
+    for text, ext in says:
+        assert _tell(e, text, ext)["pending_reference"] is None, text
+    assert sorted(_names(e)) == sorted(n for *_, n in family)
+    for rel, words, name in family:
+        for w in words:
+            assert e.resolve_lookup(f"my {w}")[:2] == (e.BIND, _pid(e, name)), (w, name)
+    assert len(_live_facts(e)) >= sum(1 for t, _ in says if "said hi" in t)
+    assert len(_ties(e)) == len(family)
+
+
+def test_the_role_reads_are_index_seeks():
+    e = make_engine()
+    _tell(e, "my wife is home", _ext(["wife"], facts=[("wife", "is home")]))
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    e.own_role_people("my wife")
+    e.own_role_people("dad")
+    e._unnamed(_pid(e, "wife"))
+    e.con.set_trace_callback(None)
+    for sql in seen:
+        plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "SCAN" not in plan, (sql, plan)
+
+
+# ============ who you talk to: people, not companies or places =================
+
+@pytest.mark.parametrize("kind, talk, rhythm", [
+    ("person", True, True), ("group", False, True), ("org", False, False),
+    ("place", False, False), ("event", False, False), ("thing", False, False)])
+def test_only_people_are_offered_calls_and_the_server_refuses_what_it_does_not_offer(
+        tmp_path, monkeypatch, kind, talk, rhythm):
+    from relation_os import er
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    pid = er.create_entity(e.con, "Technopark", kind, e.tenant_id)
+    e.con.commit()
+    card = c.get(f"/v1/facts?entity_id={pid}", headers=_H7).json()
+    assert (card["touchable"], card["rhythmic"]) == (talk, rhythm)
+    r = c.post(f"/v1/entities/{pid}/touch", json={"channel": "call"}, headers=_H7)
+    assert r.status_code == (200 if talk else 404)
+    r = c.put(f"/v1/entities/{pid}/cadence", json={"every_days": 30}, headers=_H7)
+    assert (r.status_code == 200) is rhythm
+    bot = _bot_on(c, monkeypatch)
+    reply = bot._render_facts(card, "Technopark")
+    assert bool(getattr(reply, "buttons", None)) is talk
+    assert ("no conversation" in _text(reply)) is False or talk
+
+
+# ============ the describer: "my company", "my doctor", "Arjun's bike" =========
+# "wife" was one word of a class: any description of something was stored as its
+# NAME. "my company is hiring" replaced Voicestack with an org called "company";
+# "my bike is a RE Meteor" left the bike's history on a second thing; and the
+# first fix read "Arjun's wife" as the note-taker's own.
+
+def _x(ents=(), edges=(), aliases=None, facts=()):
+    return Extraction(entities=[EntityOut(m, k) for m, k in ents],
+                      edges=[EdgeOut(*e) for e in edges],
+                      aliases=copy.deepcopy(aliases or {}),
+                      facts=[FactOut(p, t, "int") for p, t in facts])
+
+
+# noun, kind, relation the model writes, the real name, does naming ask?
+_MINE = [("company", "org", "works_at", "Voicestack"), ("workplace", "org", "works_at", "Zoho"),
+         ("college", "org", "studied_at", "MEC"), ("school", "org", "studied_at", "St. Mary's"),
+         ("startup", "org", "leads", "Crumbs"), ("hometown", "place", "located_in", "Ooty"),
+         ("flat", "place", None, "Skyline 4B"), ("bike", "thing", "owns", "RE Meteor"),
+         ("favourite book", "thing", None, "Deep Work"), ("dog", "thing", "owns", "Bruno"),
+         ("doctor", "person", None, "Menon"), ("uncle", "person", None, "Ravi"),
+         ("best friend", "person", "friend", "Neha"), ("landlord", "person", None, "Thomas")]
+
+
+@pytest.mark.parametrize("said_my", [True, False])       # the model kept "my", or dropped it
+@pytest.mark.parametrize("noun, kind, rel, name", _MINE)
+def test_whatever_my_x_is_naming_it_fills_the_one_already_there(noun, kind, rel, name, said_my):
+    e = make_engine()
+    m = f"my {noun}" if said_my else noun
+    edge = lambda n: [("user", rel, n)] if rel else []
+    _tell(e, f"my {noun} was mentioned", _x([(m, kind)], edge(m), facts=[(m, "came up")]))
+    first = _pid(e, _names(e)[0])
+    r = _tell(e, f"my {noun} is {name}", _x([(name, kind)], edge(name)))
+    assert r["pending_reference"] is None
+    assert _names(e) == [name] and _pid(e, name) == first
+    assert "came up" in _live_facts(e) and len(_ties(e)) == (1 if rel else 0)
+    assert [n["name"] for n in e.note_writeset(r["note_id"])["named"]] == [name]
+    if noun != "best friend":                    # many may be a friend; one is my bike
+        assert e.resolve_lookup(f"my {noun}", None)[:2] == (e.BIND, first)
+        _tell(e, f"my {noun} came up again", _x([(m, kind)], facts=[(m, "again")]))
+        assert _names(e) == [name]
+
+
+def test_the_company_on_record_is_never_replaced_by_the_word_company():
+    e = make_engine()
+    _tell(e, "I work at Voicestack", _x([("Voicestack", "org")], [("user", "works_at", "Voicestack")]))
+    for m in ("company", "my company", "my workplace", "user's company"):
+        r = _tell(e, "my company is hiring, my workplace is noisy",
+                  _x([(m, "org")], [("user", "works_at", m)], facts=[(m, "is hiring")]))
+        assert r["pending_reference"] is None
+    assert _names(e) == ["Voicestack"]
+    assert _ties(e) == [("me", "works_at", "Voicestack")]
+    # a new job moves the word with it
+    _tell(e, "I work at Zoho now", _x([("Zoho", "org")], [("user", "works_at", "Zoho")]))
+    assert e.resolve_lookup("my company", None)[:2] == (e.BIND, _pid(e, "Zoho"))
+
+
+@pytest.mark.parametrize("name, kind", [("Ravi", "person"), ("Neha", "person")])
+def test_is_my_uncle_may_be_another_uncle_so_it_is_asked(name, kind):
+    noun = {"Ravi": "uncle", "Neha": "friend"}[name]
+    for pick_him in (True, False):
+        e = make_engine()
+        _tell(e, f"my {noun} had surgery", _x([(f"my {noun}", kind)], facts=[(f"my {noun}", "had surgery")]))
+        held = _pid(e, f"my {noun}")
+        ref = _tell(e, f"{name} is my {noun}", _x([(name, kind)]))["pending_reference"]
+        assert (ref.reference, ref.candidate_ids) == (name, [held])
+        e.select_reference(ref.id, held if pick_him else None)
+        assert _names(e) == ([name] if pick_him else [f"my {noun}", name])
+        owner = _pid(e, name if pick_him else f"my {noun}")
+        assert [f["text"] for f in e.active_facts(owner)] == ["had surgery"]
+
+
+_THEIRS = [("Arjun's {w} is here", True), ("met Arjun, his {w} is here", True),
+           ("Arjun came with his {w}", True)]
+
+
+@pytest.mark.parametrize("word, kind, rel", [
+    ("wife", "person", "spouse"), ("dad", "person", "parent"), ("boss", "person", "reports_to"),
+    ("doctor", "person", None), ("bike", "thing", "owns")])
+@pytest.mark.parametrize("text, _", _THEIRS)
+def test_someone_elses_is_never_mine_however_short_the_model_wrote_it(word, kind, rel, text, _):
+    e = make_engine()
+    mine = _x([("Zoya", kind)], [("user", "owns", "Zoya")] if kind == "thing" else [])
+    _tell(e, f"my {word} is Zoya", mine)
+    before, ties = _pid(e, "Zoya"), _ties(e)
+    said = text.format(w=word)
+    edge = [("dad", "parent", "Arjun")] if rel == "parent" else [("Arjun", rel, word)] if rel else []
+    r = _tell(e, said, _x([("Arjun", "person"), (word, kind)], edge, facts=[(word, "is here")]))
+    assert r["pending_reference"] is None, said
+    assert e.active_facts(before) == []          # nothing of theirs landed on mine
+    assert set(ties) <= set(_ties(e))
+    assert e.resolve_lookup(f"my {word}", None)[:2] == (e.BIND, before)
+    # and theirs is one entity, named in place when a role says who it is
+    if rel in ("spouse", "parent", "reports_to"):
+        tie = ("Omar", "parent", "Arjun") if rel == "parent" else ("Arjun", rel, "Omar")
+        n = len(_names(e))
+        named = _tell(e, "Omar it is", _x([("Omar", "person"), ("Arjun", "person")], [tie],
+                                          {"Arjun's " + word: ["Omar"]}))
+        assert named["pending_reference"] is None and len(_names(e)) == n
+
+
+def test_someone_elses_company_is_an_org_not_a_person_called_that():
+    e = make_engine()
+    _tell(e, "Arjun's company is hiring", _x([("Arjun", "person")], facts=[("Arjun's company", "is hiring")]))
+    assert {r[0] for r in e.con.execute("SELECT kind FROM entity WHERE canonical_name LIKE '%company'")} == {"org"}
+    r = _tell(e, "Arjun works at Zoho", _x([("Arjun", "person"), ("Zoho", "org")], [("Arjun", "works_at", "Zoho")]))
+    assert r["pending_reference"] is None        # live: "which Arjun?" — Arjun, or "Arjun's company"
+    assert _names(e) == ["Arjun", "Zoho"]
+    assert [f["text"] for f in e.active_facts(_pid(e, "Zoho"))] == ["is hiring"]
+
+
+@pytest.mark.parametrize("text", [
+    "my bike is in Kochi with RE Meteor", "my bike is not RE Meteor", "is my bike RE Meteor or not",
+    "my bike's twin is RE Meteor", "my next bike is RE Meteor", "saw RE Meteor near my bike",
+    "RE Meteor beats my bike"])
+def test_words_that_do_not_name_the_bike_leave_it_alone(text):
+    e = make_engine()
+    _tell(e, "my bike needs service", _x([("bike", "thing")], [("user", "owns", "bike")]))
+    _tell(e, text, _x([("RE Meteor", "thing")]))
+    assert _names(e) == ["bike", "RE Meteor"] and e.alias_names(_pid(e, "bike")) == ["bike"]
+
+
+def test_a_bare_doctor_or_company_is_not_mine():
+    e = make_engine()
+    _tell(e, "my doctor is Menon", _x([("Menon", "person")]))
+    _tell(e, "I work at Zoho", _x([("Zoho", "org")], [("user", "works_at", "Zoho")]))
+    _tell(e, "the doctor at Amrita was rude", _x([("doctor", "person")], facts=[("doctor", "was rude")]))
+    _tell(e, "some company called", _x([("company", "org")], facts=[("company", "called")]))
+    assert e.active_facts(_pid(e, "Menon")) == [] and e.active_facts(_pid(e, "Zoho")) == []
+
+
+@pytest.mark.parametrize("ext, text", [
+    (_x([("my bike", "thing")], [("user", "owns", "my bike")], {"my bike": ["RE Meteor"]}), "my bike is a RE Meteor"),
+    (_x([("Menon", "person")], aliases={"Menon": ["my doctor"]}), "Menon is my doctor"),
+    (_x([("Voicestack", "org"), ("my company", "org")]), "my company is Voicestack"),
+    (_x([("Arjun", "person"), ("wife", "person")], [("Arjun", "spouse", "wife")]), "Arjun's wife is a doctor"),
+    (_x([("Zoya", "person"), ("dad", "person")]), "my dad and Zoya's uncle met"),
+    (_x([("doctor", "person")], facts=[("doctor", "late")]), "my doctor was late")])
+def test_the_description_rule_is_idempotent(ext, text):
+    import time
+    once = normalize_extraction(copy.deepcopy(ext), text, time.time())
+    twice = normalize_extraction(copy.deepcopy(once), text, time.time())
+    assert once.to_json() == twice.to_json()
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_a_life_described_and_named_in_any_order_is_one_life(seed):
+    """Everything of the user's is mentioned as "my <noun>" and named once, in
+    random order, the model keeping or dropping the "my"; meanwhile Arjun has a
+    wife, a dad, a boss and a bike of his own. One node each, nothing crossed."""
+    import random
+    rng = random.Random(seed)
+    says = []
+    for noun, kind, rel, name in rng.sample([m for m in _MINE if m[0] != "best friend" and m[0] != "workplace"], 7):
+        edge = lambda n, rel=rel: [("user", rel, n)] if rel and rng.random() < .7 else []
+        says.append((f"my {noun} is {name}", _x([(name, kind)], [("user", rel, name)] if rel else [])))
+        for i in range(rng.randint(1, 2)):
+            m = rng.choice([noun, f"my {noun}"])
+            says.append((f"my {noun} again", _x([(m, kind)], edge(m), facts=[(m, f"mine:{name}:{i}")])))
+    for word, kind in (("wife", "person"), ("dad", "person"), ("boss", "person"), ("bike", "thing")):
+        says.append((f"Arjun's {word} again", _x([("Arjun", "person"), (word, kind)],
+                                                 facts=[(word, f"his:{word}")])))
+    rng.shuffle(says)
+    e = make_engine()
+    for text, ext in says:
+        r = _tell(e, text, ext)
+        assert r["pending_reference"] is None, (text, [e.alias_names(i) for i in r["pending_reference"].candidate_ids])
+    for r in e.con.execute("SELECT f.text, p.canonical_name FROM fact f JOIN entity p ON p.id=f.entity_id"):
+        what, whose = r[0].split(":")[:2]
+        assert r[1] == (whose if what == "mine" else f"Arjun's {whose}"), tuple(r)
+    assert len(_names(e)) == len(set(_names(e)))
+
+
+def test_naming_reads_are_index_seeks():
+    e = make_engine()
+    _tell(e, "my doctor was late", _x([("my doctor", "person")], facts=[("my doctor", "late")]))
+    ext = normalize_extraction(_x([("Menon", "person")]), "my doctor is Menon", 0)
+    seen = []
+    e.con.set_trace_callback(seen.append)
+    assert e._placeholders_named(ext, "my doctor is Menon", {})
+    e.con.set_trace_callback(None)
+    for sql in seen:
+        plan = " ".join(r[3] for r in e.con.execute("EXPLAIN QUERY PLAN " + sql))
+        assert "SCAN" not in plan, (sql, plan)
+
+
+# ============ the renamer: the pencil on every page ==========================
+
+def _named_client(tmp_path):
+    c = _client(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Voicstack; int: x"}, headers=_H7)
+    e = c.app.state.make_engine("telegram:7")
+    return c, e
+
+
+def _rename(c, eid, name, key=None, headers=_H7, **more):
+    return c.put(f"/v1/entities/{eid}/name", json={"name": name, **more},
+                 headers={**headers, **({"Idempotency-Key": key} if key else {})})
+
+
+@pytest.mark.parametrize("kind", ["person", "org", "place", "event", "group", "thing"])
+def test_anything_on_a_page_can_be_renamed(tmp_path, kind):
+    from relation_os import er
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    eid = er.create_entity(e.con, "Technoprk", kind, e.tenant_id)
+    e.con.commit()
+    r = _rename(c, eid, "  Technopark   Phase 3 ").json()
+    assert (r["renamed"], r["was"], r["entity"]["name"]) == (True, "Technoprk", "Technopark Phase 3")
+    card = c.get(f"/v1/facts?entity_id={eid}", headers=_H7).json()
+    assert (card["name"], card["also"]) == ("Technopark Phase 3", ["Technoprk"])
+    for said in ("technopark phase 3", "technoprk"):      # both still find it
+        assert c.get("/v1/facts", params={"person": said}, headers=_H7).json()["entity_id"] == eid
+    # provenance: the note that says so, and the name it declared
+    note = e.con.execute("SELECT raw_transcript FROM note WHERE id=?", (r["note_id"],)).fetchone()[0]
+    assert note == "(renamed: Technoprk = Technopark Phase 3)"
+
+
+def test_a_rename_that_drops_the_old_name_retires_it(tmp_path):
+    c, e = _named_client(tmp_path)
+    eid = _pid(e, "Voicstack")
+    assert _rename(c, eid, "Voicestack", keep_old=False).json()["renamed"]
+    assert e.alias_names(eid) == ["Voicestack"]
+    assert e.con.execute("SELECT status FROM alias WHERE name='Voicstack'").fetchone()[0] == "stale"
+    # only the capitals: one name, never dropped with its own spelling
+    assert _rename(c, eid, "VoiceStack", keep_old=False).json()["renamed"]
+    assert "VoiceStack" in e.alias_names(eid)
+    assert c.get(f"/v1/facts?entity_id={eid}", headers=_H7).json()["also"] == []
+    # there and back again: a retired name the user retypes is theirs again
+    assert _rename(c, eid, "Voicstack", keep_old=False).json()["renamed"]
+    assert e.alias_names(eid) == ["Voicstack"]
+
+
+def test_a_lost_reply_and_a_reused_key(tmp_path):
+    c, e = _named_client(tmp_path)
+    eid = _pid(e, "Voicstack")
+    first = _rename(c, eid, "Voicestack", key="k").json()
+    _rename(c, eid, "Vs")                        # renamed again before the retry
+    again = _rename(c, eid, "Voicestack", key="k").json()
+    assert again == {**first, "replayed": True}
+    assert _names(e) == ["Vs"]                   # the retry changed nothing
+    assert _rename(c, eid, "Other", key="k").status_code == 422
+    # the name it already has: nothing to write
+    notes = e.con.execute("SELECT count(*) FROM note").fetchone()[0]
+    assert _rename(c, eid, "Vs").json()["note_id"] is None
+    assert e.con.execute("SELECT count(*) FROM note").fetchone()[0] == notes
+
+
+def test_a_name_already_taken_is_asked_then_joined_or_kept_apart(tmp_path):
+    c, e = _named_client(tmp_path)
+    c.post("/v1/notes", json={"text": "person: Disha; hea: surgery"}, headers=_H7)
+    vs, disha = _pid(e, "Voicstack"), _pid(e, "Disha")
+    r = _rename(c, vs, "disha").json()
+    assert r["renamed"] is False and [x["id"] for x in r["candidates"]] == [disha]
+    assert _names(e) == ["Voicstack", "Disha"]   # nothing written while it is a question
+    apart = _rename(c, vs, "Disha", distinct=True).json()
+    assert apart["renamed"] and _names(e) == ["Disha", "Disha"]
+    assert "ambiguous" in c.get("/v1/facts?person=Disha", headers=_H7).json()
+    assert c.post("/v1/confirm", json={"dup_id": vs, "target_id": disha}, headers=_H7).status_code == 200
+    assert _names(e) == ["Disha"] and len(e.active_facts(disha)) == 2
+    assert _rename(c, vs, "Gone").status_code == 404
+
+
+@pytest.mark.parametrize("name", ["", "   ", "...", "🙂", "me", "I", "she", "Arjun's wife", "x" * 121])
+def test_what_is_not_a_name_is_refused(tmp_path, name):
+    c, e = _named_client(tmp_path)
+    assert _rename(c, _pid(e, "Voicstack"), name).status_code == 422
+    assert _names(e) == ["Voicstack"]
+
+
+def test_nobody_renames_me_or_another_users(tmp_path):
+    c, e = _named_client(tmp_path)
+    assert _rename(c, e.self_id, "Boss").status_code == 404
+    assert _rename(c, 9999, "X").status_code == 404
+    assert _rename(c, _pid(e, "Voicstack"), "Mine", headers={"X-User-Id": "telegram:8"}).status_code == 404
+    assert _names(e) == ["Voicstack"]
+
+
+@pytest.mark.parametrize("name", ["ദിഷ", "Дарья", "O'Brien-Smith", "The \"Rock\"", "My Place Cafe", "R2D2"])
+def test_real_names_of_every_shape_survive_and_a_restore(tmp_path, name):
+    c, e = _named_client(tmp_path)
+    eid = _pid(e, "Voicstack")
+    assert _rename(c, eid, name).json()["entity"]["name"] == name
+    dump = c.get("/v1/export", headers=_H7).json()
+    e.import_graph(e.prepare_import(dump))
+    assert _names(e) == [name]
+    assert e.resolve_lookup(name, None)[0] == e.BIND
+
+
+def test_renaming_the_placeholder_by_hand_is_as_good_as_saying_it(tmp_path):
+    c = _client(tmp_path)
+    e = c.app.state.make_engine("telegram:7")
+    _tell(e, "went to Ooty with my wife", _ext(["wife"], [("user", "spouse", "wife")]))
+    eid = _pid(e, "wife")
+    _rename(c, eid, "Disha")
+    _tell(e, "my wife likes tea", _ext(["wife"], facts=[("wife", "likes tea")]))
+    r = _tell(e, "Disha is my wife", _ext(["Disha"], [("Disha", "spouse", "user")]))
+    assert _names(e) == ["Disha"] and r["about"] == [eid]
+
+
+def test_the_page_offers_the_pencil_and_asks_before_joining():
+    from pathlib import Path
+    js = (Path(__file__).parent.parent / "relation_os/webapp/app.js").read_text()
+    form = js[js.index("function renameForm"):js.index("function personRows")]
+    for part in ('"PUT", `/entities/${card.entity_id}/name`', "newKey()", "r.candidates",
+                 '"/confirm"', "send(true)", "keep_old: keep.checked"):
+        assert part in form, part
+    assert "renameForm(card)" in js and 'card.kind === "self" ? null' in js

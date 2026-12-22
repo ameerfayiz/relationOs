@@ -59,8 +59,8 @@ class ApiClient {
       _send('POST', path, body: body ?? const <String, Object?>{}, key: key,
           query: query);
 
-  Future<Json> put(String path, {Object? body}) =>
-      _send('PUT', path, body: body ?? const <String, Object?>{});
+  Future<Json> put(String path, {Object? body, String? key}) =>
+      _send('PUT', path, body: body ?? const <String, Object?>{}, key: key);
 
   Future<Json> delete(String path) => _send('DELETE', path);
 

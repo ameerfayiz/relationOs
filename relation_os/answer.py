@@ -22,7 +22,7 @@ from . import er
 from .cli import event_suffix, render_path, shared_participants_suffix, slice_entity_id
 from .engine import LIST_TOP_K, NOTE_TOP_K, SEM_TOP_K, Engine
 from .extract import (RELATIONS, DateWindow, ListSelector, date_label, find_window,
-                      mentions_self)
+                      mentions_self, own_roles_said)
 from .llm import LLMClient, clean_json
 
 PROMPT = """You are relationOs: a private memory of facts they \
@@ -381,6 +381,12 @@ class Synthesizer:
                 prev = scored.get(r["entity_id"])
                 if prev is None or bits > prev[0]:
                     scored[r["entity_id"]] = (bits, r["canonical_name"])
+        # "my wife's birthday": she goes by Disha, so no word names her — the
+        # relationship does, and surer than any name could.
+        for role in own_roles_said(question):
+            pid = self.eng.own_role_people(role)[0]
+            if pid is not None:
+                scored[pid] = (math.inf, self.eng.describe_entity(pid)["name"])
         best = sorted(scored.items(), key=lambda kv: (-kv[1][0], kv[0]))
         return [(pid, nm) for pid, (_, nm) in best[:MAX_PEOPLE]]
 

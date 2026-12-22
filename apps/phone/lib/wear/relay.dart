@@ -313,6 +313,11 @@ class WearRelay {
         question: _question(r),
       );
     }
+    String who(Someone p) => [p.name, ?p.hint].join(' · ');
+    if (n.wroteNothing && n.known.isNotEmpty) {
+      return reply('done', message: 'I already have that',
+          lines: [for (final p in n.known) who(p)]);
+    }
     if (n.wroteNothing) {
       return reply('done', message: 'Nothing worth saving from that.');
     }
@@ -322,7 +327,8 @@ class WearRelay {
       lines: [
         for (final f in n.facts) '${f.name} · ${f.text}',
         for (final g in n.gifts) '${g.name} · ${g.direction} ${g.item}',
-        for (final e in n.edges) '${e.a} ${e.relation} ${e.b}',
+        for (final p in n.named) who(p),
+        for (final e in n.edges) '${e.a} ${e.words}',
         for (final c in n.contacts) '${c.name} · ${c.channel} ${c.value}',
       ],
       offers: [

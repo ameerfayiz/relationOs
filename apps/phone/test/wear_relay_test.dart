@@ -72,6 +72,15 @@ void main() {
     expect(reply['lines'], contains('Arjun Rao · daughter got into med school'));
   });
 
+  test('say: naming someone, and saying it again, are both answered', () async {
+    server.answers['POST /v1/message'] = fixture('message_named');
+    final named = await ask('request_say');
+    expect([named['message'], named['lines']], ['Saved!', ['Disha · your spouse']]);
+    server.answers['POST /v1/message'] = fixture('message_known');
+    final known = await ask('request_say');
+    expect([known['message'], known['lines']], ['I already have that', ['Disha · your spouse']]);
+  });
+
   test('say: a namesake — the question, nothing saved', () async {
     server.answers['POST /v1/message'] = fixture('message_parked');
     final reply = await ask('request_say');

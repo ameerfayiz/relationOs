@@ -5,8 +5,8 @@
         {
           "days_until": 0,
           "event_date": "2026-12-22",
-          "event_time": "03:50",
-          "fact_id": 12,
+          "event_time": "05:47",
+          "fact_id": 13,
           "is_loop": true,
           "recurrence": null,
           "text": "call the plumber"

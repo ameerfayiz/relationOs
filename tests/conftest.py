@@ -1,12 +1,22 @@
 """Shared fixtures for multi-tenant tests."""
 import json
 
+import pytest
+
 from relation_os import db
 from relation_os.engine import Engine
 from relation_os.extract import RuleExtractor
 
 # Default test tenant: first SELF row gets id=0 (DEFAULT_SELF_ID).
 DEFAULT_TG_USER = "cli"
+
+
+@pytest.fixture(autouse=True)
+def _own_folder(tmp_path, monkeypatch):
+    """Config's default paths (`media/`, `relation_os.db`) are relative: every
+    test gets a folder of its own, so none writes into the checkout, sweeps the
+    photos of another running beside it, or reads a developer's config.yaml."""
+    monkeypatch.chdir(tmp_path)
 
 
 def identity(user: str | int = DEFAULT_TG_USER) -> db.Identity:

@@ -9,6 +9,7 @@ on the server; the apps render what its answers carry.
 | `phone/` | The Android phone app: Today, People, Chat (tell or ask, typed or spoken), You, Week, Routines, Review | Flutter |
 | `wear/` | The Wear OS app: talk, today, one-tap actions, a tile | Kotlin, Compose for Wear OS |
 | `protocol/` | The watch ↔ phone contract (example messages both sides test against) | JSON |
+| `speech/` | Android's speech recognizer, one source file both apps compile: words live on our own listening screen, never any audio | Kotlin |
 
 ```
 watch ──Wearable Data Layer──▶ phone ──HTTPS /v1 (Bearer session)──▶ server

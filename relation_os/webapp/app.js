@@ -280,6 +280,27 @@ async function peopleView() {
   show(h("div", { class: "bar" }, input, pick), list);
   await load();
 }
+// Rename: the server decides whether the name is somebody else's already.
+function renameForm(card) {
+  const name = h("input", { type: "text", value: card.name });
+  const keep = h("input", { type: "checkbox", checked: true });
+  const ask = h("div");
+  const send = async (distinct) => {
+    const said = { name: name.value.trim(), keep_old: keep.checked, distinct };
+    if (!said.name) return;
+    const r = await api("PUT", `/entities/${card.entity_id}/name`, said, newKey());
+    if (r.renamed) { toast(`✎ ${r.entity.name}`); go("person", card.entity_id, false); return; }
+    ask.replaceChildren(h("p", { class: "small" }, `There is already a ${said.name}. The same one?`),
+      h("div", { class: "chips" }, r.candidates.map((c) =>
+        h("button", { class: "chip primary", onclick: guard(async () => {
+          await api("POST", "/confirm", { dup_id: card.entity_id, target_id: c.id });
+          toast("✓ joined"); go("person", c.id, false);
+        }) }, `yes, join with ${c.name}${c.hint ? ` (${c.hint})` : ""}`)),
+        h("button", { class: "chip", onclick: guard(() => send(true)) }, "no, a different one")));
+  };
+  return [name, h("label", { class: "small" }, keep, ` still answer to “${card.name}”`),
+    h("div", { class: "bar" }, h("button", { class: "chip primary", onclick: guard(() => send(false)) }, "save")), ask];
+}
 function personRows(rows) {
   return rows.map((e) => h("div", { class: "row tap", onclick: () => go("person", e.id) },
     h("div", { class: "grow" },
@@ -313,13 +334,20 @@ async function person(id) {
     ? `you aim for ${card.rhythm.phrase}${card.rhythm.circle ? " with " + card.rhythm.circle : ""}`
     : "no keep-in-touch rhythm";
   const alias = h("input", { type: "text", placeholder: "Add a nickname or spelling…" });
-  // A thing (the server says `touchable: false`) has no conversations and no
-  // keep-in-touch rhythm: its page is its facts and connections.
-  if (card.touchable === false) nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind)));
-  else nodes.push(
-    h("h2", null, card.name, " ", kindBadge(card.kind)),
-    h("div", { class: "small muted" }, isGroup ? rhythm : `${touchLine(card.last_touch)} · ${rhythm}`),
-    isGroup ? null : h("div", { class: "chips" }, touchChips(id)),
+  // The server says who you talk to (`touchable`: people) and what a rhythm can
+  // be set on (`rhythmic`: people and circles). A company's, a place's or a
+  // thing's page is its facts and connections.
+  const editor = h("div", { class: "card", hidden: true });
+  nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind), " ",
+    card.kind === "self" ? null : h("button", { class: "chip", onclick: () => {
+      editor.hidden = !editor.hidden;
+      if (!editor.hidden) editor.replaceChildren(...renameForm(card));
+    } }, "✏️ rename")), editor);
+  if (card.also.length) nodes.push(h("div", { class: "small muted" }, "also: " + card.also.join(", ")));
+  if (card.rhythmic) nodes.push(h("div", { class: "small muted" },
+    card.touchable ? `${touchLine(card.last_touch)} · ${rhythm}` : rhythm));
+  if (card.touchable) nodes.push(h("div", { class: "chips" }, touchChips(id)));
+  if (card.rhythmic) nodes.push(
     h("h3", null, "Rhythm"), h("div", { class: "chips" }, rhythmChips(id, reload)));
   const brief = card.facts.filter((f) => top.has(f.fact_id));
   if (brief.length) nodes.push(h("h3", null, "Top of mind"),
@@ -439,8 +467,11 @@ function result(r) {
       h("button", { class: "chip", onclick: () => go("review") }, "answer in Review")];
   }
   if (r.intent === "note") {
+    const who = (p) => p.name + (p.hint ? ` — ${p.hint}` : "");
     const lines = [...(r.facts || []).map((f) => "• " + f.text),
-                   ...(r.edges || []).map((e) => `↔ ${e.a_name} ${e.relation} ${e.b_name}`)];
+                   ...(r.named || []).map((p) => "✎ " + who(p)),
+                   ...(r.edges || []).map((e) => `↔ ${e.a_name} ${e.relation.replace(/_/g, " ")} ${e.b_name}`),
+                   ...(r.known || []).map((p) => "👍 I already have " + who(p))];
     const out = [h("div", { class: "card" }, lines.length ? lines.map((l) => h("div", null, l))
       : "nothing worth saving from that")];
     // A completion may have finished an open loop: offered, closed only by the tap.

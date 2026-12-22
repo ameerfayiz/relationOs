@@ -9,7 +9,7 @@ import '../../core/outbox/outbox.dart';
 import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
-import 'dictation.dart';
+import 'listening_screen.dart';
 import 'results.dart';
 
 /// One thing said and what came of it.
@@ -59,24 +59,20 @@ class ConversationState extends State<Conversation> {
     await _submit(_Exchange(text), Capture(text, key: newActionKey()));
   }
 
-  /// Hear the user out with the phone's own speech recognizer. The words
-  /// join whatever is in the box already, so a long thought can be said in
-  /// several takes and a misheard name fixed before anything is saved.
+  /// Hear the user out on the listening screen. The words join whatever is
+  /// in the box already, so a long thought can be said in several takes and
+  /// a misheard name fixed before anything is saved.
   Future<void> talk() async {
     if (_listening) return;
-    setState(() => _listening = true);
-    try {
-      final heard = await Services.of(context).dictation.listen();
-      if (mounted && heard != null) _fill('${_text.text.trimRight()} $heard'.trimLeft());
-    } on DictationUnavailable {
-      if (!mounted) return;
-      showDone(context, 'This phone has no speech recognizer. Type it instead.');
-      // The tab may only now be coming on screen, and until it is drawn its
-      // box cannot take the focus.
-      WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
-    } finally {
-      if (mounted) setState(() => _listening = false);
-    }
+    _listening = true;
+    final spoken = await Navigator.of(context)
+        .push(ListeningScreen.route(Services.of(context).dictation));
+    _listening = false;
+    if (!mounted || spoken == null) return;
+    final (:words, :typing, :trouble) = spoken;
+    if (words != null) _fill('${_text.text.trimRight()} $words'.trim());
+    if (trouble != null) showDone(context, trouble.message);
+    if (typing) _focusBox();
   }
 
   Future<void> _submit(_Exchange exchange, Capture capture) async {
@@ -108,9 +104,13 @@ class ConversationState extends State<Conversation> {
   /// is theirs: it stays, and only an empty box is written in.
   void compose(String words) {
     if (_text.text.trim().isEmpty) _fill(words);
-    // The tab may only now be coming on screen (see [talk]).
-    WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
+    _focusBox();
   }
+
+  /// The tab may only now be coming on screen, and until it is drawn its box
+  /// cannot take the focus.
+  void _focusBox() =>
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focus.requestFocus());
 
   void _fix() => compose('Actually ');
 
@@ -122,8 +122,7 @@ class ConversationState extends State<Conversation> {
           controller: _scroll,
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
           children: [
-            if (_log.isEmpty) _Intro(
-                listening: _listening, suggestions: widget.suggestions, onPick: _sendText),
+            if (_log.isEmpty) _Intro(suggestions: widget.suggestions, onPick: _sendText),
             for (final e in _log) ...[
               _Said(e),
               const SizedBox(height: 10),
@@ -145,9 +144,8 @@ class ConversationState extends State<Conversation> {
 }
 
 class _Intro extends StatelessWidget {
-  const _Intro({required this.listening, required this.suggestions, required this.onPick});
+  const _Intro({required this.suggestions, required this.onPick});
 
-  final bool listening;
   final List<String> suggestions;
   final void Function(String) onPick;
 
@@ -155,11 +153,10 @@ class _Intro extends StatelessWidget {
   Widget build(BuildContext context) => Padding(
         padding: const EdgeInsets.only(top: 24),
         child: Column(children: [
-          Pip(mood: listening ? Mood.listen : Mood.idle, size: 112),
+          const Pip(size: 112),
           const SizedBox(height: 12),
-          Text(listening ? 'LISTENING' : 'Say anything at all.',
-              style: listening ? Txt.label.copyWith(color: Palette.coral.ink) : Txt.heading),
-          if (!listening && suggestions.isNotEmpty) ...[
+          const Text('Say anything at all.', style: Txt.heading),
+          if (suggestions.isNotEmpty) ...[
             const SizedBox(height: 16),
             Wrap(
               spacing: 8,

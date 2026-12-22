@@ -57,7 +57,9 @@
     }
   ],
   "intent": "note",
+  "known": [],
   "loop_offers": [],
+  "named": [],
   "note_id": 1,
   "pending_confirms": [],
   "pending_references": [],

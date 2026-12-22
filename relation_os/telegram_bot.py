@@ -987,7 +987,7 @@ class Bot:
                       for g in r.get("gifts", [])])
         if details:
             text = "\n".join([text, *details])
-        if r.get("touchable") is False:          # a thing: its facts, no chips
+        if r.get("touchable") is False:          # not a person: no chips
             return text
         # One person's listing is their card: when you last talked, and the
         # one-tap log of the next time.
@@ -1095,7 +1095,8 @@ class Bot:
         facts = r.get("facts", [])
         gifts, edges = r.get("gifts", []), r.get("edges", [])
         contacts, aliases = r.get("contacts", []), r.get("aliases", [])
-        has_writes = bool(facts or gifts or edges or contacts or aliases)
+        named, known = r.get("named", []), r.get("known", [])
+        has_writes = bool(facts or gifts or edges or contacts or aliases or named)
         # A note writes more than facts: a gift, a relationship, a contact, a
         # nickname all count. Reporting only facts hid a saved gift behind the
         # count (B6) and rendered "saved 0 fact(s):" for a gift/alias-only note
@@ -1107,6 +1108,8 @@ class Bot:
             lines = [f"saved {len(facts)} fact(s):"]
         elif has_writes:
             lines = ["saved:"]
+        elif known:                 # understood, and on record already
+            lines = ["👍 I already have that:"]
         else:
             lines = ["🤷 nothing worth saving from that."]
         if r.get("revises_note_id"):
@@ -1122,6 +1125,8 @@ class Bot:
                   for c in contacts]
         lines += [f"✎ “{a['alias']}” also means {a['canonical_name']}"
                   for a in aliases]
+        lines += [f"✎ {describe(p)}" for p in named]
+        lines += [f"• {describe(p)}" for p in known]
         buttons = []
         offers = r.get("loop_offers", [])
         if offers:

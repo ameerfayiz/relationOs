@@ -4,6 +4,15 @@
       "a": 0,
       "a_name": "me",
       "attrs": null,
+      "b": 5,
+      "b_name": "Disha",
+      "edge_id": 6,
+      "relation": "spouse"
+    },
+    {
+      "a": 0,
+      "a_name": "me",
+      "attrs": null,
       "b": 2,
       "b_name": "Meera",
       "edge_id": 3,
@@ -61,6 +70,13 @@
       "importance": 1.0,
       "kind": "person",
       "name": "Arjun Rao"
+    },
+    {
+      "hint": "your spouse",
+      "id": 5,
+      "importance": 1.0,
+      "kind": "person",
+      "name": "Disha"
     },
     {
       "hint": "your friend",

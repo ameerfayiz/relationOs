@@ -1,0 +1,20 @@
+{
+  "candidates": [
+    {
+      "hint": "your spouse",
+      "id": 5,
+      "kind": "person",
+      "name": "Disha"
+    }
+  ],
+  "entity": {
+    "hint": "your friend",
+    "id": 2,
+    "kind": "person",
+    "name": "Meera"
+  },
+  "note_id": null,
+  "renamed": false,
+  "replayed": false,
+  "was": "Meera"
+}

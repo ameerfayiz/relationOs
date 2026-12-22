@@ -8,27 +8,31 @@
   "days": 7,
   "done": 1,
   "end": "2026-12-22",
-  "facts": 10,
+  "facts": 11,
   "label": "Wed 16 Dec – Tue 22 Dec",
   "missed": 0,
   "names": [
     {
       "alias": "Mummy",
-      "entity_id": 5,
+      "entity_id": 6,
       "name": "Mom"
     }
   ],
-  "new_facts": 10,
+  "new_facts": 11,
   "new_people": {
-    "count": 4,
+    "count": 5,
     "people": [
       {
-        "entity_id": 7,
+        "entity_id": 8,
         "name": "Meera"
       },
       {
-        "entity_id": 5,
+        "entity_id": 6,
         "name": "Mom"
+      },
+      {
+        "entity_id": 5,
+        "name": "Disha"
       },
       {
         "entity_id": 2,
@@ -40,6 +44,6 @@
       }
     ]
   },
-  "people": 4,
+  "people": 5,
   "start": "2026-12-16"
 }

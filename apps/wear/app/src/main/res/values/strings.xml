@@ -5,6 +5,9 @@
 
     <string name="talk">Talk to Pip</string>
     <string name="listening_prompt">Tell me about someone</string>
+    <string name="listening">LISTENING</string>
+    <string name="one_moment">ONE MOMENT</string>
+    <string name="stop">Stop</string>
     <string name="nothing_today">All clear today</string>
     <plurals name="things_today">
         <item quantity="one">One thing for today</item>
