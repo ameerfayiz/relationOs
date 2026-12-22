@@ -7,7 +7,7 @@ on the server; the apps render what its answers carry.
 | Folder | What | Built with |
 |---|---|---|
 | `phone/` | The Android phone app: Today, People, Chat (tell or ask, typed or spoken), You, Week, Routines, Review | Flutter |
-| `wear/` | The Wear OS app: talk, today, one-tap actions, a tile | Kotlin, Compose for Wear OS |
+| `wear/` | The Wear OS app: talk, today, one-tap actions, a tile, a watch-face complication | Kotlin, Compose for Wear OS |
 | `protocol/` | The watch ↔ phone contract (example messages both sides test against) | JSON |
 | `speech/` | Android's speech recognizer, one source file both apps compile: words live on our own listening screen, never any audio | Kotlin |
 
@@ -113,12 +113,42 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
   `relationos_phone` capability, the reply matched by id), `TodayStore` (the
   last today, so the screen and the tile show it with the phone away),
   `PhoneListenerService` (replies, today and the phone coming back in reach —
-  even with the app closed), `WatchModel`, the screens (`ui/`) and `TodayTile`.
+  even with the app closed), `WatchModel`, the screens (`ui/`), `TodayTile` and
+  `TodayComplication` (the watch face: how many things today holds, or the first).
 
 The watch holds no graph and no credential, and has no INTERNET permission.
 The phone and the watch share the applicationId `app.relationos` and must be
 signed with the same key — the Data Layer connects nothing else.
 
+## Release signing
+
+Both apps are signed with one key, which only you hold. Make it once, and keep
+a copy somewhere safe: an app signed with another key cannot update this one.
+
+```bash
+cd apps
+keytool -genkeypair -v -keystore release.jks -alias relationos \
+  -keyalg RSA -keysize 4096 -validity 10000
+cat > key.properties <<'EOF'
+storeFile=release.jks
+storePassword=<the password you chose>
+keyAlias=relationos
+keyPassword=<the same one>
+EOF
+```
+
+Both files are git-ignored. Release builds of the phone and the watch then use
+that key (`signing.gradle`); without it they fall back to the debug key and say
+so — fine for your own devices, refused by a store. Google sign-in needs the
+key's SHA-1 on its Android client id (`keytool -list -v -keystore release.jks`;
+with Play App Signing, the one the Play Console shows). In the Play Console the
+watch and phone files need different version codes.
+
+## Tests on GitHub
+
+`.github/workflows/tests.yml` runs the server's, the phone's and the watch's
+suites on every push and pull request.
+
 ## Not built
 
-A complication, iOS, a standalone (LTE) watch, release signing.
+iOS, a standalone (LTE) watch.

@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">relationOs</string>
     <string name="tile_label">relationOs today</string>
+    <string name="preview_lead">Call Meera at 18:00</string>
 
     <string name="talk">Talk to Pip</string>
     <string name="listening_prompt">Tell me about someone</string>

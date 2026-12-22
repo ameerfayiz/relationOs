@@ -20,8 +20,6 @@ android {
 
     buildTypes {
         release {
-            // The debug key for now, like the phone's: the two must share one.
-            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -38,6 +36,9 @@ android {
 
     buildFeatures { compose = true }
 }
+
+// Signs the release build, with your key when there is one.
+apply(from = "../../signing.gradle")
 
 kotlin {
     compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
@@ -60,6 +61,7 @@ dependencies {
     implementation(libs.wear.input)
     implementation(libs.tiles)
     implementation(libs.protolayout)
+    implementation(libs.complications)
     implementation(libs.concurrent.futures)
     debugImplementation(libs.compose.ui.tooling)
 

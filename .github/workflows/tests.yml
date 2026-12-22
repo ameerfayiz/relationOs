@@ -1,0 +1,67 @@
+# Every push and pull request: the server's, the phone's and the watch's own
+# suites. No secrets: no test reaches a network, a model or a signing key.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]      # the oldest supported, and the image's
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            constraints.txt
+      - run: pip install -e ".[dev]" -c constraints.txt
+      - run: python -m pytest tests/ -q
+
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/phone
+    steps:
+      - uses: actions/checkout@v5
+      # Flutter's own repository at a pinned release: no third-party action.
+      - name: Install Flutter
+        working-directory: ${{ runner.temp }}
+        run: |
+          git clone --quiet --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git
+          echo "$PWD/flutter/bin" >> "$GITHUB_PATH"
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test
+
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/wear
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - run: ./gradlew :protocol:test :app:testDebugUnitTest :app:lintDebug --console=plain

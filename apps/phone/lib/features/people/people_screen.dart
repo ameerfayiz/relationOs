@@ -243,7 +243,7 @@ class _PersonRow extends StatelessWidget {
       leading: Avatar(row.name),
       title: row.name,
       detail: [
-        if (row.kind != 'person') row.kind,
+        ?row.kindWord,
         ?row.hint,
         if (late != null) '$late days past your rhythm',
         if (row.openLoops > 0) '${row.openLoops} open',

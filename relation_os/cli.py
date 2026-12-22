@@ -240,9 +240,10 @@ def _migrate(cfg: cfg_mod.Config, args: list[str]) -> int:
 
 def _backup(cfg: cfg_mod.Config, args: list[str]) -> int:
     """`backup [DEST]`: DEST a file, or a directory to write a stamped file
-    into; default <db dir>/backups/. The photos in db.media_dir are files, not
+    into; default backup.dir, else <db dir>/backups/. The photos in db.media_dir are files, not
     part of the database: copy that directory too."""
-    dest = args[0] if args else db.backup_path(cfg.db_path)
+    dest = args[0] if args else db.backup_path(cfg.db_path,
+                                               backup_dir=cfg.backup.dir or None)
     if os.path.isdir(dest):
         dest = db.backup_path(cfg.db_path, backup_dir=dest)
     b = db.backup(cfg.db_path, dest)

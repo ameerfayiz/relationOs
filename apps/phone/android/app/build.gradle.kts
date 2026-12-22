@@ -32,11 +32,6 @@ android {
     }
 
     buildTypes {
-        release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
-        }
         // The build to install on your own phone: compiled and shrunk like a
         // release, still asking for the server on its first screen.
         named("profile") {
@@ -47,6 +42,9 @@ android {
         }
     }
 }
+
+// Signs the release build, with your key when there is one.
+apply(from = "../../../signing.gradle")
 
 kotlin {
     compilerOptions {

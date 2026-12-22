@@ -186,6 +186,30 @@ class AuthConfig:
 
 
 @dataclass
+class BackupConfig:
+    """Scheduled copies of the database, made by the server while it serves
+    (backups.BackupSchedule). `every_hours: 0` = none."""
+    every_hours: float = 24
+    keep: int = 7
+    dir: str = ""                   # "" = <db dir>/backups
+
+    def schedule(self, db_path: str):
+        """The BackupSchedule these ask for, or None; a bad number fails the
+        start instead of silently never backing up."""
+        from .backups import BackupSchedule
+        for name, kinds, least in (("every_hours", (int, float), 0), ("keep", int, 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, kinds) \
+                    or not least <= value < float("inf"):
+                raise ConfigError(f"backup.{name} must be a number, {least} or "
+                                  f"more, got {value!r}")
+        if not self.every_hours:
+            return None
+        return BackupSchedule(db_path, self.every_hours * 3600, self.keep,
+                              self.dir or None)
+
+
+@dataclass
 class Config:
     db_path: str = "relation_os.db"
     media_dir: str = "media"
@@ -198,6 +222,7 @@ class Config:
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     chat: ChatConfig = field(default_factory=ChatConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
+    backup: BackupConfig = field(default_factory=BackupConfig)
 
 
 class ConfigError(ValueError):
@@ -208,7 +233,7 @@ class ConfigError(ValueError):
 _SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
              "server": ServerConfig, "telegram": TelegramConfig,
              "briefing": BriefingConfig, "profile": ProfileConfig,
-             "chat": ChatConfig, "auth": AuthConfig}
+             "chat": ChatConfig, "auth": AuthConfig, "backup": BackupConfig}
 _DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
 
 
@@ -422,6 +447,14 @@ def build_intent_classifier(cfg: Config):
     from .intent import LLMIntentClassifier, RuleIntentClassifier
     client = build_llm(cfg)
     return RuleIntentClassifier() if client is None else LLMIntentClassifier(client)
+
+
+def build_intent_guesser(cfg: Config):
+    """The instant reading of a message that lets the server start the work it
+    will probably need while the model still classifies it, or None under
+    'rule' — classifying is then itself instant."""
+    from .intent import RuleIntentClassifier
+    return None if cfg.llm.provider == "rule" else RuleIntentClassifier()
 
 
 def build_llm(cfg: Config):

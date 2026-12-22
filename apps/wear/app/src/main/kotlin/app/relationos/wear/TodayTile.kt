@@ -36,16 +36,10 @@ class TodayTile : TileService() {
 
     private fun layout(today: Today?): LayoutElementBuilders.LayoutElement {
         val items = today?.items.orEmpty()
-        val headline = when {
-            today == null -> getString(R.string.no_today)
-            !today.signedIn -> getString(R.string.signed_out)
-            items.isEmpty() -> getString(R.string.nothing_today)
-            else -> resources.getQuantityString(R.plurals.things_today, items.size, items.size)
-        }
         val column = LayoutElementBuilders.Column.Builder()
             .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
             .addContent(text(getString(R.string.app_name), 13f, ACCENT, lines = 1))
-            .addContent(text(headline, 16f, WHITE, lines = 3))
+            .addContent(text(headline(today), 16f, WHITE, lines = 3))
         items.firstOrNull()?.let { column.addContent(text(it.lead, 13f, MUTED, lines = 2)) }
         today?.questions?.firstOrNull()?.let {
             column.addContent(text(getString(R.string.which, it.reference), 13f, ACCENT, lines = 1))

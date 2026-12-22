@@ -9,12 +9,14 @@ place. stdlib only (invariant 8).
 """
 from __future__ import annotations
 
+import calendar
 import csv
 import datetime as _dt
 import io
 import quopri
 import re
 import zoneinfo
+from dataclasses import dataclass
 
 # Header aliases seen in Google/Apple/Outlook contact exports.
 _NAME_KEYS = ("name", "full name", "fullname", "display name", "fn",
@@ -249,10 +251,11 @@ def _ics_property(line: str) -> tuple[str, dict[str, str], str] | None:
             {k.strip().upper(): v.strip().strip('"') for k, v in pairs}, value)
 
 
-def _ics_when(value: str, params: dict[str, str], tz) -> tuple[str, str | None] | None:
-    """(local date, local HH:MM | None) of a DTSTART in the tenant's zone:
-    all-day stays a date; `Z` is UTC; a known TZID converts; an unknown one
-    (Windows names) or none is floating wall time, kept as written."""
+def _ics_moment(value: str, params: dict[str, str]
+                ) -> _dt.date | _dt.datetime | None:
+    """A DTSTART-shaped value in the event's OWN clock: all-day is a date;
+    `Z` is UTC; a known TZID that zone; an unknown one (Windows names) or none
+    a floating wall time."""
     m = _ICS_DT.match(value.strip())
     if m is None:
         return None
@@ -260,21 +263,200 @@ def _ics_when(value: str, params: dict[str, str], tz) -> tuple[str, str | None] 
     try:
         day = _dt.date(int(y), int(mo), int(d))
         if hh is None or params.get("VALUE", "").upper() == "DATE":
-            return day.isoformat(), None
-        at = _dt.datetime.combine(day, _dt.time(int(hh), int(mi)))
+            return day
+        zone = None
+        if utc:
+            zone = _dt.timezone.utc
+        elif params.get("TZID"):
+            try:
+                zone = zoneinfo.ZoneInfo(params["TZID"])
+            except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+                zone = None
+        return _dt.datetime.combine(day, _dt.time(int(hh), int(mi)), zone)
     except ValueError:
         return None
-    zone = None
-    if utc:
-        zone = _dt.timezone.utc
-    elif params.get("TZID"):
+
+
+def _day_of(moment: _dt.date | _dt.datetime) -> _dt.date:
+    return moment.date() if isinstance(moment, _dt.datetime) else moment
+
+
+def _own_day(moment: _dt.date | _dt.datetime,
+             start: _dt.date | _dt.datetime) -> _dt.date:
+    """The day a moment names on `start`'s own calendar: an EXDATE or an UNTIL
+    is often written in UTC, where an evening meeting is already tomorrow."""
+    if (isinstance(moment, _dt.datetime) and isinstance(start, _dt.datetime)
+            and moment.tzinfo and start.tzinfo):
+        moment = moment.astimezone(start.tzinfo)
+    return _day_of(moment)
+
+
+def _in_clock(day: _dt.date, start: _dt.date | _dt.datetime, tz
+              ) -> tuple[_dt.date, str | None]:
+    """The occurrence of `start` on `day` (the event's own calendar) as (date,
+    HH:MM | None) in the tenant's clock; each occurrence converts by itself, so
+    a clock change between two of them moves the right one."""
+    if not isinstance(start, _dt.datetime):
+        return day, None
+    at = start.replace(year=day.year, month=day.month, day=day.day)
+    if at.tzinfo is not None:
+        at = at.astimezone(tz)                    # tz None: the server's zone
+    return at.date(), f"{at:%H:%M}"
+
+
+# ---- repeating events (RRULE) ----
+_RRULE_PARTS = {"FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTHDAY",
+                "BYMONTH", "BYSETPOS", "WKST"}
+_ICS_DAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+_BYDAY = re.compile(r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)")
+# Periods one rule is walked over: a daily event for half a century. A rule
+# that asks for more is not read — a file is input, not a program to run.
+_RRULE_PERIODS = 20_000
+
+
+@dataclass(frozen=True)
+class _Rule:
+    """An RRULE (RFC 5545), as far as calendars people keep write them."""
+    freq: str
+    interval: int = 1
+    count: int | None = None
+    until: _dt.date | None = None
+    byday: tuple[tuple[int, int], ...] = ()        # (nth or 0, weekday)
+    bymonthday: tuple[int, ...] = ()
+    bymonth: tuple[int, ...] = ()
+    bysetpos: tuple[int, ...] = ()
+    wkst: int = 0
+
+    @classmethod
+    def parse(cls, value: str, start: _dt.date | _dt.datetime) -> "_Rule | None":
+        """None for a rule this does not read (by the hour, by week number)."""
         try:
-            zone = zoneinfo.ZoneInfo(params["TZID"])
-        except (zoneinfo.ZoneInfoNotFoundError, ValueError):
-            zone = None
-    if zone is not None:
-        at = at.replace(tzinfo=zone).astimezone(tz)   # tz None: the server's zone
-    return at.date().isoformat(), f"{at:%H:%M}"
+            parts = {k.strip(): v.strip() for k, v in (
+                p.split("=", 1) for p in value.upper().split(";") if p.strip())}
+            days = [_BYDAY.fullmatch(d) for d in parts.get("BYDAY", "").split(",") if d]
+            if (parts.keys() - _RRULE_PARTS or None in days or parts["FREQ"]
+                    not in ("DAILY", "WEEKLY", "MONTHLY", "YEARLY")):
+                return None
+            ints = lambda key: tuple(int(x) for x in parts.get(key, "").split(",") if x)  # noqa: E731
+            until = _ics_moment(parts["UNTIL"], {}) if "UNTIL" in parts else None
+            if "UNTIL" in parts and until is None:
+                return None
+            rule = cls(parts["FREQ"], int(parts.get("INTERVAL", 1)),
+                       int(parts["COUNT"]) if "COUNT" in parts else None,
+                       until and _own_day(until, start),
+                       tuple((int(m[1] or 0), _ICS_DAYS[m[2]]) for m in days),
+                       ints("BYMONTHDAY"), ints("BYMONTH"), ints("BYSETPOS"),
+                       _ICS_DAYS[parts.get("WKST", "MO")])
+            return rule if rule.interval > 0 else None
+        except (KeyError, ValueError):
+            return None
+
+    def _period(self, start: _dt.date, n: int) -> list[_dt.date]:
+        """The days of the n-th period the rule looks at, before any BY…"""
+        step = n * self.interval
+        if self.freq == "DAILY":
+            return [start + _dt.timedelta(days=step)]
+        if self.freq == "WEEKLY":
+            first = start - _dt.timedelta(days=(start.weekday() - self.wkst) % 7)
+            return [first + _dt.timedelta(days=7 * step + i) for i in range(7)]
+        if self.freq == "MONTHLY":
+            months = [divmod(start.year * 12 + start.month - 1 + step, 12)]
+        else:
+            months = [(start.year + step, m - 1) for m in sorted(set(
+                self.bymonth or (range(1, 13) if self.byday or self.bymonthday
+                                 else (start.month,))))]
+        return [_dt.date(y, m + 1, d) for y, m in months
+                for d in range(1, calendar.monthrange(y, m + 1)[1] + 1)]
+
+    def _picked(self, start: _dt.date, days: list[_dt.date]) -> list[_dt.date]:
+        """Of one period's days, those the rule means; what it leaves unsaid
+        is the start's own (weekday, day of the month)."""
+        span = days if self.freq == "YEARLY" and not self.bymonth else None
+        if self.bymonth:
+            days = [d for d in days if d.month in self.bymonth]
+        if self.bymonthday:
+            days = [d for d in days if d.day in self.bymonthday or
+                    d.day - calendar.monthrange(d.year, d.month)[1] - 1
+                    in self.bymonthday]
+        if self.byday:
+            days = [d for d in days if any(
+                wd == d.weekday() and (not nth or self._is_nth(d, nth, span))
+                for nth, wd in self.byday)]
+        elif self.freq == "WEEKLY":
+            days = [d for d in days if d.weekday() == start.weekday()]
+        elif self.freq in ("MONTHLY", "YEARLY") and not self.bymonthday:
+            days = [d for d in days if d.day == start.day]
+        if self.bysetpos:
+            days = [days[p - 1 if p > 0 else p] for p in self.bysetpos
+                    if p and abs(p) <= len(days)]
+        return sorted(set(days))
+
+    @staticmethod
+    def _is_nth(day: _dt.date, nth: int, span: list[_dt.date] | None) -> bool:
+        """`2TU`, `-1FR`: counted in the month, or in the whole year's days."""
+        if span is None:
+            last = calendar.monthrange(day.year, day.month)[1]
+            before, after = day.day - 1, last - day.day
+        else:
+            before, after = (day - span[0]).days, (span[-1] - day).days
+        return (before // 7 + 1 == nth) if nth > 0 else (after // 7 + 1 == -nth)
+
+    def days(self, start: _dt.date, lo: _dt.date, hi: _dt.date) -> list[_dt.date] | None:
+        """Every occurrence in [lo, hi] on the event's own calendar; None when
+        finding them means walking more than _RRULE_PERIODS periods."""
+        out, seen, n = [], 0, 0
+        if self.count is None and lo > start:   # nothing to count: start near lo
+            size = {"DAILY": 1, "WEEKLY": 7, "MONTHLY": 31, "YEARLY": 366}[self.freq]
+            n = max(0, (lo - start).days // (size * self.interval) - 1)
+        for n in range(n, n + _RRULE_PERIODS):
+            try:
+                days = self._period(start, n)
+            except (OverflowError, ValueError):     # past the calendar's end
+                return out
+            if days[0] > hi:
+                return out
+            for d in self._picked(start, days):
+                if d < start:
+                    continue
+                seen += 1
+                if (self.count is not None and seen > self.count
+                        or self.until is not None and d > self.until):
+                    return out
+                if lo <= d <= hi:
+                    out.append(d)
+        return None
+
+    def series(self, start: _dt.date) -> list[tuple[str, _dt.date]] | None:
+        """The rule in the graph's own words — (extract.RECURRENCES, first
+        occurrence) per weekday it names — or None when it says something they
+        do not: an end, every third week, the second Tuesday."""
+        if (self.count is not None or self.until is not None or self.bysetpos
+                or any(nth for nth, _ in self.byday)):
+            return None
+        week = {wd for _, wd in self.byday}
+        rule = None
+        if self.freq in ("DAILY", "WEEKLY") and self.bymonth + self.bymonthday == ():
+            if self.interval == 1 and (week == {0, 1, 2, 3, 4}):
+                rule = "weekdays"
+            elif self.interval == 1 and (len(week) == 7 or
+                                         self.freq == "DAILY" and not week):
+                rule = "daily"
+            elif self.freq == "WEEKLY":
+                rule = {1: "weekly", 2: "fortnightly"}.get(self.interval)
+        elif self.interval == 1 and not week \
+                and self.bymonthday in ((), (start.day,)):
+            if self.freq == "YEARLY" and (self.bymonth == (start.month,) or
+                                          not self.bymonth + self.bymonthday):
+                rule = "yearly"
+            elif self.freq == "MONTHLY" and not self.bymonth and start.day <= 28:
+                rule = "monthly"        # a calendar skips the 31st, we clamp it
+        if rule is None:
+            return None
+        first = self.days(start, start, start + _dt.timedelta(days=400)) or [start]
+        if rule in ("weekly", "fortnightly"):
+            return [(rule, next(d for d in first if d.weekday() == wd))
+                    for wd in sorted(week or {start.weekday()})]
+        return [(rule, first[0])]
 
 
 def _ics_person(value: str, params: dict[str, str]) -> dict | None:
@@ -291,18 +473,19 @@ def ics_events(text: str, tz, today: _dt.date, past_days: int,
                ahead_days: int) -> dict:
     """An iCalendar export -> {"events": [...], "skipped": {why: n}}.
 
-    Each event: {"summary", "date", "time", "yearly", "online", "attendees":
-    [{"name", "email"}]} in the tenant's clock. Kept: events with someone
-    other than the calendar's owner (`X-WR-CALNAME` when it is an address —
-    Google's export names the owner there) from `past_days` ago to
-    `ahead_days` ahead; a yearly event whatever its year. Skipped, and
-    counted: cancelled, repeating other than yearly (a weekly stand-up is not
-    a hundred meetings), out of range, and nobody else in it."""
+    Each event: {"summary", "date", "time", "recurrence", "off", "online",
+    "attendees": [{"name", "email"}]} in the tenant's clock. Kept: events with
+    someone other than the calendar's owner (`X-WR-CALNAME` when it is an
+    address — Google's export names the owner there) from `past_days` ago to
+    `ahead_days` ahead. One that repeats for good is ONE event per rule the
+    graph knows (`_Rule.series`: a Tuesday-and-Thursday meeting is two weekly
+    ones), `off` = its coming days that were cancelled or moved; any other
+    repeating one is its own coming occurrences — never the past ones: nobody
+    is there every week for a year. Skipped, and counted: cancelled, a
+    repeat that cannot be read, out of range (or over), nobody else in it."""
     owner = None
     events, skipped = [], {"cancelled": 0, "repeating": 0, "out of range": 0,
                            "no one else": 0}
-    lo = (today - _dt.timedelta(days=past_days)).isoformat()
-    hi = (today + _dt.timedelta(days=ahead_days)).isoformat()
     cur, depth = None, 0
     for line in _logical_lines(_strip_bom(text)):
         prop = _ics_property(line)
@@ -313,7 +496,7 @@ def ics_events(text: str, tz, today: _dt.date, past_days: int,
             owner = value.strip().lower()
         elif name == "BEGIN":
             if value.strip().upper() == "VEVENT":
-                cur, depth = {"attendees": [], "online": False}, 0
+                cur, depth = {"attendees": [], "online": False, "off": set()}, 0
             elif cur is not None:
                 depth += 1                # a VALARM inside the event
         elif name == "END" and cur is not None:
@@ -326,9 +509,16 @@ def ics_events(text: str, tz, today: _dt.date, past_days: int,
             if name == "SUMMARY":
                 cur["summary"] = _unescape(value)
             elif name == "DTSTART":
-                cur["when"] = _ics_when(value, params, tz)
+                cur["start"] = _ics_moment(value, params)
             elif name == "RRULE":
-                cur["rrule"] = value.upper()
+                cur["rrule"] = value
+            elif name == "UID":
+                cur["uid"] = value.strip()
+            elif name == "EXDATE":
+                cur["off"] |= {m for m in (
+                    _ics_moment(v, params) for v in value.split(",")) if m}
+            elif name == "RECURRENCE-ID":
+                cur["instead_of"] = _ics_moment(value, params)
             elif name == "STATUS":
                 cur["status"] = value.strip().upper()
             elif name in ("ATTENDEE", "ORGANIZER"):
@@ -338,18 +528,21 @@ def ics_events(text: str, tz, today: _dt.date, past_days: int,
             if name in ("LOCATION", "DESCRIPTION", "URL", "X-GOOGLE-CONFERENCE") \
                     and _ONLINE.search(value):
                 cur["online"] = True
+    # One occurrence changed on its own is a second event of the same UID: the
+    # series is off that day (a cancelled one is nothing more than that).
+    changed: dict[str, set[_dt.date | _dt.datetime]] = {}
+    for ev in events:
+        if ev.get("uid") and ev.get("instead_of"):
+            changed.setdefault(ev["uid"], set()).add(ev["instead_of"])
+    lo, hi = (today - _dt.timedelta(days=past_days),
+              today + _dt.timedelta(days=ahead_days))
     out = []
     for ev in events:
-        rrule = ev.get("rrule", "")
-        yearly = "FREQ=YEARLY" in rrule
         if ev.get("status") == "CANCELLED":
             skipped["cancelled"] += 1
             continue
-        if rrule and not yearly:
-            skipped["repeating"] += 1
-            continue
-        when = ev.get("when")
-        if when is None or (not yearly and not lo <= when[0] <= hi):
+        start = ev.get("start")
+        if start is None:
             skipped["out of range"] += 1
             continue
         seen, people = set(), []
@@ -362,9 +555,39 @@ def ics_events(text: str, tz, today: _dt.date, past_days: int,
         if not people:
             skipped["no one else"] += 1
             continue
-        out.append({"summary": ev.get("summary", ""), "date": when[0],
-                    "time": when[1], "yearly": yearly, "online": ev["online"],
-                    "attendees": people})
+        whens = [(_day_of(start), None, [])]
+        if ev.get("rrule"):
+            rule = _Rule.parse(ev["rrule"], start)
+            off = {_own_day(m, start) for m in
+                   ev["off"] | changed.get(ev.get("uid"), set())}
+            coming = rule and rule.days(_day_of(start), today, hi)
+            if coming is None:
+                skipped["repeating"] += 1
+                continue
+            series = rule.series(_day_of(start))
+            if series and _in_clock(_day_of(start), start, tz)[0] != _day_of(start) \
+                    and series[0][0] in ("weekdays", "monthly"):
+                series = None            # another day here: Mon–Fri is Tue–Sat
+            whens = ([(d, None, []) for d in coming if d not in off]
+                     if series is None else
+                     [(first, said, sorted(d for d in off if today <= d <= hi))
+                      for said, first in series])
+        kept = []
+        for day, said, off_days in whens:
+            date, time_ = _in_clock(day, start, tz)
+            if said and isinstance(start, _dt.datetime):
+                # an old series keeps the hour it has NOW, whatever the clocks
+                # were set to when it began
+                time_ = _in_clock(max(day, today), start, tz)[1]
+            if said or lo <= date <= hi:
+                kept.append({
+                    "summary": ev.get("summary", ""), "date": date.isoformat(),
+                    "time": time_, "recurrence": said,
+                    "off": [_in_clock(d, start, tz)[0].isoformat() for d in off_days],
+                    "online": ev["online"], "attendees": people})
+        if not kept:
+            skipped["out of range"] += 1
+        out += kept
     return {"events": out, "skipped": skipped}
 
 

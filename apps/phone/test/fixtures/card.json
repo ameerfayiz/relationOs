@@ -93,6 +93,7 @@
   ],
   "hint": "your friend",
   "kind": "person",
+  "kind_word": null,
   "last_touch": null,
   "name": "Arjun Rao",
   "next_before": null,

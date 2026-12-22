@@ -67,6 +67,24 @@ def v1_database(path: str, users=(DEFAULT_TG_USER,)):
     return con, tids
 
 
+class _V1Names:
+    """A connection whose one alias INSERT (er.add_alias) writes the columns a
+    v1 table has. Not a TEMP trigger on the view: SQLite before 3.50 refuses
+    one that names `main.alias`."""
+
+    def __init__(self, con):
+        self._con = con
+
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+    def execute(self, sql, args=()):
+        if sql.startswith("INSERT OR IGNORE INTO alias("):
+            sql, args = ("INSERT OR IGNORE INTO main.alias(tenant_id, entity_id, "
+                         "name) VALUES(?,?,?)"), args[:3]
+        return self._con.execute(sql, args)
+
+
 class V1Engine(Engine):
     """Writes a graph the way the v1 release did, for seeding `v1_database`
     files: the current engine reads and writes columns later migrations added
@@ -80,16 +98,13 @@ class V1Engine(Engine):
 
     def __init__(self, con, *args, **kw):
         # Every name read and write goes through alias columns v17 added. A
-        # TEMP view on this connection answers for them (every name active)
-        # over the v1 table; the file itself keeps its v1 shape.
+        # TEMP view on this connection answers the reads (every name active)
+        # over the v1 table, _V1Names the writes; the file keeps its v1 shape.
         con.execute("CREATE TEMP VIEW IF NOT EXISTS alias AS SELECT rowid AS "
                     "rowid, tenant_id, entity_id, name, 'active' AS status, "
                     "NULL AS source_note_id, NULL AS retracted_note_id "
                     "FROM main.alias")
-        con.execute("CREATE TEMP TRIGGER IF NOT EXISTS alias_v1 INSTEAD OF "
-                    "INSERT ON alias BEGIN INSERT OR IGNORE INTO "
-                    "main.alias(tenant_id, entity_id, name) VALUES("
-                    "NEW.tenant_id, NEW.entity_id, NEW.name); END")
+        con = _V1Names(con)
         super().__init__(con, *args, **kw)
 
     def _read_generation(self):              # tenant.generation is v4

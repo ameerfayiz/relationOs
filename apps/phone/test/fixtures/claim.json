@@ -5,7 +5,7 @@
         {
           "days_until": 0,
           "event_date": "2026-12-22",
-          "event_time": "07:45",
+          "event_time": "10:18",
           "fact_id": 13,
           "is_loop": true,
           "recurrence": null,
@@ -13,7 +13,7 @@
           "title": "Call the plumber"
         }
       ],
-      "detail": "call the plumber, today at 07:45",
+      "detail": "call the plumber, today at 10:18",
       "entity": "me",
       "entity_id": 0,
       "lead": "me — coming up",
@@ -30,13 +30,16 @@
           "event_date": "2026-12-24",
           "event_time": null,
           "fact_id": 10,
+          "gift": "no gift noted yet",
+          "hint": null,
           "is_loop": false,
           "recurrence": "yearly",
           "text": "birthday",
-          "title": "Birthday"
+          "title": "Birthday",
+          "turns": "turns 36"
         }
       ],
-      "detail": "birthday, in 2d",
+      "detail": "birthday, in 2d · turns 36 · no gift noted yet",
       "entity": "Meera",
       "entity_id": 2,
       "lead": "Meera — coming up",

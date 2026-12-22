@@ -85,7 +85,7 @@ const when = (f) => {
   return " @" + f.event_date + (f.event_time ? " " + f.event_time : "");
 };
 const touchLine = (t) => t ? `last touch: ${t.channel} ${t.ago}` : "no conversation logged yet";
-const kindBadge = (k) => (k && k !== "person") ? h("span", { class: "badge" }, k) : null;
+const kindBadge = (word) => word ? h("span", { class: "badge" }, word) : null;
 
 // ---- navigation: tabs + a back stack for person pages.
 const stack = [];
@@ -174,11 +174,14 @@ async function week(start) {
         h("div", { class: o.done || missed ? "muted" : null },
           (o.is_loop ? (o.done ? "✅ " : missed ? "✗ " : "☐ ") : "") + (o.time ? o.time + " " : "") + o.text),
         h("div", { class: "small muted tap", onclick: () => go("person", o.entity_id) },
-          o.entity + (o.repeat ? " · 🔁 " + o.repeat : ""))),
+          [o.entity, o.repeat && "🔁 " + o.repeat, ...yearly(o)].filter(Boolean).join(" · "))),
       open ? doneButton(o.fact_id, "✅ done", () => week(start)) : null));
   }
   show(out);
 }
+
+// What someone's birthday says beside the name (the server's words).
+const yearly = (o) => [o.turns, o.gift, o.hint];
 
 // ---- Your routines: GET /routines — each repeating to-do's last week, done
 // only where the user tapped it.
@@ -326,7 +329,7 @@ function renameForm(card) {
 function personRows(rows) {
   return rows.map((e) => h("div", { class: "row tap", onclick: () => go("person", e.id) },
     h("div", { class: "grow" },
-      h("div", { class: "name" }, e.canonical_name, " ", kindBadge(e.kind)),
+      h("div", { class: "name" }, e.canonical_name, " ", kindBadge(e.kind_word)),
       h("div", { class: "small muted" },
         e.overdue_days !== undefined ? `${e.overdue_days} day(s) past your rhythm · ` : "",
         e.last_touch ? `${e.last_touch.channel} ${e.last_touch.ago}` : `${e.facts} fact(s)`,
@@ -360,7 +363,7 @@ async function person(id) {
   // be set on (`rhythmic`: people and circles). A company's, a place's or a
   // thing's page is its facts and connections.
   const editor = h("div", { class: "card", hidden: true });
-  nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind), " ",
+  nodes.push(h("h2", null, card.name, " ", kindBadge(card.kind_word), " ",
     card.kind === "self" ? null : h("button", { class: "chip", onclick: () => {
       editor.hidden = !editor.hidden;
       if (!editor.hidden) editor.replaceChildren(...renameForm(card));
@@ -465,7 +468,7 @@ async function review() {
       h("div", { class: "lead" }, `Which ${ref.reference} did you mean?`),
       h("div", { class: "chips" },
         ref.candidates.map((c) => h("button", { onclick: choose(c.id) },
-          c.name + (c.kind !== "person" ? ` (${c.kind})` : "") + (c.hint ? ` — ${c.hint}` : ""))),
+          c.name + (c.kind_word ? ` (${c.kind_word})` : "") + (c.hint ? ` — ${c.hint}` : ""))),
         ref.allow_new ? h("button", { onclick: choose(null) }, "someone else") : null));
   }));
 }

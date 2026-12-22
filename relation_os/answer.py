@@ -724,10 +724,13 @@ class Synthesizer:
                          own_vectors=(self.eng.vectors(self.eng.self_id)
                                       if own else None))
 
-    def rank(self, plan: QueryPlan) -> QueryPlan:
+    def rank(self, plan: QueryPlan, question_vec=None) -> QueryPlan:
         """Embed the retrieval text and rank the plan's vectors — NO DB access,
-        so the server runs it between two lock blocks."""
-        qv = self.eng.embedder.embed(plan.retrieval_q)
+        so the server runs it between two lock blocks. `question_vec()` gives
+        the question's own vector when the caller had it made already; a
+        follow-up retrieves on more than its own words and embeds those."""
+        qv = (question_vec() if question_vec and plan.retrieval_q == plan.question
+              else self.eng.embedder.embed(plan.retrieval_q))
         plan.nearest = plan.vectors.nearest(qv, SEM_TOP_K)
         if plan.own_vectors is not None:
             plan.own_nearest = plan.own_vectors.nearest(qv, SEM_TOP_K)

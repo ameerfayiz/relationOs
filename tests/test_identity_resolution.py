@@ -522,7 +522,7 @@ def test_only_nested_relations_nest():
     """works_at does not nest: an employer's parent org is still a job change
     (and nothing in the graph says otherwise)."""
     from relation_os.extract import NESTED_RELATIONS
-    assert NESTED_RELATIONS == {"located_in"} <= FUNCTIONAL_RELATIONS
+    assert NESTED_RELATIONS == {"located_in", "hometown"} <= FUNCTIONAL_RELATIONS
     e = make_engine()
     e.ingest("person: Sahal; org: StudioKochi; org: Lens; "
              "edge: Sahal works_at StudioKochi; edge: StudioKochi located_in Lens")

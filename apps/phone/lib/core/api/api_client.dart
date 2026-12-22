@@ -21,7 +21,7 @@ class ApiClient {
     required Uri server,
     required Credential credential,
     http.Client? client,
-    Duration timeout = const Duration(seconds: 30),
+    Duration timeout = patience,
   }) : this.following(() => server,
             credential: credential, client: client, timeout: timeout);
 
@@ -31,8 +31,13 @@ class ApiClient {
     this._server, {
     required this._credential,
     http.Client? client,
-    this.timeout = const Duration(seconds: 30),
+    this.timeout = patience,
   }) : _http = client ?? http.Client();
+
+  /// How long an answer is waited for. Longer than the server spends on a busy
+  /// model (20 s of retries, plus the answer): giving up first would send the
+  /// same message again while the first is still being worked on.
+  static const patience = Duration(seconds: 60);
 
   /// The server's versioned prefix (`server.API_PREFIX`).
   static const apiPrefix = '/v1';

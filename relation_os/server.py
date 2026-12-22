@@ -99,6 +99,7 @@ The Mini App page itself is served at /app/ (unversioned, like /health).
 """
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import datetime as _dt
 import functools
@@ -131,7 +132,7 @@ from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
 from .engine import (AGENDA_MAX_DAYS, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key, headline)
-from .extract import (KINDS, ExtractionError, calendar_day, date_label,
+from .extract import (KIND_WORDS, KINDS, ExtractionError, calendar_day, date_label,
                       relation_label, tag_transcript)
 from .llm import ProviderError
 
@@ -325,6 +326,23 @@ class _TxLock:
         return False
 
 
+class _Ahead:
+    """Model work started before the request knows it needs it, so it overlaps
+    the call that decides. `result()` is the work's own result or error; work
+    no thread got to yet is done here instead of queued for."""
+
+    def __init__(self, pool: concurrent.futures.Executor, work, *args):
+        self._work = functools.partial(work, *args)
+        self._future = pool.submit(self._work)
+
+    def result(self):
+        return self._work() if self._future.cancel() else self._future.result()
+
+    def drop(self) -> None:
+        """Not needed after all: not started if it has not, else ignored."""
+        self._future.cancel()
+
+
 class _PageFiles(StaticFiles):
     """The Mini App's files (`miniapp.STATIC_DIR`), each served with the page's
     security headers (`miniapp.PAGE_HEADERS`: no inline script, no foreign
@@ -362,6 +380,10 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     # "related enough to ask the user" question, already per-embedder.
     loop_offer_min = cfg_mod.correction_thresholds(cfg)[1]
     classifier = cfg_mod.build_intent_classifier(cfg)
+    guesser = cfg_mod.build_intent_guesser(cfg)  # None without a model
+    # Model calls that overlap another (`_Ahead`): one per request at most, so
+    # as many threads as FastAPI runs handlers on; idle ones are never started.
+    ahead = concurrent.futures.ThreadPoolExecutor(40, thread_name_prefix="ahead")
     media = cfg_mod.build_media_store(cfg)
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
     sessions = SessionStore(con)     # app sign-in sessions (auth_session)
@@ -408,14 +430,15 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return JSONResponse(status_code=422,
                             content={"detail": f"{IDEMPOTENCY_HEADER}: {exc}"})
 
-    # Uvicorn configures only its own loggers. Attach directly to this module's
-    # logger so startup and request-size lines are visible in the server
-    # terminal (user content only with server.log_prompts).
-    if not logger.handlers:
+    # Uvicorn configures only its own loggers. Attach to the package's logger so
+    # startup, request-size and model-call timing lines are visible in the
+    # server terminal (user content only with server.log_prompts).
+    package = logging.getLogger(__package__)
+    if not package.handlers:
         _h = logging.StreamHandler()
         _h.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
-        logger.addHandler(_h)
-    logger.setLevel(logging.INFO)
+        package.addHandler(_h)
+    package.setLevel(logging.INFO)
     if store.upgrade and store.upgrade.applied:
         up = store.upgrade
         logger.info("database schema v%d -> v%d (%s); backup before upgrade: %s",
@@ -558,6 +581,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         a replay, the Review list."""
         return {
             "id": ref.id, "reference": ref.reference, "kind": ref.kind,
+            "kind_word": KIND_WORDS.get(ref.kind),
             # A role phrase ("Disha's father") can only be answered with an
             # entity the graph already holds — offering "someone else" there
             # would create a person literally called "Disha's father".
@@ -670,10 +694,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return intent_mod.NOTE, _note_response(eng, replay)
 
     def _save_note(eng: Engine, text: str, req: ClientRequest | None,
-                   revises: str | None) -> tuple[str, dict]:
+                   revises: str | None, begun: _Ahead | None = None,
+                   ) -> tuple[str, dict]:
         # Extraction + embedding are network calls: OUTSIDE the lock, then
-        # ingest the prepared note under it (invariant 16).
-        prepared = eng.prepare_note(text)
+        # ingest the prepared note under it (invariant 16). `begun` = that
+        # preparation, already under way.
+        prepared = begun.result() if begun else eng.prepare_note(text)
         with _relock(eng):
             result = eng.defer_or_ingest(text, prepared=prepared, request=req,
                                          revises=revises)
@@ -839,19 +865,38 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             with _relock(eng):
                 kind, answer = _replayed(eng, replay)
             return {"intent": kind, **answer}
+        began = time.monotonic()
+        note, question_vec = _begin(eng, body.text.strip())
         intent = classifier.classify(body.text)     # LLM call, outside the lock
+        if note and intent.kind not in (intent_mod.NOTE, intent_mod.CORRECTION):
+            note.drop()
         if intent.kind == intent_mod.PHOTO:
             return {"intent": intent.kind, "person": intent.person}
         if intent.kind == intent_mod.CHITCHAT:
-            return {"intent": intent.kind, **_small_talk(eng, intent.text)}
-        if intent.kind == intent_mod.QUESTION:
-            return {"intent": intent.kind,
-                    **_synthesize(intent.text, caller, intent.listing)}
-        if intent.kind == intent_mod.CORRECTION:
-            kind, answer = _apply_correction(eng, intent.text, req)
+            kind, answer = intent.kind, _small_talk(eng, intent.text)
+        elif intent.kind == intent_mod.QUESTION:
+            kind, answer = intent.kind, _synthesize(
+                intent.text, caller, intent.listing, question_vec)
+        elif intent.kind == intent_mod.CORRECTION:
+            kind, answer = _apply_correction(eng, intent.text, req, note)
         else:
-            kind, answer = _save_note(eng, intent.text, req, revises)
+            kind, answer = _save_note(eng, intent.text, req, revises, note)
+        logger.info("message (%s) answered in %.2fs", kind,
+                    time.monotonic() - began)
         return {"intent": kind, **answer}
+
+    def _begin(eng: Engine, text: str) -> tuple[_Ahead | None, _Ahead | None]:
+        """(the note's preparation, the question's vector): whichever the
+        message probably needs, started while the model classifies it — one
+        after the other, a note waited for classification and THEN extraction.
+        Only a head start: the classifier alone decides (invariant 9), and
+        nothing is written here. A wrong guess costs the call it made."""
+        guess = guesser.classify(text).kind if guesser else None
+        if guess in (intent_mod.NOTE, intent_mod.CORRECTION):
+            return _Ahead(ahead, eng.prepare_note, text), None
+        if guess == intent_mod.QUESTION:
+            return None, _Ahead(ahead, embedder.embed, text)
+        return None, None
 
     def _small_talk(eng: Engine, text: str) -> dict:
         """Small talk answers with one tip about relationOs: WHAT to teach is
@@ -866,15 +911,15 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         reply = small_talk(text, state, tip, must) if small_talk else None
         return {"reply": reply or tip, "lesson": lesson.key}
 
-    def _apply_correction(eng: Engine, text: str,
-                          req: ClientRequest | None) -> tuple[str, dict]:
+    def _apply_correction(eng: Engine, text: str, req: ClientRequest | None,
+                          begun: _Ahead | None = None) -> tuple[str, dict]:
         """Retract what the correction contradicts, assert what it says. The
         answer is stored as the correction note's receipt: which facts it
         retracted and which it asks about are decided now, against the graph
         as it is now — not provenance a retry could rebuild."""
         # Extraction and the text's vector (no lock): phase A ranks the
         # context's content retrieval by that vector instead of embedding.
-        prepared = eng.prepare_note(text)
+        prepared = begun.result() if begun else eng.prepare_note(text)
         # Phase A (lock): slice context + the pre-note snapshot marker.
         with _relock(eng):
             synth = Synthesizer(eng, llm) if llm else None
@@ -1156,7 +1201,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
              "event_date": r["event_date"], "event_time": r["event_time"]}
             for r in rows]}
 
-    def _synthesize(q: str, caller: db.Identity, listing=None) -> dict:
+    def _synthesize(q: str, caller: db.Identity, listing=None,
+                    question_vec: _Ahead | None = None) -> dict:
         """Answer a question: DB reads under the lock, LLM call outside it,
         then the Q/A turn recorded under the lock again — the recorded turn
         is what lets the NEXT question ("how do you know?") inherit this
@@ -1169,7 +1215,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(caller)
             synth = Synthesizer(eng, llm)
             plan = synth.plan(q, listing)
-        synth.rank(plan)                 # embed + score: outside the lock
+        # embed + score: outside the lock
+        synth.rank(plan, question_vec and question_vec.result)
         with _relock(eng):               # context reads the DB
             prep = synth.prepare(q, plan)
         _log_llm_input("question synthesis", prep.history + prep.context, q)
@@ -1499,6 +1546,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         return {
             "nodes": [{"id": n["id"], "name": n["canonical_name"],
                        "kind": n["kind"],
+                       "kind_word": KIND_WORDS.get(n["kind"]),
                        "importance": n["importance"]} for n in nodes],
             "edges": _edge_rows(edges),
         }
@@ -1616,15 +1664,19 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         """An import plan through the one write path: embed outside the lock,
         defer_or_ingest under it. Nothing to write, no note."""
         if not plan.count:
+            with _relock(eng):                 # a stored series' new days off
+                eng.settle_off(plan)
             return None
         prepared = eng.prepare_note(plan.transcript, extraction=plan.extraction,
                                     bindings=plan.bindings)
         with _relock(eng):
             try:
-                return eng.defer_or_ingest(plan.transcript,
-                                           prepared=prepared)["note_id"]
+                note_id = eng.defer_or_ingest(plan.transcript,
+                                              prepared=prepared)["note_id"]
             except ValueError as exc:          # merged or erased meanwhile
                 raise HTTPException(409, str(exc)) from None
+            eng.settle_off(plan)
+            return note_id
 
     @api.post("/import/graph")
     async def import_graph(
@@ -2100,9 +2152,15 @@ def main(argv: list[str] | None = None) -> int:
     if problem:                  # fail closed: never serve an open API by default
         raise SystemExit(f"refusing to start: {problem}")
     try:
+        backups = cfg.backup.schedule(cfg.db_path)
+    except cfg_mod.ConfigError as exc:
+        raise SystemExit(f"config error: {exc}") from None
+    try:
         app = create_app(cfg)
     except (db.SchemaError, OSError) as exc:  # newer/legacy schema, unreadable file
         raise SystemExit(f"database error: {exc}") from None
+    if backups is not None:
+        backups.start()
     uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
     return 0
 

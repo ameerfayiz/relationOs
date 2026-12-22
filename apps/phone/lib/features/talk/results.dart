@@ -146,7 +146,7 @@ class _WhichCardState extends State<WhichCard> {
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(c.name, style: Txt.strong),
-                    Text([if (c.kind != 'person') c.kind, ?c.hint].join(' · '),
+                    Text([?c.kindWord, ?c.hint].join(' · '),
                         style: Txt.small),
                   ]),
                 ),

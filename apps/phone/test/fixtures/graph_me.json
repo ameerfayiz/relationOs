@@ -74,6 +74,7 @@
       "id": 0,
       "importance": 1.0,
       "kind": "self",
+      "kind_word": null,
       "name": "me"
     },
     {
@@ -81,6 +82,7 @@
       "id": 1,
       "importance": 1.0,
       "kind": "person",
+      "kind_word": null,
       "name": "Arjun Rao"
     },
     {
@@ -88,6 +90,7 @@
       "id": 5,
       "importance": 1.0,
       "kind": "person",
+      "kind_word": null,
       "name": "Disha"
     },
     {
@@ -95,6 +98,7 @@
       "id": 2,
       "importance": 1.0,
       "kind": "person",
+      "kind_word": null,
       "name": "Meera"
     },
     {
@@ -102,6 +106,7 @@
       "id": 4,
       "importance": 1.0,
       "kind": "group",
+      "kind_word": "circle",
       "name": "Book club"
     },
     {
@@ -109,6 +114,7 @@
       "id": 3,
       "importance": 1.0,
       "kind": "org",
+      "kind_word": "organisation",
       "name": "Zoho"
     }
   ],

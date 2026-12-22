@@ -197,7 +197,7 @@ class _Thing extends StatelessWidget {
               i.isLoop ? Palette.purple : Palette.blue, size: 38)
           : Avatar(i.entity, size: 38),
       title: i.title,
-      detail: [if (!mine) i.entity, if (i.recurrence != 'yearly') ?i.repeat, ?i.gift].join(' · '),
+      detail: [if (!mine) i.entity, if (i.recurrence != 'yearly') ?i.repeat, ?i.turns, ?i.gift, ?i.hint].join(' · '),
       onTap: mine ? null : () => _open(context, i),
       trailing: [
         // Narrow enough to leave the words their room at any text size.
@@ -226,7 +226,7 @@ class _Yearly extends StatelessWidget {
       leading: mine ? const RoundIcon(Icons.cake_outlined, Palette.yellow, size: 40)
           : Avatar(i.entity, size: 40),
       title: mine ? i.title : i.entity,
-      detail: [if (!mine) i.text, i.label, ?i.gift].join(' · '),
+      detail: [if (!mine) i.text, i.label, ?i.turns, ?i.gift, ?i.hint].join(' · '),
       onTap: mine ? null : () => _open(context, i),
       trailing: [Tag(i.when, Palette.coral)],
     );
