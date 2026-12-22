@@ -18,18 +18,21 @@ class Bubble extends StatelessWidget {
   final VoidCallback? onTap;
   final EdgeInsets padding;
 
-  @override
-  Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(Radii.card);
-    return DecoratedBox(
-      decoration: BoxDecoration(
+  /// The card itself: wash, corners, the soft shadow.
+  static BoxDecoration decoration([Tone? tone]) => BoxDecoration(
         color: tone?.wash ?? Palette.surface,
-        borderRadius: radius,
+        borderRadius: BorderRadius.circular(Radii.card),
         boxShadow: const [
           BoxShadow(color: Palette.ring, spreadRadius: 1),
           BoxShadow(color: Color(0x0F503278), blurRadius: 18, offset: Offset(0, 6)),
         ],
-      ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(Radii.card);
+    return DecoratedBox(
+      decoration: decoration(tone),
       child: Material(
         type: MaterialType.transparency,
         child: InkWell(
@@ -89,20 +92,125 @@ class RowCard extends StatelessWidget {
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           for (final (i, row) in rows.indexed) ...[
-            if (i > 0)
-              const Divider(height: 1, thickness: 1, indent: 14, endIndent: 14,
-                  color: Palette.line),
+            if (i > 0) line,
             row,
           ],
         ]),
       );
+
+  static const line = Divider(height: 1, thickness: 1, indent: 14, endIndent: 14,
+      color: Palette.line);
+}
+
+/// A [RowCard] for a list of any length: only the rows in view are built.
+class SliverRowCard extends StatelessWidget {
+  const SliverRowCard({super.key, required this.count, required this.row});
+
+  final int count;
+  final Widget Function(BuildContext context, int index) row;
+
+  @override
+  Widget build(BuildContext context) => DecoratedSliver(
+        decoration: Bubble.decoration(),
+        sliver: SliverPadding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          sliver: SliverList.separated(
+            itemCount: count,
+            separatorBuilder: (_, _) => RowCard.line,
+            itemBuilder: (context, i) =>
+                Material(type: MaterialType.transparency, child: row(context, i)),
+          ),
+        ),
+      );
+}
+
+/// The design's switch: a soft track, the chosen side white on it.
+class Segments<T> extends StatelessWidget {
+  const Segments({super.key, required this.options, required this.selected,
+      required this.onChanged});
+
+  final List<(T, String)> options;
+  final T selected;
+  final void Function(T value) onChanged;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+            color: Palette.line, borderRadius: BorderRadius.circular(Radii.pill)),
+        child: Row(children: [
+          for (final (value, label) in options)
+            Expanded(
+              child: Semantics(
+                button: true,
+                selected: value == selected,
+                child: Material(
+                  color: value == selected ? Palette.surface : Colors.transparent,
+                  borderRadius: BorderRadius.circular(Radii.pill),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: value == selected ? null : () => onChanged(value),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 40),
+                      child: Center(
+                        child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                            style: Txt.row.copyWith(fontSize: 14,
+                                color: value == selected ? Palette.ink : Palette.muted)),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ]),
+      );
+}
+
+/// A few words in a soft pill that is not a button: "4 open", "in 3d".
+class Tag extends StatelessWidget {
+  const Tag(this.text, this.tone, {super.key});
+
+  final String text;
+  final Tone tone;
+
+  @override
+  Widget build(BuildContext context) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+        decoration: BoxDecoration(
+            color: tone.wash, borderRadius: BorderRadius.circular(Radii.pill)),
+        child: Text(text, style: Txt.sub.copyWith(
+            color: tone.ink, fontWeight: FontWeight.w900)),
+      );
+}
+
+/// Someone tied to whoever the page is about, and what they are to them
+/// ("Nisha · daughter"); a tap opens their page.
+class TieChip extends StatelessWidget {
+  const TieChip(this.name, {super.key, this.relation, required this.onTap});
+
+  final String name;
+  final String? relation;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = Avatar.toneOf(name);
+    return ActionChip(
+      onPressed: onTap,
+      backgroundColor: tone.wash,
+      side: BorderSide.none,
+      shape: const StadiumBorder(),
+      label: Text([name, ?relation].join(' · '),
+          style: Txt.row.copyWith(fontSize: 14, color: tone.ink)),
+    );
+  }
 }
 
 /// A row of a [RowCard]: who or what, a line about it, and its own buttons;
 /// [below] is what does not fit on the line.
 class CardRow extends StatelessWidget {
   const CardRow({super.key, required this.leading, required this.title, this.detail,
-      this.onTap, this.trailing = const [], this.below});
+      this.onTap, this.trailing = const [], this.below, this.struck = false});
 
   final Widget leading;
   final String title;
@@ -110,6 +218,9 @@ class CardRow extends StatelessWidget {
   final VoidCallback? onTap;
   final List<Widget> trailing;
   final Widget? below;
+
+  /// Crossed out: it is done.
+  final bool struck;
 
   @override
   Widget build(BuildContext context) => InkWell(
@@ -122,7 +233,8 @@ class CardRow extends StatelessWidget {
               const SizedBox(width: 12),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(title, style: Txt.row),
+                  Text(title, style: !struck ? Txt.row : Txt.row.copyWith(
+                      color: Palette.muted, decoration: TextDecoration.lineThrough)),
                   if (detail case final detail? when detail.isNotEmpty)
                     Text(detail, style: Txt.sub),
                 ]),
@@ -136,6 +248,27 @@ class CardRow extends StatelessWidget {
             ]),
             ?below,
           ]),
+        ),
+      );
+}
+
+/// The empty ring of an open to-do: a tap ticks it off.
+class TickRing extends StatelessWidget {
+  const TickRing({super.key, required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+        tooltip: 'Done',
+        onPressed: onPressed,
+        style: IconButton.styleFrom(padding: EdgeInsets.zero,
+            minimumSize: const Size.square(44), fixedSize: const Size.square(44)),
+        icon: Container(
+          width: 28,
+          height: 28,
+          decoration: BoxDecoration(shape: BoxShape.circle,
+              border: Border.all(color: Palette.tick, width: 2.5)),
         ),
       );
 }
@@ -260,6 +393,9 @@ class Avatar extends StatelessWidget {
 
   static const _tones = [Palette.purple, Palette.coral, Palette.mint, Palette.blue, Palette.yellow];
 
+  /// Everyone keeps one colour wherever they are shown.
+  static Tone toneOf(String name) => _tones[name.hashCode.abs() % _tones.length];
+
   static String initials(String name) {
     final words = name.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
     if (words.isEmpty) return '?';
@@ -270,7 +406,7 @@ class Avatar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = tone ?? _tones[name.hashCode.abs() % _tones.length];
+    final t = tone ?? toneOf(name);
     return ExcludeSemantics(
       child: Container(
         width: size,

@@ -37,7 +37,8 @@ class _PersonScreenState extends State<PersonScreen> {
     final card = _card;
     return Scaffold(
       appBar: AppBar(
-        title: Text(card?.name ?? widget.name),
+        // Once the card is here the name stands large on the page itself.
+        title: card == null ? Text(widget.name) : null,
         actions: [
           if (card != null && card.kind != 'self')
             IconButton(
@@ -74,50 +75,43 @@ class _Card extends StatelessWidget {
   void _go(BuildContext context, Widget screen) => Navigator.of(context)
       .push(MaterialPageRoute<void>(builder: (_) => screen));
 
+  /// Everyone tied to them, as "Nisha · daughter": who, and what they are to
+  /// whoever this page is about.
+  List<(int, String, String)> _ties() {
+    final inside = {for (final m in members) m.id};
+    final shown = {for (final n in graph.nodes) n.id: n.shown};
+    return [
+      for (final e in graph.edges)
+        if (e.a == card.entityId) (e.b, shown[e.b] ?? e.bName, e.bIs)
+        else if (e.b == card.entityId && !inside.contains(e.a))
+          (e.a, shown[e.a] ?? e.aName, e.aIs),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
-    final touch = card.lastTouch;
-    final rhythm = card.rhythm;
-    final status = [
-      if (rhythm != null) rhythm.circle == null ? rhythm.phrase
-          : '${rhythm.phrase} with ${rhythm.circle}',
-      if (touch != null) 'last ${touch.channel} ${touch.ago}'
-      else if (card.touchable) 'no conversation logged yet',
-    ].join(' · ');
     final briefing = card.briefingFacts;
-    final inside = {for (final m in members) m.id};
-    final ties = [
-      for (final e in graph.edges)
-        if (e.a == card.entityId) (e.b, e.bName, e.relationWords, true)
-        else if (e.b == card.entityId && !inside.contains(e.a))
-          (e.a, e.aName, e.relationWords, false),
-    ];
+    final ties = _ties();
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 48),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 48),
       children: [
-        Row(children: [
-          Avatar(card.name, size: 64),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(card.name, style: Txt.title),
-              if (card.kind != 'person') Text(card.kind, style: Txt.small),
-              if (card.also.isNotEmpty) Text('also ${card.also.join(', ')}', style: Txt.small),
-              if (status.isNotEmpty) Text(status, style: Txt.small),
-            ]),
-          ),
-        ]),
+        _Who(card),
         if (card.touchable) ...[
           const SizedBox(height: 14),
-          TouchChips(card.entityId, card.name),
+          TouchTiles(card.entityId, card.name),
         ],
-        const SizedBox(height: 10),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: Pill('See on your map', icon: Icons.hub_rounded,
-              onPressed: () => _go(context, MapScreen(card.entityId, card.name))),
-        ),
+        if (members.isNotEmpty) ...[
+          SectionLabel("Who's in · ${members.length}"),
+          Wrap(spacing: 8, runSpacing: 8, children: [
+            for (final m in members)
+              TieChip(m.name, onTap: () => _go(context, PersonScreen(m.id, m.name))),
+          ]),
+        ],
+        if (briefing.isNotEmpty) ...[
+          const SectionLabel('Before you meet'),
+          RowCard([for (final (i, f) in briefing.indexed) _Brief(i, f)]),
+        ],
         if (card.rhythmic) ...[
           const SectionLabel('Keep in touch'),
           RhythmChips(card.entityId, current: card.everyDays),
@@ -126,45 +120,6 @@ class _Card extends StatelessWidget {
               padding: EdgeInsets.only(top: 6),
               child: Text('A rhythm on a circle reaches everyone in it.', style: Txt.small),
             ),
-        ],
-        if (members.isNotEmpty) ...[
-          SectionLabel("Who's in · ${members.length}"),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final m in members)
-              ActionChip(
-                avatar: Avatar(m.name, size: 24),
-                label: Text(m.name, style: Txt.body),
-                backgroundColor: Palette.chip,
-                side: BorderSide.none,
-                shape: const StadiumBorder(),
-                onPressed: () => _go(context, PersonScreen(m.id, m.name)),
-              ),
-          ]),
-        ],
-        if (briefing.isNotEmpty) ...[
-          const SectionLabel('Before you meet'),
-          Bubble(
-            child: Column(children: [
-              for (final (i, f) in briefing.indexed)
-                InkWell(
-                  onTap: () => WhyScreen.open(context, f.factId),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      CircleAvatar(
-                        radius: 13,
-                        backgroundColor: Palette.coral.wash,
-                        child: Text('${i + 1}',
-                            style: Txt.strong.copyWith(color: Palette.coral.ink, fontSize: 13)),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(child: Text(f.text, style: Txt.body)),
-                      Text('Why?', style: Txt.small.copyWith(color: Palette.purple.ink)),
-                    ]),
-                  ),
-                ),
-            ]),
-          ),
         ],
         if (card.contacts.isNotEmpty || card.gifts.isNotEmpty) ...[
           const SectionLabel('Phone, email & gifts'),
@@ -182,20 +137,90 @@ class _Card extends StatelessWidget {
         if (ties.isNotEmpty) ...[
           const SectionLabel('Connections'),
           Wrap(spacing: 8, runSpacing: 8, children: [
-            for (final (id, name, relation, out) in ties)
-              ActionChip(
-                avatar: Avatar(name, size: 24),
-                label: Text(out ? '$relation $name' : '$name · $relation', style: Txt.body),
-                backgroundColor: Palette.chip,
-                side: BorderSide.none,
-                shape: const StadiumBorder(),
-                onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                    builder: (_) => PersonScreen(id, name))),
-              ),
+            for (final (id, name, relation) in ties)
+              TieChip(name, relation: relation,
+                  onTap: () => _go(context, PersonScreen(id, name))),
           ]),
         ],
+        const SizedBox(height: 14),
+        OutlinedButton.icon(
+          onPressed: () => _go(context, MapScreen(card.entityId, card.name)),
+          icon: const Icon(Icons.hub_outlined, size: 18),
+          label: Text(card.kind == 'self' ? 'See your map' : 'See ${card.name} on your map',
+              style: Txt.row.copyWith(fontSize: 14, color: Palette.purple.ink)),
+          style: OutlinedButton.styleFrom(
+            foregroundColor: Palette.purple.ink,
+            alignment: Alignment.centerLeft,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+            side: const BorderSide(color: Palette.ring, width: 2),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          ),
+        ),
         const SectionLabel('Timeline'),
         _Timeline(card),
+      ],
+    );
+  }
+}
+
+/// The head of the page: who it is, and how you two are doing.
+class _Who extends StatelessWidget {
+  const _Who(this.card);
+
+  final PersonCard card;
+
+  @override
+  Widget build(BuildContext context) {
+    final self = card.kind == 'self';
+    final rhythm = switch (card.rhythm) {
+      Rhythm(circle: final circle?, :final phrase) => '$phrase with $circle',
+      final r => r?.phrase,
+    };
+    final touch = switch (card.lastTouch) {
+      final t? => 'last ${t.channel} ${t.ago}',
+      null => card.touchable ? 'no conversation logged yet' : null,
+    };
+    final status = [?rhythm, ?touch].join(' · ');
+    final about = [if (card.kind != 'person' && !self) card.kind, ?card.hint].join(' · ');
+    return Column(children: [
+      Avatar(card.name, size: 84),
+      const SizedBox(height: 8),
+      Text(self ? 'You' : card.name, textAlign: TextAlign.center,
+          style: Txt.title.copyWith(fontSize: 26)),
+      if (about.isNotEmpty) Text(about, textAlign: TextAlign.center, style: Txt.small),
+      if (card.also.isNotEmpty)
+        Text('also ${card.also.join(', ')}', textAlign: TextAlign.center, style: Txt.small),
+      if (status.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Tag(status[0].toUpperCase() + status.substring(1), Palette.mint),
+        ),
+    ]);
+  }
+}
+
+/// One of the three things worth knowing before you meet.
+class _Brief extends StatelessWidget {
+  const _Brief(this.at, this.fact);
+
+  final int at;
+  final CardFact fact;
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = const [Palette.mint, Palette.yellow, Palette.coral][at % 3];
+    return CardRow(
+      leading: CircleAvatar(
+        radius: 13,
+        backgroundColor: tone.wash,
+        child: Text('${at + 1}', style: Txt.row.copyWith(color: tone.ink, fontSize: 13)),
+      ),
+      title: fact.title,
+      detail: fact.label,
+      onTap: () => WhyScreen.open(context, fact.factId),
+      trailing: [
+        Text('Why?', style: Txt.sub.copyWith(
+            color: Palette.purple.ink, fontWeight: FontWeight.w900)),
       ],
     );
   }
@@ -304,32 +329,24 @@ class _TimelineState extends State<_Timeline> {
     if (_facts.isEmpty) return const Text('Nothing yet.', style: Txt.small);
     final api = Services.of(context).api;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      for (final f in _facts)
-        Padding(
-          padding: const EdgeInsets.only(bottom: 8),
-          child: Bubble(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      RowCard([
+        for (final f in _facts)
+          CardRow(
+            leading: SizedBox(width: 54, child: Text(f.said ?? '', style: Txt.sub)),
+            title: f.title,
+            detail: [
+              if (f.entity != widget.card.name) f.entity,
+              ?f.label,
+            ].join(' · '),
             onTap: () => WhyScreen.open(context, f.factId),
-            child: Row(children: [
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text(f.text, style: Txt.body),
-                  if (f.label != null || f.entity != widget.card.name)
-                    Text([
-                      if (f.entity != widget.card.name) f.entity,
-                      ?f.label,
-                    ].join(' · '), style: Txt.small),
-                ]),
-              ),
-              if (f.isLoop)
-                IconButton(
-                  tooltip: 'Done',
-                  icon: Icon(Icons.check_circle_outline_rounded, color: Palette.mint.ink),
-                  onPressed: () => act(context, () => api.resolveLoop(f.factId), done: '✓ done'),
-                ),
-            ]),
+            trailing: [
+              if (f.isLoop) TickRing(onPressed: () => act(context,
+                  () => api.resolveLoop(f.factId), done: '✓ done'))
+              else const SizedBox.shrink(),
+            ],
           ),
-        ),
+      ]),
+      const SizedBox(height: 12),
       if (_before != null)
         Center(child: Pill(_loading ? 'Loading…' : 'Show older',
             onPressed: _loading ? null : _older)),

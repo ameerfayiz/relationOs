@@ -14,7 +14,8 @@
       "recurrence": null,
       "repeat": null,
       "text": "call the plumber",
-      "time": "05:45",
+      "time": "05:59",
+      "title": "Call the plumber",
       "when": "today"
     },
     {
@@ -30,6 +31,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "today"
     },
     {
@@ -45,6 +47,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "tomorrow"
     },
     {
@@ -60,6 +63,7 @@
       "repeat": "monthly on the 24th",
       "text": "pay rent",
       "time": "09:00",
+      "title": "Pay rent",
       "when": "in 2d"
     },
     {
@@ -75,6 +79,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "in 2d"
     },
     {
@@ -90,6 +95,7 @@
       "repeat": null,
       "text": "knee surgery",
       "time": null,
+      "title": "Knee surgery",
       "when": "in 2d"
     },
     {
@@ -99,12 +105,14 @@
       "entity": "Meera",
       "entity_id": 2,
       "fact_id": 10,
+      "gift": "no gift noted yet",
       "is_loop": false,
       "label": "Thu 24 Dec",
       "recurrence": "yearly",
       "repeat": "yearly on 24 Dec",
       "text": "birthday",
       "time": null,
+      "title": "Birthday",
       "when": "in 2d"
     },
     {
@@ -120,6 +128,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "in 3d"
     },
     {
@@ -135,6 +144,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "in 4d"
     },
     {
@@ -150,6 +160,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "in 5d"
     },
     {
@@ -165,6 +176,7 @@
       "repeat": "daily",
       "text": "take BP meds",
       "time": "23:59",
+      "title": "Take BP meds",
       "when": "in 6d"
     }
   ],
@@ -172,5 +184,42 @@
   "next": "2026-12-29",
   "prev": "2026-12-15",
   "start": "2026-12-22",
+  "strip": [
+    {
+      "date": "2026-12-22",
+      "dow": "Tue",
+      "num": "22"
+    },
+    {
+      "date": "2026-12-23",
+      "dow": "Wed",
+      "num": "23"
+    },
+    {
+      "date": "2026-12-24",
+      "dow": "Thu",
+      "num": "24"
+    },
+    {
+      "date": "2026-12-25",
+      "dow": "Fri",
+      "num": "25"
+    },
+    {
+      "date": "2026-12-26",
+      "dow": "Sat",
+      "num": "26"
+    },
+    {
+      "date": "2026-12-27",
+      "dow": "Sun",
+      "num": "27"
+    },
+    {
+      "date": "2026-12-28",
+      "dow": "Mon",
+      "num": "28"
+    }
+  ],
   "today": "2026-12-22"
 }

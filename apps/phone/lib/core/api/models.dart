@@ -57,6 +57,9 @@ extension type const EntityRow(Json raw) {
         null => null,
       };
 
+  /// What tells them apart ("your friend", "works at Zoho").
+  String? get hint => _strOr(raw, 'hint');
+
   /// Only in the `overdue` view: days past the rhythm.
   int? get overdueDays => _intOr(raw, 'overdue_days');
 }
@@ -302,10 +305,16 @@ extension type const AgendaItem(Json raw) {
   String get when => _str(raw, 'when');
   String? get time => _strOr(raw, 'time');
   String get text => _str(raw, 'text');
+
+  /// [text] as a row's title; a server older than this app sends only the text.
+  String get title => _strOr(raw, 'title') ?? text;
   String get entity => _str(raw, 'entity');
   int get entityId => _int(raw, 'entity_id');
   int get factId => _int(raw, 'fact_id');
   bool get isLoop => _bool(raw, 'is_loop');
+
+  /// On someone's birthday: what you gave them last, or that nothing is noted.
+  String? get gift => _strOr(raw, 'gift');
 
   /// For a loop: done on this day. Null for anything that is not a to-do.
   bool? get done => _boolOr(raw, 'done');
@@ -313,6 +322,14 @@ extension type const AgendaItem(Json raw) {
 
   /// The server's phrasing of the rule ("monthly on the 1st").
   String? get repeat => _strOr(raw, 'repeat');
+}
+
+/// A cell of the calendar strip: the weekday and the number, as the server
+/// names them.
+extension type const StripDay(Json raw) {
+  String get date => _str(raw, 'date');
+  String get dow => _str(raw, 'dow');
+  String get num => _str(raw, 'num');
 }
 
 /// `GET /agenda`: a span of days and the links to its neighbours. The app
@@ -329,6 +346,9 @@ extension type const Agenda(Json raw) {
   String get label => _str(raw, 'label');
   List<AgendaItem> get items => [for (final i in _list(raw, 'items')) AgendaItem(i)];
 
+  /// The span's first week, a cell a day; empty from an older server.
+  List<StripDay> get strip => [for (final d in _list(raw, 'strip')) StripDay(d)];
+
   /// Done applies to a one-shot to-do, or to a routine on the server's
   /// today — the route settles the occurrence nearest today.
   bool canTick(AgendaItem i) =>
@@ -343,9 +363,15 @@ extension type const RoutineDay(Json raw) {
   String? get state => _strOr(raw, 'state');
 }
 
+extension type const RoutineLast(Json raw) {
+  String get label => _str(raw, 'label');
+  bool get done => _bool(raw, 'done');
+}
+
 extension type const Routine(Json raw) {
   int get factId => _int(raw, 'fact_id');
   String get text => _str(raw, 'text');
+  String get title => _strOr(raw, 'title') ?? text;
   String? get time => _strOr(raw, 'time');
   String? get repeat => _strOr(raw, 'repeat');
   List<RoutineDay> get days => [for (final d in _list(raw, 'days')) RoutineDay(d)];
@@ -353,6 +379,12 @@ extension type const Routine(Json raw) {
   int get due => _int(raw, 'due');
   DayRef? get next => switch (_obj(raw, 'next')) {
         final Json n => DayRef(n),
+        null => null,
+      };
+
+  /// The latest time it was due, today or before; null before the first.
+  RoutineLast? get last => switch (_obj(raw, 'last')) {
+        final Json l => RoutineLast(l),
         null => null,
       };
 
@@ -371,6 +403,7 @@ extension type const CardFact(Json raw) {
   int get factId => _int(raw, 'fact_id');
   int get entityId => _int(raw, 'entity_id');
   String get text => _str(raw, 'text');
+  String get title => _strOr(raw, 'title') ?? text;
   String get entity => _str(raw, 'entity');
   String? get category => _strOr(raw, 'category');
   bool get isLoop => _bool(raw, 'is_loop');
@@ -379,6 +412,9 @@ extension type const CardFact(Json raw) {
 
   /// When, as the server names it ("Mon 28 Dec, 09:00", "monthly on the 1st").
   String? get label => _strOr(raw, 'label');
+
+  /// The day you told it ("12 Jul", "Dec 2025").
+  String? get said => _strOr(raw, 'said');
 }
 
 /// `GET /facts?open=true`: every open to-do, newest first.
@@ -438,6 +474,9 @@ extension type const ProfileTie(Json raw) {
   int get entityId => _int(raw, 'entity_id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+
+  /// What they are to you ("your spouse", "where you work").
+  String get hint => _strOr(raw, 'hint') ?? relationWords;
 
   /// `out` = "you (relation) them", `in` = "they (relation) you".
   String get direction => _str(raw, 'direction');
@@ -503,6 +542,9 @@ extension type const PersonCard(Json raw) {
   int get entityId => _int(raw, 'entity_id');
   String get name => _str(raw, 'name');
   String get kind => _str(raw, 'kind');
+
+  /// Who they are in a few words ("works at Zoho"); null for you.
+  String? get hint => _strOr(raw, 'hint');
 
   /// Their other names: a nickname, an old spelling, "my doctor".
   List<String> get also => [for (final n in raw['also']! as List<Object?>) n! as String];
@@ -572,6 +614,10 @@ extension type const GraphEdge(Json raw) {
   String get bName => _str(raw, 'b_name');
   String get relation => _str(raw, 'relation');
   String get relationWords => _words(relation);
+
+  /// What each end is to the other ("parent" / "child").
+  String get aIs => _strOr(raw, 'a_is') ?? relationWords;
+  String get bIs => _strOr(raw, 'b_is') ?? relationWords;
 }
 
 extension type const Graph(Json raw) {

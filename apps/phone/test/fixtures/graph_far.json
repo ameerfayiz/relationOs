@@ -2,9 +2,11 @@
   "edges": [
     {
       "a": 2,
+      "a_is": "works there",
       "a_name": "Meera",
       "attrs": null,
       "b": 3,
+      "b_is": "workplace",
       "b_name": "Zoho",
       "edge_id": 2,
       "relation": "works_at"
@@ -20,7 +22,7 @@
       "name": "Meera"
     },
     {
-      "hint": "Meera works at",
+      "hint": "Meera works there",
       "id": 3,
       "importance": 1.0,
       "kind": "org",

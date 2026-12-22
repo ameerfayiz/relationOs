@@ -24,7 +24,10 @@ abstract final class Palette {
 
   /// Pip's body and the talk button: the user's accent.
   static const accent = Color(0xFFFFB59E);
-  static const accents = [accent, Color(0xFF9FE5C3), Color(0xFFC9B6F2), sun];
+  static const accents = [accent, mintPip, Color(0xFFC9B6F2), sun];
+
+  /// Pip on a mint card; a routine's day that is done.
+  static const mintPip = Color(0xFF9FE5C3);
 
   /// Pip on a yellow card.
   static const sun = Color(0xFFFFE08A);
@@ -34,6 +37,12 @@ abstract final class Palette {
   static const mint = Tone(Color(0xFF1F6146), Color(0xFFDDF5EA));
   static const yellow = Tone(Color(0xFF7A5A00), Color(0xFFFFF3CC));
   static const blue = Tone(Color(0xFF1F4E7A), Color(0xFFDDEEFF));
+
+  /// The one tile in the accent: "Met".
+  static const met = Tone(pipFace, accent);
+
+  /// An empty tick ring.
+  static const tick = Color(0xFFB9A2EC);
 
   /// A quiet chip, or (filled) the one dark button on a coloured card.
   static const plain = Tone(ink, chip);

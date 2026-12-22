@@ -35,6 +35,38 @@ class TouchChips extends StatelessWidget {
       ]);
 }
 
+/// The three on someone's own page, side by side, meeting them first of all.
+class TouchTiles extends StatelessWidget {
+  const TouchTiles(this.entityId, this.name, {super.key});
+
+  final int entityId;
+  final String name;
+
+  static const _ink = {'call': Palette.mint, 'message': Palette.purple};
+
+  @override
+  Widget build(BuildContext context) => Row(children: [
+        for (final (i, MapEntry(key: channel, value: (label, icon)))
+            in TouchChips.channels.entries.indexed) ...[
+          if (i > 0) const SizedBox(width: 8),
+          Expanded(
+            child: Bubble(
+              tone: channel == 'met' ? Palette.met : null,
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              onTap: () => TouchChips.log(context, entityId, name, channel),
+              child: Column(children: [
+                Icon(icon, size: 21, color: (_ink[channel] ?? Palette.met).ink),
+                const SizedBox(height: 4),
+                Text(label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: Txt.row.copyWith(fontSize: 13,
+                        color: (_ink[channel] ?? Palette.met).ink)),
+              ]),
+            ),
+          ),
+        ],
+      ]);
+}
+
 /// The same tap where a row has room for an icon only.
 class TouchButton extends StatelessWidget {
   const TouchButton(this.entityId, this.name, this.channel, {super.key,

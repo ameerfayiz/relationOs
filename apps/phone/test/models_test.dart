@@ -31,19 +31,21 @@ Object? _ref(Reference r) => [
 Object? _graph(Graph g) => [
       g.more,
       for (final n in g.nodes) [n.id, n.name, n.kind, n.isYou, n.shown, n.hint],
-      for (final e in g.edges) [e.a, e.b, e.aName, e.bName, e.relation, e.relationWords],
+      for (final e in g.edges) [e.a, e.b, e.aName, e.bName, e.relation, e.relationWords,
+        e.aIs, e.bIs],
       for (final s in g.path ?? const <GraphStep>[]) [s.id, s.name, s.relation],
     ];
 
 Object? _agenda(Agenda a) => [
       a.start, a.end, a.days, a.today, a.prev, a.next, a.label,
+      for (final d in a.strip) [d.date, d.dow, d.num],
       for (final i in a.items)
         [i.date, i.label, i.when, i.time, i.text, i.entity, i.entityId, i.factId, i.isLoop,
-          i.done, i.recurrence, i.repeat],
+          i.done, i.recurrence, i.repeat, i.title, i.gift],
     ];
 
 Object? _fact(CardFact f) => [f.factId, f.entityId, f.text, f.entity, f.category, f.isLoop,
-      f.eventDate, f.eventTime, f.label];
+      f.eventDate, f.eventTime, f.label, f.title, f.said];
 
 Object? _renamed(RenameResult r) => [
       r.renamed, r.entity.name, r.entity.hint,
@@ -51,7 +53,7 @@ Object? _renamed(RenameResult r) => [
     ];
 
 Object? _card(PersonCard c) => [
-      c.entityId, c.name, c.kind, c.also, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
+      c.entityId, c.name, c.kind, c.hint, c.also, c.touchable, c.rhythmic, c.briefing, c.nextBefore, c.everyDays,
       c.ambiguous, c.briefingFacts.length,
       c.rhythm?.everyDays, c.rhythm?.phrase, c.rhythm?.circle,
       c.lastTouch?.date, c.lastTouch?.channel, c.lastTouch?.ago,
@@ -61,7 +63,7 @@ Object? _card(PersonCard c) => [
       for (final g in c.gifts) [g.direction, g.item, g.occasion],
       if (c.profile case final p?) [
         for (final f in p.about) [f.factId, f.category, f.text],
-        for (final r in p.relationships) [r.relation, r.entityId, r.name, r.kind, r.direction],
+        for (final r in p.relationships) [r.relation, r.entityId, r.name, r.kind, r.direction, r.hint],
         p.pattern.days, p.pattern.people, p.pattern.touches, p.pattern.channels,
         for (final t in p.pattern.top) [t.entityId, t.name, t.days],
         for (final s in p.slipping) [s.entityId, s.name, s.days, s.phrase],
@@ -72,7 +74,7 @@ Object? _card(PersonCard c) => [
 Object? _entities(EntityPage p) => [
       p.total,
       for (final e in p.entities)
-        [e.id, e.name, e.kind, e.facts, e.openLoops, e.overdueDays,
+        [e.id, e.name, e.kind, e.facts, e.openLoops, e.overdueDays, e.hint,
           e.lastTouch?.date, e.lastTouch?.channel, e.lastTouch?.ago],
     ];
 
@@ -150,7 +152,7 @@ final Map<String, Object? Function(Json)> readers = {
   'agenda': (j) => _agenda(Agenda(j)),
   'routines': (j) => [
         for (final r in RoutinePage(j).routines)
-          [r.factId, r.text, r.time, r.repeat, r.done, r.due, r.openToday,
+          [r.factId, r.text, r.title, r.last?.label, r.last?.done, r.time, r.repeat, r.done, r.due, r.openToday,
             r.next?.date, r.next?.label, r.next?.when,
             for (final d in r.days) [d.date, d.label, d.state]],
       ],
