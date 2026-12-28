@@ -160,6 +160,7 @@ void main() {
 
   for (final (why, says) in [
     (const ServerBusy('busy'), 'My thinking cap is busy'),
+    (const LimitReached('used up'), "Today's AI allowance is used up"),
     (const Offline(), "I can't get an answer from your server"),
     (const SignedOut(), 'Sign in again'),
   ]) {

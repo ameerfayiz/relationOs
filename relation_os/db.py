@@ -26,7 +26,7 @@ EMBED_DIM = 256
 FACT_STATUSES = ("active", "resolved", "stale")
 EDGE_STATUSES = ("active", "stale")
 # Gifts and contacts retire like edges (migration 5): believed, or not any more.
-GIFT_STATUSES = CONTACT_STATUSES = ALIAS_STATUSES = EDGE_STATUSES
+GIFT_STATUSES = CONTACT_STATUSES = ALIAS_STATUSES = MEDIA_STATUSES = EDGE_STATUSES
 # Where an entity stands (migration 21): current, put away by the user (in no
 # list, never brought up, still known by name), or forgotten.
 ENTITY_STATUSES = ("active", "archived", "stale")
@@ -939,6 +939,18 @@ def _v21_entity_status(con: sqlite3.Connection) -> None:
                 "WHERE id=NEW.tenant_id AND push_at<>0; END")
 
 
+def _v22_allowance_and_photos(con: sqlite3.Connection) -> None:
+    """`tenant.model_tokens` = what a user's model calls used on `model_day`
+    (`allowance.Allowance`). One pair of columns, not a row a day: only today's
+    is ever read. Account data like tz: a /clear does not hand the day back.
+    `media.status` = the edge vocabulary: a photo taken back is not shown
+    any more, and its row stays."""
+    con.execute("ALTER TABLE tenant ADD COLUMN model_day TEXT")
+    con.execute("ALTER TABLE tenant ADD COLUMN model_tokens INTEGER NOT NULL DEFAULT 0")
+    con.execute("ALTER TABLE media ADD COLUMN status TEXT NOT NULL DEFAULT 'active' "
+                "CHECK(status IN ('active','stale'))")
+
+
 # Append-only. A new schema change is `Migration(N + 1, "what it does", fn)`;
 # a released step is never edited, renumbered or removed.
 MIGRATIONS: tuple[Migration, ...] = (
@@ -968,6 +980,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(19, "same-person questions an import leaves", _v19_same_person),
     Migration(20, "recap: notes and entities by when", _v20_recap_indexes),
     Migration(21, "entities are archived or forgotten", _v21_entity_status),
+    Migration(22, "each user's model use today; photos retire",
+              _v22_allowance_and_photos),
 )
 SCHEMA_VERSION = MIGRATIONS[-1].version
 
@@ -1396,6 +1410,37 @@ def set_push_app(con: sqlite3.Connection, tenant_id: int, on: bool) -> None:
     """Whether an app on the user's phone takes their pushes; commits."""
     con.execute("UPDATE tenant SET push_app=? WHERE id=?", (int(on), tenant_id))
     con.commit()
+
+
+def model_tokens(con: sqlite3.Connection, identity: Identity, day: str) -> int:
+    """Tokens this identity's tenant has used on `day` (0 for one not
+    provisioned yet). Two key reads."""
+    row = con.execute(
+        "SELECT t.model_tokens FROM tenant_identity i JOIN tenant t ON t.id=i.tenant_id "
+        "WHERE i.provider=? AND i.subject=? AND t.model_day=?",
+        (identity.provider, identity.subject, day)).fetchone()
+    return row[0] if row else 0
+
+
+def add_model_tokens(con: sqlite3.Connection, identity: Identity, day: str,
+                     tokens: int) -> None:
+    """Count tokens on the identity's tenant; a new day starts from nothing.
+    An account deleted meanwhile counts nowhere. Commits."""
+    con.execute(
+        "UPDATE tenant SET model_tokens=?+CASE WHEN model_day=? THEN model_tokens "
+        "ELSE 0 END, model_day=? WHERE id=(SELECT tenant_id FROM tenant_identity "
+        "WHERE provider=? AND subject=?)",
+        (tokens, day, day, identity.provider, identity.subject))
+    con.commit()
+
+
+def carry_model_tokens(con: sqlite3.Connection, src: int, dest: int) -> None:
+    """One user behind two tenants used what both used. No commit."""
+    con.execute(
+        "UPDATE tenant SET model_day=s.model_day, model_tokens=s.model_tokens"
+        "+CASE WHEN tenant.model_day=s.model_day THEN tenant.model_tokens ELSE 0 END "
+        "FROM tenant s WHERE s.id=? AND tenant.id=? "
+        "AND s.model_day>=coalesce(tenant.model_day, '')", (src, dest))
 
 
 def tenant_generation(con: sqlite3.Connection, tenant_id: int) -> int | None:

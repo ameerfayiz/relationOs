@@ -17,6 +17,7 @@ import 'package:relationos/core/lock/app_lock.dart';
 import 'package:relationos/core/lock/device_auth.dart';
 import 'package:relationos/core/outbox/outbox.dart';
 import 'package:relationos/core/outbox/send.dart';
+import 'package:relationos/features/people/camera.dart';
 import 'package:relationos/features/talk/composer.dart';
 import 'package:relationos/features/talk/dictation.dart';
 import 'package:relationos/features/you/files.dart';
@@ -81,6 +82,10 @@ class FakeServer {
     'PUT /v1/entities/': fixture('cadence'),
     'POST /v1/references/': fixture('select_reference'),
     'POST /v1/same-person/': fixture('same_person_answer'),
+    'GET /v1/media/file/': http.Response.bytes(onePixel, 200),
+    'GET /v1/media/': fixture('photos'),
+    'POST /v1/media': fixture('photo_added'),
+    'POST /v1/forget-media/': fixture('photo_forgotten'),
   };
 
   /// Makes an answer wait: the future to await before sending it.
@@ -187,6 +192,31 @@ class FakeFiles implements Files {
   Future<void> save(String name, String json) async => saved[name] = json;
 }
 
+/// A real picture, one pixel of it.
+final onePixel = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==');
+
+/// A camera that takes [photo], or whose user backs out; [trouble] = the
+/// phone would not open it.
+class FakeCamera implements Camera {
+  FakeCamera({this.photo, this.trouble});
+  PickedFile? photo;
+  Exception? trouble;
+  final List<String> opened = [];
+
+  Future<PickedFile?> _open(String what) async {
+    opened.add(what);
+    if (trouble case final trouble?) throw trouble;
+    return photo;
+  }
+
+  @override
+  Future<PickedFile?> take() => _open('camera');
+
+  @override
+  Future<PickedFile?> choose() => _open('gallery');
+}
+
 /// The tray and alarm clock of a phone that [allows] (or not) being
 /// notified; what it shows and when it would wake are for the test to read.
 class FakeTray implements PushTray {
@@ -267,7 +297,7 @@ class FakeDeviceAuth implements DeviceAuth {
 
 /// The app's services over a [FakeServer], as `main.dart` wires them.
 Services services(FakeServer server, {required Widget child, Outbox? outbox,
-    Dictation? dictation, Composer? composer, Files? files, Pushes? pushes, AppLock? lock,
+    Dictation? dictation, Composer? composer, Files? files, Camera? camera, Pushes? pushes, AppLock? lock,
     String? telegramBot = 'relationos_bot'}) {
   final client = server.api();
   final api = RelationApi(client);
@@ -285,6 +315,7 @@ Services services(FakeServer server, {required Widget child, Outbox? outbox,
     dictation: dictation ?? FakeDictation(),
     composer: composer ?? Composer(),
     files: files ?? FakeFiles(),
+    camera: camera ?? FakeCamera(),
     pushes: pushes ?? Pushes(api: api, account: account, changes: changes,
         store: MemorySecretStore(), tray: FakeTray(),
         perform: WearRelay(api: api, outbox: box).handle),

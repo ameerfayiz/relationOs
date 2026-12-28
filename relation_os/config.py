@@ -210,6 +210,23 @@ class BackupConfig:
 
 
 @dataclass
+class LimitsConfig:
+    """What one user may take of a server they share. 0 = no limit."""
+    model_tokens_per_day: int = 1_000_000   # allowance.Allowance, each user, UTC day
+    upload_mb: int = 50             # the largest file (photo, recording, import)
+
+    def check(self) -> "LimitsConfig":
+        """These limits, or a ConfigError: a bad number fails the start
+        instead of silently limiting nothing."""
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ConfigError(f"limits.{name} must be a whole number, 0 or "
+                                  f"more, got {value!r}")
+        return self
+
+
+@dataclass
 class Config:
     db_path: str = "relation_os.db"
     media_dir: str = "media"
@@ -223,6 +240,7 @@ class Config:
     chat: ChatConfig = field(default_factory=ChatConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
     backup: BackupConfig = field(default_factory=BackupConfig)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
 
 
 class ConfigError(ValueError):
@@ -233,7 +251,8 @@ class ConfigError(ValueError):
 _SECTIONS = {"llm": LLMConfig, "stt": STTConfig, "embed": EmbedConfig,
              "server": ServerConfig, "telegram": TelegramConfig,
              "briefing": BriefingConfig, "profile": ProfileConfig,
-             "chat": ChatConfig, "auth": AuthConfig, "backup": BackupConfig}
+             "chat": ChatConfig, "auth": AuthConfig, "backup": BackupConfig,
+             "limits": LimitsConfig}
 _DB_KEYS = {"path": "db_path", "media_dir": "media_dir"}   # yaml key -> field
 
 

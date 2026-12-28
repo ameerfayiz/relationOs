@@ -17,8 +17,9 @@ from relation_os import embed as embed_mod
 from relation_os.config import Config, LLMConfig
 from relation_os.extract import (EdgeOut, EntityOut, Extraction, FactOut,
                                  RuleExtractor)
+from relation_os.media import MediaStore
 from relation_os.server import create_app
-from tests.conftest import tenant_headers
+from tests.conftest import JPEG, tenant_headers
 
 
 class LockAwareExtractor:
@@ -237,6 +238,31 @@ def test_facts_person_lookup_embeds_outside_the_lock(tmp_path, monkeypatch):
     c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
     r = c.get("/v1/facts", params={"person": "Arjun"}, headers=h)
     assert r.status_code == 200 and len(r.json()["facts"]) == 1
+
+
+def test_a_photo_for_a_name_embeds_and_is_filed_outside_the_lock(tmp_path, monkeypatch):
+    """Whose photo it is is a lookup by name like any other, both ways; and
+    writing megabytes to disk under the lock would freeze everyone too."""
+    holder: dict = {}
+    monkeypatch.setattr(
+        cfg_mod, "build_embedder",
+        lambda c: LockAwareEmbedder(embed_mod.HashEmbedder(), holder))
+    real = MediaStore.save
+
+    def save(self, tid, data):
+        assert not holder["lock"].locked(), "a photo was written under the DB lock"
+        return real(self, tid, data)
+
+    monkeypatch.setattr(MediaStore, "save", save)
+    app = create_app(Config(db_path=str(tmp_path / "t.db"), media_dir=str(tmp_path / "m")))
+    holder["lock"] = app.state.lock
+    c = TestClient(app)
+    h = tenant_headers()
+    c.post("/v1/notes", json={"text": "person: Arjun; wrk: works at Infosys"}, headers=h)
+    r = c.post("/v1/media", data={"person": "Arjun"}, headers=h,
+               files={"file": ("a.jpg", JPEG)})
+    assert r.status_code == 200, r.text
+    assert len(c.get("/v1/media/Arjun", headers=h).json()["media"]) == 1
 
 
 def test_a_question_embeds_and_ranks_outside_the_lock(tmp_path, monkeypatch):

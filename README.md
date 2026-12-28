@@ -172,6 +172,11 @@ rebuild; uid 0 is refused — the service never runs as root).
   `docker compose exec server relation-os --config /config/config.yaml backup`
   and `docker compose cp server:/data/backups ./backups` (photos: `server:/data/media`).
   Each user can also `/export` their own graph from the bot.
+- **Limits** (`limits` in config.yaml): each user gets
+  `model_tokens_per_day` (1,000,000, about 300 messages) of the language model
+  per UTC day, so nobody can run up your bill; past it their messages answer
+  `429` with when it starts again, and everything that needs no model still
+  works. A file may be `upload_mb` (50) at most. `0` turns either off.
 - **Upgrades:** rebuild the image and `docker compose up -d`; the server
   migrates the schema at startup after a backup to `/data/backups/`.
 
@@ -192,7 +197,7 @@ Installing `relation-os` (no extra) gives a client everything it needs.
 
 - **Versioned API.** Every engine route lives under `/v1` (`POST /v1/notes`,
   `GET /v1/facts`, …); only `GET /health` is unversioned, so probes never
-  move. An incompatible change ships as `/v2` beside it. The schema is at
+  move (it says only that the server and its database answer). An incompatible change ships as `/v2` beside it. The schema is at
   `/openapi.json`, its `info.version` the package version.
 - **Identities, not Telegram ids.** `X-User-Id` is `<provider>:<subject>`:
   the bot sends `telegram:<user id>`, the CLI is `cli:local`, and a web UI

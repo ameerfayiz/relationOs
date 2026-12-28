@@ -579,6 +579,8 @@ _FRIENDLY: list[tuple[str, str]] = [
     ("not a relation_os export",
      "♻️ That .json isn't one of my exports, so I left your graph alone.\n"
      "Send back a file I produced with /export — {rest}"),
+    ("ai allowance", "🪫 {detail}. Nothing was saved."),          # this user's own daily limit
+    ("not a photo", "📷 {detail}."),
     ("unknown timezone", "🕑 {detail}"),
     ("unknown person", "🤷 I don't know anyone called {rest} yet."),
     ("no photos for", "📷 I don't have any photos of {rest}."),
@@ -593,6 +595,7 @@ _FRIENDLY: list[tuple[str, str]] = [
 
 _BY_STATUS = {
     401: "🔒 I don't recognise you — this bot is restricted.",
+    413: "📦 That file is too big for me — nothing was saved.",
     429: "⏳ I'm being rate-limited right now. Give it a moment and try again.",
     501: "⚙️ I need an LLM provider for that — set llm.provider in config.yaml.",
     # The server's model-provider boundary: the request wrote nothing.
@@ -662,6 +665,8 @@ class Bot:
         self._pending_restore: dict[int, tuple[str, str, float]] = {}
         # A chat export waiting for "which Meera?" — (file_id, name, parked_at).
         self._pending_chat: dict[int, tuple[str, str, float]] = {}
+        # A photo waiting for "which Arjun?" — (file_id, caption, parked_at).
+        self._pending_photo: dict[int, tuple[str, str, float]] = {}
         # Same idea for /clear and /deleteaccount: the tap, not the command, is
         # the decision. scope ("graph" | "account", the server's ClearIn.scope),
         # parked_at.
@@ -738,17 +743,35 @@ class Bot:
         note = self._render_note(r)
         return Reply(f"🎙 \"{r['transcript']}\"\n{note.text}", note.buttons)
 
-    def handle_photo(self, file_id: str, caption: str, user_id: int) -> str:
+    def handle_photo(self, file_id: str, caption: str,
+                     user_id: int) -> str | Reply:
         person = _photo_person(caption)
         if not person:
             return "add a caption with the person's name to attach the photo"
+        return self._attach_photo(file_id, caption, user_id, {"person": person})
+
+    def _attach_photo(self, file_id: str, caption: str, user_id: int,
+                      whose: dict) -> str | Reply:
+        """Send a photo on, for `whose` page (`person` or `entity_id`). A name
+        two people carry is asked about like a chat export's partner: the photo
+        is parked until the tap says who it is."""
         img = self._tg_file(file_id)
         r = _http_multipart(f"{self.api}/media",
-                            {"person": person, "tg_file_id": file_id,
-                             "caption": caption},
+                            {**whose, "tg_file_id": file_id, "caption": caption},
                             {"file": ("photo.jpg", img, "image/jpeg")},
                             headers=self.tenant_headers(user_id))
+        amb = r.get("ambiguous")
+        if amb:
+            self._pending_photo[user_id] = (file_id, caption, time.time())
+            return _which(amb, "pa:{}")
         return f"📷 photo attached to {r['person']}"
+
+    def _run_photo(self, user_id: int, entity_id: int) -> str | Reply:
+        pending = self._pending_photo.pop(user_id, None)
+        if pending is None or time.time() - pending[2] > self.RESTORE_TTL:
+            return "✋ that photo isn't waiting any more — send it again."
+        return self._attach_photo(pending[0], pending[1], user_id,
+                                  {"entity_id": str(entity_id)})
 
     CONTACT_EXTS = (".csv", ".vcf", ".vcard")
     GRAPH_EXTS = (".json",)
@@ -973,7 +996,8 @@ class Bot:
                 f"(replaced what was here: {old['entity']} entities, "
                 f"{old['fact']} facts)")
 
-    def photo_of(self, chat_id: int, person: str, user_id: int) -> str | None:
+    def photo_of(self, chat_id: int, person: str,
+                 user_id: int) -> str | Reply | None:
         try:
             r = _http("GET", f"{self.api}/media/"
                       + urllib.parse.quote(person.strip()),
@@ -983,8 +1007,18 @@ class Bot:
             # actually broke — a blanket "no photos" would be a lie when the real
             # problem is a 500 or an unreadable media directory.
             return _http_error_text(e)
+        if r.get("ambiguous"):
+            return _which(r["ambiguous"], "ps:{}")
         self.send_photo(chat_id, r["media"][0], user_id)
         return None
+
+    def _photo_by_id(self, chat_id: int, entity_id: int, user_id: int) -> str:
+        card = _http("GET", f"{self.api}/facts?entity_id={entity_id}&limit=1",
+                     headers=self.tenant_headers(user_id))
+        if not card["photos"]:
+            return friendly_error(404, f"no photos for: {card['name']}")
+        self.send_photo(chat_id, card["photos"][0], user_id)
+        return f"📷 {card['name']}"
 
     # ---- command handlers ----
     def answer(self, question: str, user_id: int) -> str:
@@ -1881,6 +1915,10 @@ class Bot:
                 return "⏰ ok — no nudge about them for a week"
             if parts[0] == "w":                    # which person a chat export is with
                 return self._run_chat(uid, int(parts[1]))
+            if parts[0] == "pa":                   # whose page a sent photo goes on
+                return self._run_photo(uid, int(parts[1]))
+            if parts[0] == "ps":                   # whose photo to show
+                return self._photo_by_id(cq["message"]["chat"]["id"], int(parts[1]), uid)
             if parts[0] == "gi":                   # confirmed: replace the graph
                 return self._run_restore(uid)
             if parts[0] == "gx":

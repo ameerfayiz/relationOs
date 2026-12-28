@@ -29,16 +29,23 @@ final class Offline extends ApiException {
   bool get transient => true;
 }
 
-/// The server, or the language model behind it, is busy (503/504/429).
+/// The server, or the language model behind it, is busy (503/504).
 /// Nothing was written (the server answers before any write). [retryAfter] is
 /// the server's own wait, when it named one.
-final class ServerBusy extends ApiException {
+class ServerBusy extends ApiException {
   const ServerBusy(super.message, {this.retryAfter});
 
   final Duration? retryAfter;
 
   @override
   bool get transient => true;
+}
+
+/// You used up what the server gives you for today (429): its message says
+/// when that starts again, and so does [retryAfter]. As with a busy server
+/// nothing was written, and the same request will do later.
+final class LimitReached extends ServerBusy {
+  const LimitReached(super.message, {super.retryAfter});
 }
 
 /// The data changed under the request (409): an erase landed while it was in

@@ -87,3 +87,11 @@ backup:
   every_hours: 24         # 0 = no scheduled copies
   keep: 7                 # the newest N stay; older scheduled ones are deleted
   dir: ""                 # "" = backups/ beside the database
+
+limits:
+  # What one user may take of the server; 0 = no limit.
+  model_tokens_per_day: 1000000   # each user, per UTC day: about 300 messages.
+                          # Times your provider's price = the most one user can
+                          # cost you in a day. A restore re-embeds every fact, so
+                          # a very large one may need more (or 0 while it runs)
+  upload_mb: 50           # the largest file: photo, recording, import, restore

@@ -24,6 +24,7 @@ from relation_os import config as cfg_mod
 from relation_os import db
 from relation_os.config import BriefingConfig, Config, ServerConfig
 from relation_os.server import create_app
+from tests.conftest import JPEG
 
 FIXTURES = (pathlib.Path(__file__).resolve().parent.parent
             / "apps" / "phone" / "test" / "fixtures")
@@ -49,7 +50,8 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
     cfg_mod.build_llm = lambda cfg: _Phrasing()
     try:
         c = TestClient(create_app(Config(
-            db_path=str(tmp / "contract.db"), server=ServerConfig(),
+            db_path=str(tmp / "contract.db"), media_dir=str(tmp / "media"),
+            server=ServerConfig(),
             briefing=BriefingConfig(hour=0, quiet_start=0, quiet_end=0))),
             raise_server_exceptions=True)
     finally:
@@ -107,6 +109,13 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
                  if e["canonical_name"] == "Arjun Rao")
     meera = next(e["id"] for e in people["entities"]
                  if e["canonical_name"] == "Meera")
+    r = c.post("/v1/media", data={"entity_id": arjun, "caption": "at the gym"},
+               files={"file": ("a.jpg", JPEG)}, headers=h)
+    assert r.status_code == 200, r.text
+    out["photo_added"] = r.json()
+    out["photos"] = call("GET", "/media/Arjun Rao")
+    out["message_photo"] = call("POST", "/message",
+                                {"text": "show me a photo of Arjun Rao"}, keyed=True)
     call("PUT", f"/entities/{meera}/cadence", {"every_days": 30})
     out["due_briefings"] = call("GET", "/due-briefings")
     out["entities"] = call("GET", "/entities", view="name", limit=50)
@@ -174,6 +183,8 @@ def _scenario(tmp: pathlib.Path) -> dict[str, object]:
         "POST", f"/same-person/{out['same_person']['questions'][0]['id']}", {"same": True})
     out["recap"] = call("GET", "/recap")
     zoho = next(n["id"] for n in out["graph_me"]["nodes"] if n["name"] == "Zoho")
+    out["photo_forgotten"] = call(
+        "POST", f"/forget-media/{out['photo_added']['media_id']}")
     out["archive"] = call("PUT", f"/entities/{zoho}/archived", {"archived": True})
     out["entities_archived"] = call("GET", "/entities", view="archived")
     out["forget_entity"] = call("POST", f"/forget-entity/{zoho}", keyed=True)
@@ -274,6 +285,9 @@ def test_the_scenario_reaches_every_state_the_app_renders(tmp_path):
     assert (live["card_org"]["touchable"], live["card_org"]["rhythmic"]) == (False, False)
     assert (live["card"]["touchable"], live["card"]["rhythmic"]) == (True, True)
     assert live["card"]["contacts"] and live["card"]["gifts"]
+    assert [p["caption"] for p in live["card"]["photos"]] == ["at the gym"]
+    assert live["photos"]["media"] == live["card"]["photos"]
+    assert live["message_photo"] == {"intent": "photo", "person": "Arjun Rao"}
     assert live["agenda"]["items"] and live["routines"]["routines"]
     assert live["notes_search"]["notes"]
     assert [n["name"] for n in live["message_correction"]["retired_names"]] == ["Meeru"]

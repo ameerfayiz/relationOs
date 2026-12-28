@@ -133,6 +133,10 @@ final Map<String, Object? Function(Json)> readers = {
   'card_me': (j) => _card(PersonCard(j)),
   'rename': (j) => _renamed(RenameResult(j)),
   'rename_taken': (j) => _renamed(RenameResult(j)),
+  'photos': (j) => _photos(PhotoPage(j)),
+  'photo_added': (j) => (j['media_id']! as int, j['entity_id']! as int),
+  'photo_forgotten': (j) => j['forgotten']! as int,
+  'message_photo': (j) => [MessageResult(j).isPhoto, MessageResult(j).person!],
   'graph': (j) => _graph(Graph(j)),
   'graph_me': (j) => _graph(Graph(j)),
   'graph_far': (j) => _graph(Graph(j)),
@@ -179,6 +183,11 @@ final Map<String, Object? Function(Json)> readers = {
       ],
   'auth_link': (j) => [LinkCode(j).code, LinkCode(j).match, LinkCode(j).expiresIn],
 };
+
+Object _photos(PhotoPage p) => [
+      p.person, p.entityId, p.candidates.length,
+      for (final x in p.photos) (x.id, x.caption, x.said),
+    ];
 
 void main() {
   test('every fixture has a reader, and every reader a fixture', () {

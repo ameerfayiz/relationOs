@@ -118,7 +118,7 @@ void main() {
       data: const MediaQueryData(disableAnimations: true),
       child: Services(api: api, account: account, outbox: outbox, changes: changes,
           dictation: FakeDictation(),
-          composer: Composer(), files: FakeFiles(),
+          composer: Composer(), files: FakeFiles(), camera: FakeCamera(),
           pushes: Pushes(api: api, account: account, changes: changes,
               store: MemorySecretStore(), tray: FakeTray(),
               perform: WearRelay(api: api, outbox: outbox).handle),

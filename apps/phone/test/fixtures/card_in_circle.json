@@ -20,12 +20,12 @@
       "category": "fam",
       "entity": "Meera",
       "entity_id": 2,
-      "event_date": "1990-12-24",
+      "event_date": "1990-12-30",
       "event_time": null,
       "fact_id": 10,
       "is_loop": false,
-      "label": "yearly on 24 Dec",
-      "said": "22 Dec",
+      "label": "yearly on 30 Dec",
+      "said": "28 Dec",
       "text": "birthday",
       "title": "Birthday"
     },
@@ -33,12 +33,12 @@
       "category": "evt",
       "entity": "Meera",
       "entity_id": 2,
-      "event_date": "2026-10-23",
+      "event_date": "2026-10-29",
       "event_time": null,
       "fact_id": 4,
       "is_loop": false,
-      "label": "Fri 23 Oct",
-      "said": "22 Dec",
+      "label": "Thu 29 Oct",
+      "said": "28 Dec",
       "text": "called",
       "title": "Called"
     }
@@ -50,10 +50,11 @@
   "last_touch": {
     "ago": "9w ago",
     "channel": "call",
-    "date": "2026-10-23"
+    "date": "2026-10-29"
   },
   "name": "Meera",
   "next_before": null,
+  "photos": [],
   "rhythm": {
     "circle": null,
     "every_days": 30,

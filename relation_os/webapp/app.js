@@ -33,15 +33,17 @@ function newKey() {        // one key per user action: a retry repeats it
 
 async function api(method, path, body, key) {
   const headers = { ...AUTH };
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const form = body instanceof FormData;         // a file: the browser names its type
+  if (body !== undefined && !form) headers["Content-Type"] = "application/json";
   if (key) headers["Idempotency-Key"] = key;
   const r = await fetch(API + path, {
-    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    method, headers, body: body === undefined || form ? body : JSON.stringify(body),
   });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     const d = data.detail;
-    throw new Error(typeof d === "string" ? d : `request failed (${r.status})`);
+    throw new Error(typeof d === "string" ? d
+      : r.status === 413 ? "that file is too big" : `request failed (${r.status})`);
   }
   return data;
 }
@@ -336,6 +338,80 @@ function personRows(rows) {
         e.open_loops ? ` · ${e.open_loops} open` : ""))));
 }
 
+// ---- Photos: fetched with the credential and shown from memory, which is given
+// back as soon as the picture is drawn.
+const PHOTOS_SHOWN = 12, PHOTO_SIDE = 1600;
+function picture(photo, props) {
+  const img = h("img", { alt: photo.caption || "photo", ...props });
+  const gone = () => img.replaceWith(h("span", { class: "small muted" }, "(photo not here any more)"));
+  fetch(photo.url, { headers: AUTH }).then((r) => r.ok ? r.blob() : Promise.reject(r.status))
+    .then((b) => {
+      const url = URL.createObjectURL(b);
+      img.onload = () => URL.revokeObjectURL(url);
+      img.onerror = () => { URL.revokeObjectURL(url); gone(); };
+      img.src = url;
+    }).catch(gone);
+  return img;
+}
+// The picture as big as it is useful here; what the browser cannot read is
+// sent as it is, for the server to judge.
+async function smaller(file) {
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+    const k = Math.min(1, PHOTO_SIDE / Math.max(bmp.width, bmp.height));
+    const c = h("canvas", { width: Math.round(bmp.width * k), height: Math.round(bmp.height * k) });
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close();
+    return await new Promise((done) => c.toBlob((b) => done(b || file), "image/jpeg", 0.85));
+  } catch (e) { return file; }
+}
+// Someone's photos: tap one to see it whole and to take it back; add another.
+function photoStrip(card, reload) {
+  const strip = h("div", { class: "photos" }), big = h("div");
+  const add = (list) => strip.append(...list.map((p) => picture(p, { class: "tap",
+    onclick: () => big.replaceChildren(h("div", { class: "card" },
+      picture(p, { class: "whole", onclick: () => big.replaceChildren() }),
+      h("div", { class: "small muted" }, [p.caption, p.said].filter(Boolean).join(" · ")),
+      h("button", { class: "chip", onclick: guard(async () => {
+        if (!confirm("Remove this photo?")) return;
+        await api("POST", `/forget-media/${p.media_id}`); toast("🗑 removed"); reload();
+      }) }, "🗑 remove"))) })));
+  add(card.photos.slice(0, PHOTOS_SHOWN));
+  let at = PHOTOS_SHOWN;
+  const more = h("button", { class: "chip", hidden: card.photos.length <= at, onclick: () => {
+    add(card.photos.slice(at, at += PHOTOS_SHOWN)); more.hidden = card.photos.length <= at;
+  } }, "more…");
+  const input = h("input", { type: "file", accept: "image/*", hidden: true,
+    onchange: guard(async () => {
+      const file = input.files[0];
+      input.value = "";
+      if (!file) return;
+      pick.disabled = true;
+      try {
+        const form = new FormData();
+        form.append("entity_id", card.entity_id);
+        form.append("file", await smaller(file), "photo.jpg");
+        await api("POST", "/media", form);
+        toast("📷 saved"); reload();
+      } finally { pick.disabled = false; }
+    }) });
+  const pick = h("button", { class: "chip", onclick: () => input.click() }, "📷 add a photo");
+  return [strip, big, h("div", { class: "bar" }, more, pick, input)];
+}
+// "Show me a picture of Arjun": the answer to a typed ask.
+function photosOf(name) {
+  const box = h("div");
+  api("GET", `/media/${encodeURIComponent(name)}`).then((r) => {
+    if (r.ambiguous) return box.replaceChildren(
+      h("div", { class: "lead" }, `Which ${r.ambiguous.reference} did you mean?`),
+      h("div", { class: "chips" }, r.ambiguous.candidates.map((c) =>
+        h("button", { onclick: () => go("person", c.id) }, c.name + (c.hint ? ` — ${c.hint}` : "")))));
+    box.replaceChildren(h("div", { class: "photos" }, r.media.slice(0, PHOTOS_SHOWN)
+      .map((p) => picture(p, { class: "tap", onclick: () => go("person", r.entity_id) }))));
+  }).catch((e) => box.replaceChildren(h("p", { class: "muted" }, "📷 " + e.message)));
+  return box;
+}
+
 // ---- Person: the card (/facts?entity_id) + the 1-hop graph (/graph).
 async function person(id) {
   const [card, graph] = await Promise.all([
@@ -371,6 +447,7 @@ async function person(id) {
   if (card.archived) nodes.push(h("div", { class: "small muted" },
     "archived — out of your lists, no reminders"));
   if (card.kind !== "self") nodes.push(...shelfChips(card));
+  nodes.push(...photoStrip(card, reload));
   if (card.also.length) nodes.push(h("div", { class: "small muted" }, "also: " + card.also.join(", ")));
   if (card.rhythmic) nodes.push(h("div", { class: "small muted" },
     card.touchable ? `${touchLine(card.last_touch)} · ${rhythm}` : rhythm));
@@ -407,7 +484,8 @@ async function person(id) {
 const CATEGORY = { wrk: "Work", int: "Interests", fam: "Family", hea: "Health", pre: "Preferences", evt: "Events" };
 async function you() {
   const card = await api("GET", "/facts?person=me&limit=20");
-  const p = card.profile, nodes = [h("h2", null, "You")];
+  const p = card.profile, nodes = [h("h2", null, "You"),
+    ...photoStrip(card, () => go("you", undefined, false))];
   if (card.summary) nodes.push(h("div", { class: "card" },
     card.summary.sentences.map((s) => h("div", { class: "hl" }, s.text))));
   const byCat = {};
@@ -513,7 +591,7 @@ function result(r) {
     return out;
   }
   if (r.intent === "correction") return correction(r);
-  if (r.intent === "photo") return [h("p", null, "Send photos in the chat.")];
+  if (r.intent === "photo") return [photosOf(r.person)];
   return [h("p", null, r.reply || "👋")];
 }
 

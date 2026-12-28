@@ -17,9 +17,9 @@ from typing import NamedTuple
 
 from . import embed, er
 from .db import (ALIAS_STATUSES, CONTACT_STATUSES, EDGE_STATUSES, ENTITY_STATUSES,
-                 FACT_STATUSES, GIFT_STATUSES,
+                 FACT_STATUSES, GIFT_STATUSES, MEDIA_STATUSES,
                  SAME_PERSON_REASONS, SAME_PERSON_STATUSES,
-                 delete_tenant, move_identities, now, set_push_at,
+                 carry_model_tokens, delete_tenant, move_identities, now, set_push_at,
                  tenant_generation, tenant_self_id,
                  tenant_tz)
 from .extract import (CATEGORIES, CHANNELS, DEFINITE_ROLES, FUNCTIONAL_RELATIONS,
@@ -560,6 +560,13 @@ class ClientRequest:
             h.update(len(raw).to_bytes(8, "big"))
             h.update(raw)
         return cls(check_client_key(key), h.hexdigest())
+
+
+def _names_someone(name: str) -> bool:
+    """A typed `name` can be what somebody or something is called: not blank,
+    not "me", not "she", not "Arjun's wife"."""
+    return bool(er.tokens(name)) and not (
+        is_self_mention(name) or is_pronoun_mention(name) or is_role_phrase(name))
 
 
 class Engine:
@@ -3575,8 +3582,7 @@ class Engine:
         LookupError: unknown, another tenant's, or the note-taker (always "me").
         ValueError: not a name."""
         name = " ".join(name.split())
-        if (not er.tokens(name) or is_self_mention(name) or is_pronoun_mention(name)
-                or is_role_phrase(name)):
+        if not _names_someone(name):
             raise ValueError(f"{name!r} is not a name")
         row = self._others(entity_id)
         old = row["canonical_name"]
@@ -3633,36 +3639,57 @@ class Engine:
         return {"added": True, "entity_id": ids[0], "alias": alias,
                 "entity": self.describe_entity(ids[0])}
 
-    def attach_media(self, person_mention: str, local_path: str,
-                     tg_file_id: str | None = None,
-                     caption: str | None = None) -> tuple[int, int]:
-        """Attach a photo to a person (resolve mention, create if new).
-        Returns (media_id, entity_id)."""
-        # Media follows the same reserved-SELF invariant as facts and edges:
-        # "me"/"my"/"myself"/"user" must never create a second user entity.
-        pid = (self.self_id if is_self_mention(person_mention)
-               else self._resolve_or_create(person_mention,
-                                            caption or person_mention))
-        mid = self.con.execute(
-            "INSERT INTO media(tenant_id, entity_id, local_path, tg_file_id, caption, created_at)"
-            " VALUES(?,?,?,?,?,?)",
-            (self.tenant_id, pid, local_path, tg_file_id, caption, now())).lastrowid
-        self.con.commit()
-        return mid, pid
+    def new_person(self, name: str) -> int:
+        """Somebody met only by a name somebody typed (a photo's caption), for
+        a caller whose lookup found nobody. ValueError: not a name. No commit."""
+        name = " ".join(name.split())
+        if not _names_someone(name):
+            raise ValueError(f"unknown person: {name}")
+        return er.create_entity(self.con, name, "person", self.tenant_id)
 
-    def get_media(self, person: str) -> list[sqlite3.Row]:
-        if is_self_mention(person):
-            pid = self.self_id
-        else:
-            r = er.resolve(self.con, person, person, tenant_id=self.tenant_id,
-                           embedder=self.embedder)
-            if r.entity_id is None:
-                return []
-            pid = r.entity_id
+    def attach_photo(self, entity_id: int, local_path: str,
+                     tg_file_id: str | None = None,
+                     caption: str | None = None) -> int:
+        """A photo of someone or something — the note-taker too — and its id.
+        Whose it is was settled by the caller: by id, or by a lookup that asks
+        when a name is two people's (invariant 3). A photo says as much as a
+        note does: whoever was put away is back. LookupError: unknown or
+        another tenant's."""
+        if self.entity(entity_id) is None:
+            raise LookupError(f"unknown person: #{entity_id}")
+        photo_id = self.con.execute(
+            "INSERT INTO media(tenant_id, entity_id, local_path, tg_file_id, caption, "
+            "created_at) VALUES(?,?,?,?,?,?)",
+            (self.tenant_id, entity_id, local_path, tg_file_id, caption, now())).lastrowid
+        self._bring_back([entity_id])
+        self.con.commit()
+        return photo_id
+
+    def photos(self, entity_id: int) -> list[sqlite3.Row]:
+        """Someone's photos, newest first: one seek on media_entity."""
         return self.con.execute(
-            "SELECT m.*, p.canonical_name FROM media m JOIN entity p ON p.id=m.entity_id "
-            "WHERE m.tenant_id=? AND m.entity_id=? ORDER BY m.created_at DESC",
-            (self.tenant_id, pid)).fetchall()
+            "SELECT id, tg_file_id, caption, created_at FROM media WHERE tenant_id=? "
+            "AND entity_id=? AND status='active' ORDER BY created_at DESC, id DESC",
+            (self.tenant_id, entity_id)).fetchall()
+
+    def photo_path(self, photo_id: int) -> str | None:
+        """Where a photo's file was put, while it may be seen: not one taken
+        back, nor one of somebody forgotten. A path is data; `MediaStore.resolve`
+        decides whether it is served."""
+        row = self.con.execute(
+            "SELECT m.local_path FROM media m JOIN entity p ON p.id=m.entity_id "
+            "WHERE m.id=? AND m.tenant_id=? AND m.status='active' AND p.status<>'stale'",
+            (photo_id, self.tenant_id)).fetchone()
+        return None if row is None else row["local_path"]
+
+    def retire_photo(self, photo_id: int) -> bool:
+        """Take a photo back: it is shown nowhere any more. A status flip like
+        every other row's (invariant 1). False: no such photo here."""
+        done = self.con.execute(
+            "UPDATE media SET status='stale' WHERE id=? AND tenant_id=? "
+            "AND status='active'", (photo_id, self.tenant_id)).rowcount
+        self.con.commit()
+        return bool(done)
 
     def search_notes(self, query: str, limit: int = NOTE_TOP_K,
                      current: bool = False) -> list[sqlite3.Row]:
@@ -5069,7 +5096,8 @@ class Engine:
         """A person page beyond the fact list: who it is and what else they are
         called, the rhythm in force
         (their own or a circle's), the top-3 briefing (fact ids — the facts are
-        on the page), live contact details and the gift log. Index reads only.
+        on the page), live contact details, the gift log and the photos (rows).
+        Index reads only.
         LookupError for an entity this tenant does not hold."""
         row = self.entity(entity_id)
         if row is None:
@@ -5100,6 +5128,7 @@ class Engine:
                 "SELECT item, direction, occasion, event_date FROM gift "
                 "WHERE tenant_id=? AND entity_id=? AND status='active' "
                 "ORDER BY id DESC", (self.tenant_id, entity_id))],
+            "photos": self.photos(entity_id),
             **({"profile": self.profile()} if entity_id == self.self_id else {})}
 
     def small_talk_state(self, today: _dt.date | None = None) -> dict:
@@ -5348,7 +5377,7 @@ class Engine:
                 "ORDER BY id"),
             "media": self._dump(
                 "SELECT id, entity_id, kind, local_path, tg_file_id, caption, "
-                "created_at FROM media WHERE tenant_id=? ORDER BY id"),
+                "status, created_at FROM media WHERE tenant_id=? ORDER BY id"),
             # The one ledger row that is history, not dedup state: the user
             # ticked this occurrence of a routine off (Engine.routines).
             "done": self._dump(
@@ -5455,7 +5484,8 @@ class Engine:
         """Hand every identity of this (empty) tenant to `holder` and erase
         this one — `delete_account` with the identities kept, through the one
         wholesale-rewrite path. A timezone the holder never set is carried, and
-        so is a phone that takes the pushes (`push_app`)."""
+        so are a phone that takes the pushes (`push_app`) and what today's model
+        calls used: two sign-ins are not two allowances."""
         con, tid = self.con, self.tenant_id
 
         def then():
@@ -5463,6 +5493,7 @@ class Engine:
                         "tenant WHERE id=?)), push_app=max(push_app, (SELECT "
                         "push_app FROM tenant WHERE id=?)) WHERE id=?",
                         (tid, tid, holder.tenant_id))
+            carry_model_tokens(con, tid, holder.tenant_id)
             move_identities(con, tid, holder.tenant_id)
             delete_tenant(con, tid)
         self._rewrite_tenant(then)
@@ -5796,10 +5827,11 @@ class Engine:
             # the dump, so a restored row may point at a file this store lacks.
             con.execute(
                 "INSERT INTO media(tenant_id, entity_id, kind, local_path,"
-                " tg_file_id, caption, created_at) VALUES(?,?,?,?,?,?,?)",
+                " tg_file_id, caption, status, created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (self.tenant_id, _ref(entities, m.get("entity_id"), "entity"),
                  m.get("kind") or "photo", str(m.get("local_path") or ""),
-                 m.get("tg_file_id"), m.get("caption"), _stamp(m)))
+                 m.get("tg_file_id"), m.get("caption"),
+                 _choice(m, "status", MEDIA_STATUSES, "media", "active"), _stamp(m)))
 
         # A forgotten entity holds nothing believed, whatever the dump says.
         for r in con.execute("SELECT id FROM entity WHERE tenant_id=? "

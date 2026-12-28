@@ -21,14 +21,22 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import secrets
 
 log = logging.getLogger(__name__)
 
-# An upload's name is client input: keep a plain extension, nothing else.
-_EXT = re.compile(r"\.[A-Za-z0-9]{1,8}")
-DEFAULT_EXT = ".jpg"
+# The pictures every client can show, told by their first bytes. An upload's
+# name and declared type are the client's word: a page saved as "face.jpg" is
+# not a photo, whatever it is called.
+_KINDS = ((b"\xff\xd8\xff", ".jpg"), (b"\x89PNG\r\n\x1a\n", ".png"),
+          (b"GIF87a", ".gif"), (b"GIF89a", ".gif"))
+
+
+def image_ext(data: bytes) -> str | None:
+    """The file extension of a picture, by its content; None = not one."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return next((ext for magic, ext in _KINDS if data.startswith(magic)), None)
 
 
 class MediaStore:
@@ -40,14 +48,27 @@ class MediaStore:
     def tenant_dir(self, tenant_id: int) -> str:
         return os.path.join(self.root, str(int(tenant_id)))
 
-    def new_path(self, tenant_id: int, filename: str | None) -> str:
-        """A fresh, unguessable path in the tenant's directory for an upload."""
+    def save(self, tenant_id: int, data: bytes) -> str:
+        """Store a photo under a fresh, unguessable name in the tenant's
+        directory; ValueError when it is not a picture. Its row comes after: a
+        crash in between leaves a file for the next sweep."""
+        ext = image_ext(data)
+        if ext is None:
+            raise ValueError("that file is not a photo I can keep — send a "
+                             "JPEG, PNG, WebP or GIF")
         d = self.tenant_dir(tenant_id)
         os.makedirs(d, mode=0o700, exist_ok=True)
-        ext = os.path.splitext(filename or "")[1]
-        if not _EXT.fullmatch(ext):
-            ext = DEFAULT_EXT
-        return os.path.join(d, secrets.token_hex(16) + ext.lower())
+        path = os.path.join(d, secrets.token_hex(16) + ext)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def discard(self, path: str) -> None:
+        """Delete a file `save` just made whose row was never written."""
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            log.warning("could not delete %s: %s", path, exc)
 
     def resolve(self, tenant_id: int, local_path: str | None) -> str | None:
         """The file a tenant's media row may serve, or None: only a regular

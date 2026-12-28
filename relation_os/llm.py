@@ -6,16 +6,19 @@ config.yaml only. Also owns the shared HTTP POST used by stt.py.
 from __future__ import annotations
 
 import base64
+import contextvars
 import http.client
 import io
 import json
 import logging
+import math
 import re
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Protocol
 
 DEFAULT_MODEL = {
     "anthropic": "claude-haiku-4-5-20251001",
@@ -78,6 +81,41 @@ class ProviderHTTPError(ProviderError):
         self.url, self.code, self.body = url, code, body
         self.transient = code in RETRY_CODES
         super().__init__(f"HTTP {code} from {url}: {body[:500]}", retry_after)
+
+
+class Meter(Protocol):
+    """Who a model call is made for, as far as its cost goes."""
+
+    def admit(self) -> None:
+        """Raise the ProviderError this call ends in instead of being made."""
+
+    def spend(self, tokens: int) -> None:
+        """The call was answered and used this much."""
+
+
+# Whose calls the ones made from here on are; None (the CLI, a startup
+# re-embed) = nobody's in particular. A context variable, not a parameter: the
+# extractor, embedder and classifiers are one object for every user, and what
+# they are for says nothing about who pays. Work handed to another thread takes
+# its context along (server `_Ahead`).
+metered: contextvars.ContextVar[Meter | None] = contextvars.ContextVar(
+    "metered", default=None)
+
+# Speech has no tokens in its answer, only seconds; this many a second is what
+# a model that does count audio in tokens (Gemini) makes of it.
+AUDIO_TOKENS_PER_S = 32
+
+
+def tokens_of(data: dict, sent: int) -> int:
+    """What a call used, by the provider's own count: `usage` in the OpenAI or
+    the Anthropic spelling, or an audio answer's `duration`. An answer that says
+    neither (an embedding) is counted by the `sent` bytes, four to a token."""
+    usage = data.get("usage") or {}
+    total = usage.get("total_tokens") or (
+        (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0))
+    if not total and data.get("duration"):
+        total = math.ceil(float(data["duration"]) * AUDIO_TOKENS_PER_S)
+    return int(total) or max(1, sent // 4)
 
 
 RETRY_CODES = {429, 500, 502, 503, 529}     # transient: rate limits, overload
@@ -229,7 +267,13 @@ def post(url: str, body: bytes, headers: dict) -> dict:
     One log line per call says how long it took and what it waited out (never
     its content): a slow reply is a slow provider or a rate limit, and the
     operator can only tell which from here.
+
+    A call made for someone (`metered`) is made only while they have some of
+    their allowance left, and is counted once it is answered.
     """
+    meter = metered.get()
+    if meter is not None:
+        meter.admit()
     req = urllib.request.Request(
         url, data=body, headers={"User-Agent": USER_AGENT, **headers})
     what = "/".join(urllib.parse.urlsplit(url).path.split("/")[-2:])
@@ -245,6 +289,8 @@ def post(url: str, body: bytes, headers: dict) -> dict:
         try:
             data = json.loads(_send(req, CALL_TIMEOUT_S))
             log(logging.INFO, "answered")
+            if meter is not None:
+                meter.spend(tokens_of(data, len(body)))
             return data
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors="replace")
