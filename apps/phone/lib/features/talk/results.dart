@@ -5,9 +5,10 @@ import '../../core/api/models.dart';
 import '../../ui/pip.dart';
 import '../../ui/theme.dart';
 import '../../ui/widgets.dart';
+import '../people/photos.dart';
 
 /// What Pip answers to one message, by the intent the SERVER decided
-/// (invariant 9): a receipt, a "which X?", an answer, a fix, a greeting.
+/// (invariant 9): a receipt, a "which X?", an answer, a fix, photos, a greeting.
 class MessageResultView extends StatelessWidget {
   const MessageResultView(this.result, {super.key, this.onFix});
 
@@ -25,6 +26,7 @@ class MessageResultView extends StatelessWidget {
     if (r.isChitchat) return PipSays(r.reply ?? 'Hi!', mood: Mood.happy);
     if (r.isCorrection) return CorrectionView(r.correction);
     if (r.isNote) return NoteResultView(r.note, onFix: onFix);
+    if (r.isPhoto) return PhotosOf(r.person ?? '');
     return const PipSays('Got it.');
   }
 }

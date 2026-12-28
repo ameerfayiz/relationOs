@@ -10,6 +10,7 @@ import '../../ui/widgets.dart';
 import '../chat/search_screen.dart';
 import '../people/manage.dart';
 import '../people/person_screen.dart';
+import '../people/photos.dart';
 import '../people/why_screen.dart';
 import 'recap_screen.dart';
 import 'settings_screen.dart';
@@ -97,6 +98,7 @@ class _You extends StatelessWidget {
             )),
           ],
         ]),
+        PhotoStrip(me),
         if (profile != null && profile.about.isNotEmpty) ...[
           const SectionLabel('About you'),
           Wrap(spacing: 8, runSpacing: 8, children: [

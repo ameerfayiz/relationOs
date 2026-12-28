@@ -244,6 +244,10 @@ extension type const MessageResult(Json raw) {
   bool get isCorrection => intent == 'correction';
   bool get isNote => intent == 'note';
 
+  /// "Show me a picture of Arjun": whose, as it was typed.
+  bool get isPhoto => intent == 'photo';
+  String? get person => _strOr(raw, 'person');
+
   /// A question's grounded answer.
   String? get answer => _strOr(raw, 'answer');
   List<String> get people =>
@@ -575,6 +579,26 @@ extension type const InCircle(Json raw) {
   int get edgeId => _int(raw, 'edge_id');
 }
 
+/// One photo of someone or something; the picture itself is
+/// `RelationApi.photo`.
+extension type const Photo(Json raw) {
+  int get id => _int(raw, 'media_id');
+  String? get caption => _strOr(raw, 'caption');
+
+  /// The day it was kept, as the server writes it ("12 Jul").
+  String get said => _str(raw, 'said');
+}
+
+/// `GET /media/{name}`: someone's photos, or which one of that name.
+extension type const PhotoPage(Json raw) {
+  String get person => _str(raw, 'person');
+  int? get entityId => _intOr(raw, 'entity_id');
+  List<Photo> get photos => [for (final p in _list(raw, 'media')) Photo(p)];
+  List<Candidate> get candidates => [
+        for (final c in _list(_obj(raw, 'ambiguous') ?? const {}, 'candidates')) Candidate(c),
+      ];
+}
+
 extension type const PersonCard(Json raw) {
   Json? get ambiguous => _obj(raw, 'ambiguous');
   List<Candidate> get ambiguousCandidates => [
@@ -618,6 +642,9 @@ extension type const PersonCard(Json raw) {
       };
   List<Contact> get contacts => [for (final c in _list(raw, 'contacts')) Contact(c)];
   List<Gift> get gifts => [for (final g in _list(raw, 'gifts')) Gift(g)];
+
+  /// Newest first.
+  List<Photo> get photos => [for (final p in _list(raw, 'photos')) Photo(p)];
   Profile? get profile => switch (_obj(raw, 'profile')) {
         final Json p => Profile(p),
         null => null,

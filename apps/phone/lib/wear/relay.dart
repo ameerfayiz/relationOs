@@ -61,6 +61,8 @@ class WearRelay {
           }
           return switch (await outbox.submit(Capture(text, key: id))) {
             Delivered(:final answer) => _result(MessageResult(answer), reply),
+            Waiting(reason: LimitReached(:final message)) =>
+              reply('kept', message: '$message. Kept on your phone.'),
             Waiting() => reply(
               'kept',
               message:

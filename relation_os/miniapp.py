@@ -45,11 +45,13 @@ STATIC_DIR = pathlib.Path(__file__).with_name("webapp")
 # Headers every page file is served with. Names and facts are user-typed, so
 # the page renders them as text only — and the policy forbids inline script,
 # plugins, framing by anyone but Telegram's web client, and talking to any
-# origin but this server (plus Telegram's own script).
+# origin but this server (plus Telegram's own script). A photo is fetched with
+# the credential like everything else and shown from the page's own memory
+# (`blob:`): an <img> could not send one.
 PAGE_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self' https://telegram.org; "
-        "style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+        "style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; "
         "base-uri 'none'; form-action 'none'; "
         "frame-ancestors 'self' https://web.telegram.org"),
     "X-Content-Type-Options": "nosniff",

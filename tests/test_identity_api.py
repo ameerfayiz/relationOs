@@ -23,7 +23,7 @@ from relation_os.config import Config, ServerConfig
 from relation_os.engine import EXPORT_FORMAT_VERSION, Engine
 from relation_os.extract import RuleExtractor
 from relation_os.server import create_app
-from tests.conftest import V1Engine, make_engine, v1_database
+from tests.conftest import JPEG, V1Engine, make_engine, v1_database
 
 TOKEN = "t" * 32
 
@@ -139,7 +139,7 @@ def test_v1_tenants_keep_their_ids_and_gain_the_identity_they_were_addressed_by(
     # a real parent.
     assert [r["name"] for r in con.execute("PRAGMA table_info(tenant)")] == [
         "id", "created_at", "tz", "generation", "push_at",
-        "push_app"]
+        "push_app", "model_day", "model_tokens"]
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     with pytest.raises(sqlite3.IntegrityError):
         con.execute("INSERT INTO note(tenant_id, raw_transcript, created_at) "
@@ -195,7 +195,9 @@ def test_an_unqualified_header_is_a_400_naming_the_format(tmp_path):
     c = _client(tmp_path)
     r = c.get("/v1/facts", headers=_h("42"))
     assert r.status_code == 400 and "telegram:12345" in r.json()["detail"]
-    assert c.get("/health").json()["tenants"] == 0   # nothing provisioned
+    con = sqlite3.connect(str(tmp_path / "t.db"))
+    assert con.execute("SELECT COUNT(*) FROM tenant").fetchone()[0] == 0  # none made
+    con.close()
 
 
 def test_roster_route_is_per_provider_and_takes_only_the_client_token(tmp_path):
@@ -237,10 +239,10 @@ def test_media_urls_point_inside_the_versioned_api(tmp_path):
     h = _h("telegram:1")
     c.post("/v1/notes", json={"text": "person: Arjun; int: pens"}, headers=h)
     assert c.post("/v1/media", data={"person": "Arjun"}, headers=h,
-                  files={"file": ("a.jpg", b"JPEG", "image/jpeg")}).status_code == 200
+                  files={"file": ("a.jpg", JPEG, "image/jpeg")}).status_code == 200
     url = c.get("/v1/media/Arjun", headers=h).json()["media"][0]["url"]
     assert url.startswith(server.API_PREFIX + "/media/file/")
-    assert c.get(url, headers=h).content == b"JPEG"
+    assert c.get(url, headers=h).content == JPEG
 
 
 def test_openapi_reports_the_package_version(tmp_path):

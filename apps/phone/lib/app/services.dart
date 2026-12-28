@@ -5,6 +5,7 @@ import '../core/auth/account.dart';
 import '../core/changes.dart';
 import '../core/lock/app_lock.dart';
 import '../core/outbox/outbox.dart';
+import '../features/people/camera.dart';
 import '../features/talk/composer.dart';
 import '../features/talk/dictation.dart';
 import '../features/you/files.dart';
@@ -23,6 +24,7 @@ class Services extends InheritedWidget {
     required this.dictation,
     required this.composer,
     required this.files,
+    required this.camera,
     required this.pushes,
     required this.lock,
     this.telegramBot,
@@ -36,6 +38,7 @@ class Services extends InheritedWidget {
   final Dictation dictation;
   final Composer composer;
   final Files files;
+  final Camera camera;
   final Pushes pushes;
   final AppLock lock;
 
@@ -53,6 +56,6 @@ class Services extends InheritedWidget {
   bool updateShouldNotify(Services old) =>
       api != old.api || account != old.account || outbox != old.outbox ||
       changes != old.changes || dictation != old.dictation ||
-      composer != old.composer || files != old.files ||
+      composer != old.composer || files != old.files || camera != old.camera ||
       pushes != old.pushes || lock != old.lock;
 }

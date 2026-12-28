@@ -10,6 +10,9 @@ from relation_os.extract import RuleExtractor
 # Default test tenant: first SELF row gets id=0 (DEFAULT_SELF_ID).
 DEFAULT_TG_USER = "cli"
 
+# The start of a real photo: what an upload is told by (`media.image_ext`).
+JPEG = b"\xff\xd8\xff\xe0JPEG"
+
 
 @pytest.fixture(autouse=True)
 def _own_folder(tmp_path, monkeypatch):

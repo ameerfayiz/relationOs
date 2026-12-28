@@ -395,14 +395,15 @@ class QuietButton extends StatelessWidget {
       );
 }
 
-/// Initials in a soft circle: people are recognized by name, never by a
-/// photo the server does not serve to apps.
+/// Initials in a soft circle, or on their own page their newest [photo] once
+/// it is here. Lists keep to initials: a photo a row would be a request a row.
 class Avatar extends StatelessWidget {
-  const Avatar(this.name, {super.key, this.size = 44, this.tone});
+  const Avatar(this.name, {super.key, this.size = 44, this.tone, this.photo});
 
   final String name;
   final double size;
   final Tone? tone;
+  final ImageProvider? photo;
 
   static const _tones = [Palette.purple, Palette.coral, Palette.mint, Palette.blue, Palette.yellow];
 
@@ -426,6 +427,9 @@ class Avatar extends StatelessWidget {
         height: size,
         alignment: Alignment.center,
         decoration: BoxDecoration(color: t.wash, shape: BoxShape.circle),
+        foregroundDecoration: photo == null ? null : BoxDecoration(
+            shape: BoxShape.circle,
+            image: DecorationImage(image: photo!, fit: BoxFit.cover, onError: (_, _) {})),
         child: Text(initials(name),
             style: Txt.strong.copyWith(color: t.ink, fontSize: size * .36)),
       ),
@@ -460,6 +464,7 @@ class EmptyState extends StatelessWidget {
 /// What Pip says when a call fails, by what the app can do about it.
 String explain(Object error) => switch (error) {
       Offline() => "You're offline. Anything you say is kept on your phone.",
+      LimitReached(:final message) => '$message.',
       ServerBusy() => 'My thinking cap is busy. Nothing was saved — try again in a moment.',
       SignedOut() => 'Please sign in again.',
       ApiException(:final message) => message,

@@ -364,6 +364,7 @@ class _OutboxBanner extends StatelessWidget {
 /// Where a kept note is, in truth: a busy model is not a lost connection.
 String _why(ApiException? held) => switch (held) {
       null => 'On its way',
+      LimitReached() => "Today's AI allowance is used up, I send it when it starts again",
       ServerBusy() => 'My thinking cap is busy, I keep trying',
       SignedOut() => 'Sign in again and I send it',
       _ => "I can't get an answer from your server, I keep trying",

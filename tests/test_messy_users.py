@@ -28,7 +28,7 @@ from relation_os.extract import (ContactOut, EdgeOut, EntityOut, Extraction,
                                  FactOut, FactParticipantOut, GiftOut,
                                  find_window, normalize_extraction)
 from relation_os.server import create_app
-from tests.conftest import make_engine, v1_database
+from tests.conftest import JPEG, make_engine, v1_database
 
 
 def _client(tmp_path):
@@ -515,7 +515,7 @@ def test_one_tenant_can_never_touch_anothers_ids(tmp_path):
                            "loop: call @2027-01-05; edge: Arjun knows Meera"},
            headers=A)
     c.post("/v1/media", headers=A, data={"person": "Arjun"},
-           files={"file": ("p.jpg", b"\xff\xd8jpeg", "image/jpeg")})
+           files={"file": ("p.jpg", JPEG, "image/jpeg")})
     facts = c.get("/v1/facts", headers=A).json()["facts"]
     graph = c.get("/v1/graph", headers=A).json()
     fid, eid = facts[0]["fact_id"], graph["edges"][0]["edge_id"]
@@ -1233,7 +1233,7 @@ def test_an_old_photo_link_is_gone_after_the_account_is_deleted(tmp_path):
     h = {"X-User-Id": "telegram:7"}
     c.post("/v1/notes", json={"text": "person: Arjun; int: chess"}, headers=h)
     up = c.post("/v1/media", headers=h, data={"person": "Arjun"},
-                files={"file": ("a.jpg", b"JPEG")}).json()
+                files={"file": ("a.jpg", JPEG)}).json()
     c.post("/v1/clear", headers=h,
            json={"confirm": "delete everything", "scope": "account"})
     assert c.get(f"/v1/media/file/{up['media_id']}", headers=h).status_code == 404
@@ -9846,7 +9846,7 @@ def test_a_note_about_two_does_not_retell_the_deleted_one(tmp_path):
 def test_the_photo_goes_with_them(tmp_path):
     c, e, eid = _lived_in(tmp_path)
     mid = c.post("/v1/media", data={"person": "Raju"}, headers=_H7,
-                 files={"file": ("a.jpg", b"jpg")}).json()["media_id"]
+                 files={"file": ("a.jpg", JPEG)}).json()["media_id"]
     assert c.get(f"/v1/media/file/{mid}", headers=_H7).status_code == 200
     _archive(c, eid)
     assert c.get(f"/v1/media/file/{mid}", headers=_H7).status_code == 200
@@ -10652,3 +10652,257 @@ def test_the_bot_asks_which_circle_when_two_share_a_name(tmp_path, monkeypatch):
     # An id says which, where a name cannot.
     bot.handle(7, f"/tag #{arjun}, me = #{gids[1]}", 7)
     assert set(_inside(c, gids[1])) == {arjun, _me(c)} and not _inside(c, gids[0])
+
+
+# ---------------------------------------------------------------------------
+# The photographer: photos from the chat, the page and the phone, of people
+# who share a name, of things and of themselves; files that are no photo;
+# photos taken back, merged, restored, forgotten.
+# ---------------------------------------------------------------------------
+_PNG = b"\x89PNG\r\n\x1a\nrest"
+
+
+def _snap(c, data=JPEG, headers=_H7, name="a.jpg", **whose):
+    return c.post("/v1/media", data=whose, headers=headers, files={"file": (name, data)})
+
+
+def _album(c, entity_id, headers=_H7):
+    return [p["media_id"] for p in
+            _get(c, "/facts", headers=headers, entity_id=entity_id)["photos"]]
+
+
+def _files(tmp_path):
+    return sorted(p.read_bytes() for p in (tmp_path / "media").rglob("*") if p.is_file())
+
+
+@pytest.fixture
+def snapper(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return _client(tmp_path)
+
+
+def test_a_photo_for_one_of_two_arjuns_is_asked_about_and_nothing_is_kept(snapper, tmp_path):
+    c = snapper
+    one, two = _folk(c, "Arjun", "Arjun")
+    asked = _snap(c, person="Arjun").json()["ambiguous"]
+    assert {x["id"] for x in asked["candidates"]} == {one, two}
+    assert _files(tmp_path) == [] and _album(c, one) == _album(c, two) == []
+    kept = _snap(c, entity_id=two, caption="at the gym").json()
+    assert (kept["entity_id"], kept["person"]) == (two, "Arjun")
+    assert _album(c, two) == [kept["media_id"]] and _album(c, one) == []
+    shown = _get(c, "/media/Arjun")
+    assert shown["media"] == [] and len(shown["ambiguous"]["candidates"]) == 2
+
+
+@pytest.mark.parametrize("data", [
+    b"", b"\x00" * 40, b"<html><script>alert(1)</script></html>", b"<svg onload=x>",
+    b"GIF", b"\xff\xd8", b"RIFF\x00\x00\x00\x00WAVEfmt ", b"%PDF-1.7", b"MZ\x90"])
+def test_what_is_no_photo_is_refused_whatever_it_is_called(snapper, tmp_path, data):
+    (arjun,) = _folk(snapper, "Arjun")
+    for name in ("a.jpg", "a.png", "../../a.jpg"):
+        r = _snap(snapper, data, name=name, entity_id=arjun)
+        assert r.status_code == 422 and "not a photo" in r.json()["detail"]
+    assert _snap(snapper, data, person="Somebody New").status_code == 422
+    assert _files(tmp_path) == []
+    assert _get(snapper, "/entities", q="Somebody")["total"] == 0
+
+
+def test_a_photo_is_served_as_what_it_is_not_as_what_it_was_called(snapper):
+    (arjun,) = _folk(snapper, "Arjun")
+    mid = _snap(snapper, _PNG, name="evil.html", entity_id=arjun).json()["media_id"]
+    r = snapper.get(f"/v1/media/file/{mid}", headers=_H7)
+    assert r.content == _PNG and r.headers["content-type"] == "image/png"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["cache-control"].startswith("private")
+
+
+def test_a_photo_is_its_owners_alone(snapper, tmp_path):
+    c, other = snapper, {"X-User-Id": "telegram:9"}
+    (arjun,) = _folk(c, "Arjun")
+    mid = _snap(c, entity_id=arjun).json()["media_id"]
+    assert c.get(f"/v1/media/file/{mid}", headers=other).status_code == 404
+    assert c.post(f"/v1/forget-media/{mid}", headers=other).status_code == 404
+    assert c.get("/v1/media/Arjun", headers=other).status_code == 404
+    assert _snap(c, headers=other, entity_id=arjun).status_code == 404
+    assert _files(tmp_path) == [JPEG] and _album(c, arjun) == [mid]
+
+
+@pytest.mark.parametrize("whose", [
+    {}, {"person": "Arjun", "entity_id": 1}, {"entity_id": "abc"}, {"entity_id": 2**70},
+    {"entity_id": 999}, {"person": ""}, {"person": "  "}, {"person": "she"},
+    {"person": "Arjun's wife"}])
+def test_a_photo_of_nobody_in_particular_is_refused_and_leaves_nothing(
+        snapper, tmp_path, whose):
+    r = _snap(snapper, **whose)
+    assert r.status_code in (404, 422), r.text
+    assert _files(tmp_path) == []
+    assert _get(snapper, "/entities")["total"] == 0
+
+
+def test_anything_can_be_pictured_and_so_can_you(snapper):
+    c = snapper
+    c.post("/v1/notes", headers=_H7, json={"text": "thing: bike; edge: me owns bike"})
+    c.post("/v1/notes", headers=_H7, json={"text": "org: Zoho; place: Ooty"})
+    for e in _get(c, "/entities")["entities"]:
+        mid = _snap(c, entity_id=e["id"]).json()["media_id"]
+        assert _album(c, e["id"]) == [mid], e["canonical_name"]
+    mid = _snap(c, person="me").json()["media_id"]
+    assert [p["media_id"] for p in _get(c, "/facts", person="me")["photos"]] == [mid]
+    assert _get(c, "/media/me")["media"][0]["media_id"] == mid
+
+
+@pytest.mark.parametrize("name", ["A/C Repair", "മീര", "O'Brien & Sons", "50% off", "a?b#c"])
+def test_a_photo_is_found_by_whatever_the_name_is(snapper, name):
+    from urllib.parse import quote
+    (someone,) = _folk(snapper, name)
+    mid = _snap(snapper, entity_id=someone).json()["media_id"]
+    assert _get(snapper, "/media/" + quote(name, safe=""))["media"][0]["media_id"] == mid
+
+
+def test_a_photo_taken_back_is_nowhere_and_stays_gone(snapper):
+    c = snapper
+    (arjun,) = _folk(c, "Arjun")
+    old, new = (_snap(c, entity_id=arjun).json()["media_id"] for _ in range(2))
+    assert _album(c, arjun) == [new, old]                   # newest first
+    assert c.post(f"/v1/forget-media/{new}", headers=_H7).status_code == 200
+    assert c.post(f"/v1/forget-media/{new}", headers=_H7).status_code == 404
+    assert _album(c, arjun) == [old]
+    assert c.get(f"/v1/media/file/{new}", headers=_H7).status_code == 404
+    dump = _get(c, "/export")
+    c.post("/v1/import/graph", headers=_H7, files={"file": ("g.json", json.dumps(dump))})
+    (who,) = _get(c, "/entities")["entities"]
+    (left,) = _album(c, who["id"])
+    assert c.get(f"/v1/media/file/{left}", headers=_H7).status_code == 200
+
+
+def test_a_dump_with_a_made_up_photo_status_is_refused_whole(snapper):
+    c = snapper
+    (arjun,) = _folk(c, "Arjun")
+    mid = _snap(c, entity_id=arjun).json()["media_id"]
+    dump = _get(c, "/export")
+    dump["media"][0]["status"] = "secret"
+    r = c.post("/v1/import/graph", headers=_H7, files={"file": ("g.json", json.dumps(dump))})
+    assert r.status_code == 422 and _album(c, arjun) == [mid]
+
+
+def test_joining_two_people_joins_their_photos(snapper):
+    c = snapper
+    one, two = _folk(c, "Arjun", "Arjun Rao")
+    first, second = (_snap(c, entity_id=i).json()["media_id"] for i in (one, two))
+    gone = _snap(c, entity_id=one).json()["media_id"]
+    c.post(f"/v1/forget-media/{gone}", headers=_H7)
+    c.post("/v1/confirm", headers=_H7, json={"dup_id": one, "target_id": two})
+    assert _album(c, two) == [second, first]
+
+
+def test_a_new_photo_brings_someone_back_and_a_deleted_one_takes_none(snapper):
+    c = snapper
+    (arjun,) = _folk(c, "Arjun")
+    c.put(f"/v1/entities/{arjun}/archived", headers=_H7, json={"archived": True})
+    _snap(c, entity_id=arjun)
+    assert _get(c, "/facts", entity_id=arjun)["archived"] is False
+    c.post(f"/v1/forget-entity/{arjun}", headers=_H7)
+    assert _snap(c, entity_id=arjun).status_code == 404
+
+
+def test_random_snapping_matches_a_plain_list(snapper, tmp_path):
+    import random
+    c, rng = snapper, random.Random(4)
+    people = _folk(c, "Arjun", "Meera", "Ravi")
+    albums = {p: [] for p in people}
+    for _ in range(80):
+        who = rng.choice(people)
+        if rng.random() < .6 or not albums[who]:
+            albums[who].insert(0, _snap(c, entity_id=who).json()["media_id"])
+        elif rng.random() < .8:
+            mid = albums[who].pop(rng.randrange(len(albums[who])))
+            assert c.post(f"/v1/forget-media/{mid}", headers=_H7).status_code == 200
+        else:
+            assert _snap(c, b"nope", entity_id=who).status_code == 422
+        assert _album(c, who) == albums[who]
+    e = c.app.state.make_engine("telegram:7")
+    assert len(_files(tmp_path)) == e.con.execute("SELECT COUNT(*) FROM media").fetchone()[0]
+
+
+def test_a_photo_read_seeks_its_person_not_the_album():
+    e = make_engine()
+    plan = " ".join(r["detail"] for r in e.con.execute(
+        "EXPLAIN QUERY PLAN SELECT id FROM media WHERE tenant_id=1 AND entity_id=1 "
+        "AND status='active' ORDER BY created_at DESC, id DESC"))
+    assert "SEARCH media" in plan and "SCAN" not in plan
+
+
+# In the chat: the photo waits for "which Arjun?", and so does /photo.
+def _camera_bot(c, monkeypatch):
+    bot = _bot_on(c, monkeypatch)
+    sent = []
+    monkeypatch.setattr(bot, "_tg_file", lambda file_id: JPEG)
+    monkeypatch.setattr(bot, "send_photo", lambda chat, media, uid: sent.append(media["media_id"]))
+    return bot, sent
+
+
+def _send_photo(bot, caption, uid=7):
+    return bot.route(uid, {"message_id": 3, "from": {"id": uid}, "caption": caption,
+                           "photo": [{"file_id": "big", "file_size": 9}]})
+
+
+def test_the_chat_asks_whose_photo_it_is_and_a_tap_puts_it_there(snapper, monkeypatch):
+    c = snapper
+    one, two = _folk(c, "Arjun", "Arjun")
+    bot, sent = _camera_bot(c, monkeypatch)
+    assert "Arjun" in _send_photo(bot, "Arjun")
+    assert _album(c, one) == _album(c, two) == []
+    # Somebody else in the chat taps first: it is not theirs to place.
+    assert "isn't waiting" in _text(_tap(bot, f"pa:{two}", uid=9))
+    assert "photo attached to Arjun" in _text(_tap(bot, f"pa:{two}"))
+    assert "isn't waiting" in _text(_tap(bot, f"pa:{one}"))              # a second tap
+    (mid,) = _album(c, two)
+    assert _album(c, one) == []
+    asked = bot.handle(7, "/photo Arjun", 7)
+    assert set(_chips(asked, "ps")) == {f"ps:{one}", f"ps:{two}"} and sent == []
+    _tap(bot, f"ps:{two}")
+    assert sent == [mid]
+    assert "photos" in _text(_tap(bot, f"ps:{one}")) and sent == [mid]   # has none
+    _tap(bot, f"ps:{two}", uid=9)                                        # not theirs
+    _tap(bot, "ps:nope")
+    assert sent == [mid]
+
+
+def test_a_photo_nobody_placed_in_time_is_let_go(snapper, monkeypatch):
+    one, _ = _folk(snapper, "Arjun", "Arjun")
+    bot, _sent = _camera_bot(snapper, monkeypatch)
+    _send_photo(bot, "Arjun")
+    monkeypatch.setattr(type(bot), "RESTORE_TTL", -1)
+    assert "isn't waiting" in _text(_tap(bot, f"pa:{one}")) and _album(snapper, one) == []
+
+
+def test_a_photo_from_the_phone_shows_in_the_chat(snapper, monkeypatch):
+    """No Telegram file behind it: the bot sends the server's own bytes."""
+    from relation_os import telegram_bot as tb
+    (arjun,) = _folk(snapper, "Arjun")
+    mid = _snap(snapper, entity_id=arjun).json()["media_id"]
+    bot = _bot_on(snapper, monkeypatch)
+    out, plain = [], tb._http_multipart
+
+    def urlopen(req, timeout=None):
+        import io
+        r = snapper.get(req.full_url.split(":8321", 1)[1], headers=dict(req.header_items()))
+        return io.BytesIO(r.content if r.status_code == 200 else b"")
+    monkeypatch.setattr(tb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(tb, "_http_multipart", lambda url, fields, files, headers=None: (
+        out.append(files["photo"][1]) or {"ok": True} if ":8321" not in url
+        else plain(url, fields, files, headers)))
+    bot.handle(7, "/photo Arjun", 7)
+    assert out == [JPEG] and mid
+
+
+def test_the_page_shows_photos_as_the_policy_allows(snapper):
+    from relation_os import miniapp
+    js = (miniapp.STATIC_DIR / "app.js").read_text()
+    policy = miniapp.PAGE_HEADERS["Content-Security-Policy"]
+    assert "img-src 'self' data: blob:;" in policy and "blob:" not in policy.split("img-src")[0]
+    # Fetched with the credential (an <img src> to the API would be a 401),
+    # memory given back, and removing asks first.
+    assert "fetch(photo.url, { headers: AUTH })" in js and "revokeObjectURL" in js
+    assert js.index('confirm("Remove this photo?")') < js.index("/forget-media/")
+    assert "innerHTML" not in js

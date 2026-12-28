@@ -86,6 +86,29 @@ void main() {
       expect(await failure(http.Response('', 504)), isA<ServerBusy>());
     });
 
+    test("a spent day is its own kind of later, in the server's words", () async {
+      final e = await failure(http.Response('{"detail":"You have used up"}', 429,
+          headers: {'retry-after': '7200'}));
+      expect(e, isA<LimitReached>()
+          .having((b) => b.retryAfter, 'wait', const Duration(hours: 2))
+          .having((b) => b.message, 'message', 'You have used up'));
+      expect(await failure(http.Response('', 503)), isNot(isA<LimitReached>()));
+    });
+
+    test('a file over the limit is said plainly, whoever refused it', () async {
+      expect(await failure(http.Response('Content Too Large', 413)), isA<Refused>()
+          .having((r) => r.message, 'message', contains('too big')));
+    });
+
+    test('a picture comes back as it is; a refusal as what it was', () async {
+      final c = _client((r) async => r.url.path.endsWith('/1')
+          ? http.Response.bytes([255, 216, 0, 10], 200)
+          : http.Response('{"detail":"no such file"}', 404));
+      expect(await c.bytes('/media/file/1'), [255, 216, 0, 10]);
+      await expectLater(c.bytes('/media/file/2'), throwsA(isA<Refused>()
+          .having((r) => r.message, 'message', 'no such file')));
+    });
+
     test("a 500 is a bug: refused, not retried (the bot's policy)", () async {
       final e = await failure(http.Response('boom', 500));
       expect(e, isA<Refused>().having((r) => r.transient, 'transient', isFalse));

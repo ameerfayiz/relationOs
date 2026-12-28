@@ -27,7 +27,7 @@
       "fact_id": 9,
       "is_loop": false,
       "label": null,
-      "said": "22 Dec",
+      "said": "28 Dec",
       "text": "returned his tripod",
       "title": "Returned his tripod"
     },
@@ -40,7 +40,7 @@
       "fact_id": 8,
       "is_loop": false,
       "label": null,
-      "said": "22 Dec",
+      "said": "28 Dec",
       "text": "works at Zoho",
       "title": "Works at Zoho"
     },
@@ -53,7 +53,7 @@
       "fact_id": 3,
       "is_loop": true,
       "label": null,
-      "said": "22 Dec",
+      "said": "28 Dec",
       "text": "return his tripod",
       "title": "Return his tripod"
     },
@@ -61,12 +61,12 @@
       "category": "hea",
       "entity": "Arjun Rao",
       "entity_id": 1,
-      "event_date": "2026-12-24",
+      "event_date": "2026-12-30",
       "event_time": null,
       "fact_id": 2,
       "is_loop": false,
-      "label": "Thu 24 Dec",
-      "said": "22 Dec",
+      "label": "Wed 30 Dec",
+      "said": "28 Dec",
       "text": "knee surgery",
       "title": "Knee surgery"
     },
@@ -79,7 +79,7 @@
       "fact_id": 1,
       "is_loop": false,
       "label": null,
-      "said": "22 Dec",
+      "said": "28 Dec",
       "text": "daughter got into med school",
       "title": "Daughter got into med school"
     }
@@ -98,6 +98,15 @@
   "last_touch": null,
   "name": "Arjun Rao",
   "next_before": null,
+  "photos": [
+    {
+      "caption": "at the gym",
+      "media_id": 1,
+      "said": "28 Dec",
+      "tg_file_id": null,
+      "url": "/v1/media/file/1"
+    }
+  ],
   "rhythm": null,
   "rhythmic": true,
   "touchable": true

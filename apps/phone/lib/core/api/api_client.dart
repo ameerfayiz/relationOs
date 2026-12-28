@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -71,7 +72,7 @@ class ApiClient {
 
   Future<Json> _send(String method, String path,
       {Map<String, Object?> query = const {}, Object? body, String? key}) {
-    return _withRenewal(() async {
+    return _json(() async {
       final request = http.Request(method, _uri(path, query))
         ..headers.addAll(await _headers(key));
       if (body != null) {
@@ -85,7 +86,7 @@ class ApiClient {
   /// A file, as a multipart form (the server's imports).
   Future<Json> upload(String path, String filename, List<int> bytes,
           {Map<String, String> fields = const {}}) =>
-      _withRenewal(() async {
+      _json(() async {
         final request = http.MultipartRequest('POST', _uri(path, const {}))
           ..headers.addAll(await _headers(null))
           ..fields.addAll(fields)
@@ -93,12 +94,22 @@ class ApiClient {
         return http.Response.fromStream(await _http.send(request));
       });
 
-  Future<Json> _withRenewal(Future<http.Response> Function() call) async {
-    var response = await _guard(call);
-    if (response.statusCode == 401 && await _credential.renew()) {
-      response = await _guard(call);
-    }
-    return _decode(response);
+  /// A picture: the bytes of what the server keeps, behind the same credential.
+  Future<Uint8List> bytes(String path) async {
+    final response = await _withRenewal(() async => http.Response.fromStream(
+        await _http.send(http.Request('GET', _uri(path, const {}))
+          ..headers.addAll(await _headers(null)))));
+    if (response.statusCode != 200) _decode(response);      // throws what it was
+    return response.bodyBytes;
+  }
+
+  Future<Json> _json(Future<http.Response> Function() call) async =>
+      _decode(await _withRenewal(call));
+
+  Future<http.Response> _withRenewal(Future<http.Response> Function() call) async {
+    final response = await _guard(call);
+    return response.statusCode == 401 && await _credential.renew()
+        ? _guard(call) : response;
   }
 
   Future<Map<String, String>> _headers(String? key) async => {
@@ -156,8 +167,10 @@ class ApiClient {
       409 => Conflict(detail),
       // Transient: the bot's retry policy for this hop (invariant 14). A 500
       // is a bug, not a busy server — resending it would only repeat it.
-      429 || 503 || 504 => ServerBusy(detail,
+      429 => LimitReached(detail, retryAfter: _retryAfter(r.headers['retry-after'])),
+      503 || 504 => ServerBusy(detail,
           retryAfter: _retryAfter(r.headers['retry-after'])),
+      413 => const Refused(413, 'That file is too big for your server.'),
       _ => Refused(status, detail),
     };
   }

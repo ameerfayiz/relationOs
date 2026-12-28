@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'api_client.dart';
 import 'models.dart';
 
@@ -152,6 +154,17 @@ class RelationApi {
   /// The same person (the two cards become one) or two people (never asked again).
   Future<Json> answerSamePerson(int questionId, {required bool same}) =>
       client.post('/same-person/$questionId', body: {'same': same});
+
+  // ---- photos --------------------------------------------------------------
+  Future<PhotoPage> photosOf(String name) async =>
+      PhotoPage(await client.get('/media/${Uri.encodeComponent(name)}'));
+
+  Future<Uint8List> photo(int photoId) => client.bytes('/media/file/$photoId');
+
+  Future<Json> addPhoto(int entityId, String filename, List<int> bytes) =>
+      client.upload('/media', filename, bytes, fields: {'entity_id': '$entityId'});
+
+  Future<Json> forgetPhoto(int photoId) => client.post('/forget-media/$photoId');
 
   // ---- your data -----------------------------------------------------------
   /// Everything the server holds for you, as one JSON document.

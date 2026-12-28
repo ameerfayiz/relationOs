@@ -21,6 +21,7 @@ import 'core/lock/app_lock.dart';
 import 'core/lock/device_auth.dart';
 import 'core/outbox/outbox.dart';
 import 'core/outbox/send.dart';
+import 'features/people/camera.dart';
 import 'features/talk/composer.dart';
 import 'features/talk/dictation.dart';
 import 'features/you/files.dart';
@@ -67,7 +68,11 @@ Future<void> main() async {
     deviceTimezone: () async => (await FlutterTimezone.getLocalTimezone()).identifier,
   );
   account.addListener(() {
-    if (account.state == AccountState.signedIn) outbox.resume();
+    if (account.state == AccountState.signedIn) {
+      outbox.resume();
+    } else {
+      PaintingBinding.instance.imageCache.clear();    // someone else's photos next
+    }
   });
 
   final relay = WearRelay(api: api, outbox: outbox);
@@ -85,6 +90,7 @@ Future<void> main() async {
     dictation: const SystemDictation(),
     composer: Composer(),
     files: const DeviceFiles(),
+    camera: const DeviceCamera(),
     pushes: pushes,
     lock: lock,
     telegramBot: config.telegramBot,

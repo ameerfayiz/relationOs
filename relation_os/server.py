@@ -22,6 +22,10 @@ Edits: /notes and /message take {"revises": "<key of the edited request>"};
 the note that request wrote is retired (facts and edges flip stale, an open
 question closes) and the new one records which note it revised.
 
+Limits (config `limits`): each user has so many model tokens a day; a call past
+them is a 429 with Retry-After and nothing written, while every read that needs
+no model still answers. A request larger than it may be is a 413, unread.
+
 Multi-tenant: every request carries exactly ONE credential (`_credentials`):
   the client's (the bot):
     X-Internal-Token: <server.internal_token>
@@ -42,6 +46,10 @@ Endpoints (all under /v1):
   POST /notes            {"text": "..."}        -> saved facts + pending confirms
   POST /correct          {"text": "..."}        -> supersede wrong facts/edges
   GET  /notes?q=...[&limit=]                    -> search your own words
+  POST /media            (multipart file + entity_id | person[, caption]) -> a photo of them
+  GET  /media/{person}                          -> their photos (by id: on /facts' card)
+  GET  /media/file/{media_id}                   -> the picture itself
+  POST /forget-media/{media_id}                 -> take a photo back
   POST /forget/{fact_id}                        -> retract one fact by id
   POST /forget-edge/{edge_id}                   -> retract one edge by id
   POST /forget-entity/{entity_id}               -> forget someone or something whole
@@ -102,6 +110,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import contextvars
 import datetime as _dt
 import functools
 import hmac
@@ -129,13 +138,14 @@ from . import intent as intent_mod
 from . import miniapp
 from . import sessions as sessions_mod
 from .sessions import Session, SessionStore, clean_device
+from .allowance import Allowance, AllowanceSpent
 from .answer import Synthesizer, pick_lesson
 from .cli import slice_entity
 from .engine import (AGENDA_MAX_DAYS, GRAPH_DEPTH, GRAPH_EDGES, GRAPH_MAX_EDGES, AccountConflict, RECAP_DAYS, ROUTINE_DAYS, ClientRequest, Engine,
                      IdempotencyConflict, check_client_key, headline)
 from .extract import (KIND_WORDS, KINDS, ExtractionError, calendar_day, date_label,
                       relation_label)
-from .llm import ProviderError
+from .llm import ProviderError, metered
 
 TENANT_HEADER = "X-User-Id"        # <provider>:<subject> (db.Identity)
 API_PREFIX = "/v1"
@@ -146,6 +156,8 @@ IDEMPOTENCY_HEADER = "Idempotency-Key"
 ENTITIES_PAGE = 50        # GET /entities default page size
 ENTITIES_MAX_PAGE = 100   # ...and its hard ceiling, whatever the caller asks for
 KNOWN_SHOWN = 5           # people a note that wrote nothing new is answered with
+# The largest request that is not a file. A file route takes `limits.upload_mb`.
+JSON_MAX_BYTES = 2**20
 FACTS_MAX_PAGE = 100      # GET /facts?limit= ceiling (keyset pages)
 PAGE_PATH = "/app"         # the Mini App page (telegram.webapp_url points here)
 logger = logging.getLogger(__name__)
@@ -333,11 +345,12 @@ class _TxLock:
 class _Ahead:
     """Model work started before the request knows it needs it, so it overlaps
     the call that decides. `result()` is the work's own result or error; work
-    no thread got to yet is done here instead of queued for."""
+    no thread got to yet is done here instead of queued for. It is made for
+    whoever this request is for, on whichever thread (`llm.metered`)."""
 
     def __init__(self, pool: concurrent.futures.Executor, work, *args):
         self._work = functools.partial(work, *args)
-        self._future = pool.submit(self._work)
+        self._future = pool.submit(contextvars.copy_context().run, self._work)
 
     def result(self):
         return self._work() if self._future.cancel() else self._future.result()
@@ -392,7 +405,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     lock = _TxLock(con)              # single SQLite conn: serialized + rolled back on error
     sessions = SessionStore(con)     # app sign-in sessions (auth_session)
     verifiers = cfg_mod.build_verifiers(cfg)   # app sign-in providers; {} = off
-    app = FastAPI(title="relationOs", version=__version__)
+    limits = cfg.limits.check()      # a bad number fails the start
+    allowance = Allowance(con, lock, limits.model_tokens_per_day)
+    # Refused while it is still arriving, whoever sends it: nothing larger is
+    # ever read, spooled or parsed. The form around a file is not the file.
+    max_upload = limits.upload_mb * 2**20 + 2**16 if limits.upload_mb else sys.maxsize
+    app = FastAPI(title="relationOs", version=__version__, max_body_size=JSON_MAX_BYTES)
     api = APIRouter(prefix=API_PREFIX)   # every route but the /health probe
 
     @app.exception_handler(ExtractionError)
@@ -426,6 +444,15 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "detail": "the language model is busy right now — "
                           "try again in a minute"},
             headers={"Retry-After": str(math.ceil(wait))} if wait else None)
+
+    @app.exception_handler(AllowanceSpent)
+    def _allowance_spent(request, exc: AllowanceSpent):
+        """This user's own limit, not the provider's trouble: a 429 that says
+        when it is over. Nothing was written — like any other call that got no
+        answer — so a client may keep the message and send it again then."""
+        return JSONResponse(
+            status_code=429, content={"detail": str(exc)},
+            headers={"Retry-After": str(math.ceil(exc.retry_after))})
 
     @app.exception_handler(IdempotencyConflict)
     def _key_reused(request, exc: IdempotencyConflict):
@@ -536,7 +563,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 headers={"WWW-Authenticate": "Bearer"})
         return session
 
-    def _caller(creds=Depends(_credentials)) -> db.Identity:
+    async def _caller(creds=Depends(_credentials)) -> db.Identity:
+        """Whose graph this request is about — and whose allowance its model
+        calls use. Async on purpose: only then is this the context the handler
+        runs in (a sync dependency gets a thread's copy, and what it sets is
+        gone). It awaits nothing and touches no lock."""
+        metered.set(allowance.of(creds[0]))
         return creds[0]
 
     def _app_session(creds=Depends(_credentials)) -> Session:
@@ -576,9 +608,12 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
 
     @app.get("/health")
     def health():
+        """Is it up, and does the database answer? Anyone may ask, so it says
+        nothing else: how many users there are and whose model they talk to is
+        the operator's business."""
         with lock:
-            n = con.execute("SELECT COUNT(*) FROM tenant").fetchone()[0]
-        return {"ok": True, "tenants": n, "provider": cfg.llm.provider}
+            con.execute("SELECT 1 FROM tenant LIMIT 1").fetchone()
+        return {"ok": True}
 
     def _reference_body(eng: Engine, ref) -> dict:
         """One parked question as every surface renders it: a /notes answer,
@@ -1059,8 +1094,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             except LookupError as exc:
                 raise HTTPException(404, str(exc)) from None
 
-    @api.post("/notes/audio")
-    async def add_audio_note(
+    @api.post("/notes/audio", max_body_size=max_upload)
+    def add_audio_note(
             file: UploadFile = File(...),
             caller: db.Identity = CALLER,
             idempotency_key: str | None = Header(None, alias=IDEMPOTENCY_HEADER),
@@ -1068,7 +1103,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         # Checked before transcription: a retried voice note costs no STT call,
         # and a second transcription of the same audio could differ anyway. The
         # audio itself is the fingerprinted payload.
-        data = await file.read()
+        data = file.file.read()
         eng, req, replay = _replay(caller, idempotency_key,
                                    "notes/audio", data)
         if replay is not None:
@@ -1080,38 +1115,58 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             raise HTTPException(422, "empty transcription")
         return {"transcript": text, **_save_note(eng, text, req, None)[1]}
 
-    @api.post("/media")
-    async def add_media(
-            person: str = Form(...), tg_file_id: str | None = Form(None),
+    def _photo_rows(eng: Engine, rows) -> list[dict]:
+        """Photos as every route lists them. `url` answers the same credential
+        as any route does, so a page fetches it rather than linking to it."""
+        today = eng.today_date()
+        return [{"media_id": r["id"], "tg_file_id": r["tg_file_id"],
+                 "caption": r["caption"], "said": eng.said_label(r["created_at"], today),
+                 "url": f"{API_PREFIX}/media/file/{r['id']}"} for r in rows]
+
+    @api.post("/media", max_body_size=max_upload)
+    def add_media(
+            person: str | None = Form(None),
+            entity_id: SqlInt | None = Form(None),
+            tg_file_id: str | None = Form(None),
             caption: str | None = Form(None),
             file: UploadFile = File(...),
             caller: db.Identity = CALLER,
     ):
+        """A photo of someone or something: `entity_id` from its own page, or
+        `person` = the name under it. A name is resolved like any lookup's:
+        two people's answers `ambiguous` and keeps nothing (invariant 3), to be
+        sent again with the `entity_id` picked; nobody's is somebody new."""
+        if (person is None) == (entity_id is None):
+            raise HTTPException(422, "send either person or entity_id")
         with lock:
             eng = _require_tenant(caller)
-            path = media.new_path(eng.tenant_id, file.filename)
-            with open(path, "wb") as f:
-                f.write(await file.read())
-            mid, pid = eng.attach_media(person, path, tg_file_id, caption)
-            name = con.execute(
-                "SELECT canonical_name FROM entity WHERE id=? AND tenant_id=?",
-                (pid, eng.tenant_id)).fetchone()[0]
-        return {"media_id": mid, "entity_id": pid, "person": name}
-
-    @api.get("/media/{person}")
-    def list_media(
-            person: str,
-            caller: db.Identity = CALLER,
-    ):
-        with lock:
-            eng = _require_tenant(caller)
-            rows = eng.get_media(person)
-        if not rows:
-            raise HTTPException(404, f"no photos for: {person}")
-        return {"person": rows[0]["canonical_name"], "media": [
-            {"media_id": r["id"], "tg_file_id": r["tg_file_id"],
-             "caption": r["caption"], "url": f"{API_PREFIX}/media/file/{r['id']}"}
-            for r in rows]}
+        name_vec = None if person is None else eng.embedder.embed(person)
+        try:
+            path = media.save(eng.tenant_id, file.file.read())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        photo_id = None
+        try:
+            with _relock(eng):
+                if person is not None:
+                    decision, entity_id, cands = eng.resolve_lookup(
+                        person, None, note_vec=name_vec)
+                    if decision == eng.ASK:
+                        return {"ambiguous": {
+                            "reference": person,
+                            "candidates": [eng.describe_entity(i) for i in cands]}}
+                    if entity_id is None:
+                        entity_id = eng.new_person(person)
+                photo_id = eng.attach_photo(entity_id, path, tg_file_id, caption)
+                name = eng.entity(entity_id)["canonical_name"]
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        finally:
+            if photo_id is None:               # asked, refused or raced an erase
+                media.discard(path)
+        return {"media_id": photo_id, "entity_id": entity_id, "person": name}
 
     @api.get("/media/file/{media_id}")
     def media_file(
@@ -1120,16 +1175,50 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
     ):
         with lock:
             eng = _require_tenant(caller)
-            r = con.execute(
-                "SELECT m.local_path FROM media m JOIN entity p ON p.id=m.entity_id "
-                "WHERE m.id=? AND m.tenant_id=? AND p.status<>'stale'",
-                (media_id, eng.tenant_id)).fetchone()
+            stored = eng.photo_path(media_id)
         # A stored path is data (a restored dump carries it verbatim): serve it
         # only if it is a file in this tenant's own media directory.
-        path = media.resolve(eng.tenant_id, r["local_path"]) if r else None
+        path = media.resolve(eng.tenant_id, stored)
         if path is None:
             raise HTTPException(404, "not found")
-        return FileResponse(path)
+        # The picture behind an id never changes; only its owner may keep it.
+        return FileResponse(path, headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff"})
+
+    @api.get("/media/{person:path}")            # a name may hold a "/"
+    def list_media(
+            person: str,
+            caller: db.Identity = CALLER,
+    ):
+        """Someone's photos by name, newest first; two people of that name are
+        asked about like /facts asks. By id they are on the card (`/facts`)."""
+        with lock:
+            eng = _require_tenant(caller)
+        name_vec = eng.embedder.embed(person)
+        with _relock(eng):
+            decision, entity_id, cands = eng.resolve_lookup(person, None,
+                                                            note_vec=name_vec)
+            if decision == eng.ASK:
+                return {"person": person, "media": [], "ambiguous": {
+                    "reference": person,
+                    "candidates": [eng.describe_entity(i) for i in cands]}}
+            rows = [] if entity_id is None else eng.photos(entity_id)
+            if not rows:
+                raise HTTPException(404, f"no photos for: {person}")
+            return {"person": eng.entity(entity_id)["canonical_name"],
+                    "entity_id": entity_id, "media": _photo_rows(eng, rows)}
+
+    @api.post("/forget-media/{media_id}")
+    def forget_media(
+            media_id: SqlInt,
+            caller: db.Identity = CALLER,
+    ):
+        """Take one photo back (`Engine.retire_photo`)."""
+        with lock:
+            if not _require_tenant(caller).retire_photo(media_id):
+                raise HTTPException(404, f"unknown photo: {media_id}")
+        return {"forgotten": media_id}
 
     @api.post("/confirm")
     def confirm(
@@ -1450,6 +1539,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             if entity_id is not None:
                 card = eng.card(entity_id)
                 card["last_touch"] = _touch_body(eng, card["last_touch"])
+                card["photos"] = _photo_rows(eng, card["photos"])
         if "profile" in card and profile_writer is not None:   # your own card
             card["summary"] = _profile_summary(eng, card["profile"])
         return {**paging, **total, "facts": [
@@ -1580,8 +1670,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng = _require_tenant(caller)
             return eng.export()
 
-    @api.post("/import/contacts")
-    async def import_contacts(
+    @api.post("/import/contacts", max_body_size=max_upload)
+    def import_contacts(
             file: UploadFile = File(...),
             caller: db.Identity = CALLER,
     ):
@@ -1589,7 +1679,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         Nothing is removed — see /import/graph for the destructive restore.
         Parsing and the name embeddings are pure and happen outside the lock;
         only the write is serialized (invariant 16)."""
-        raw = (await file.read()).decode("utf-8", errors="replace")
+        raw = file.file.read().decode("utf-8", errors="replace")
         entries = importer.parse(raw, file.filename or "")
         if not entries:
             raise HTTPException(422, "no contacts found in file")
@@ -1600,8 +1690,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             return eng.import_contacts(entries, source=file.filename or "upload",
                                        prepared=prepared)
 
-    @api.post("/import/calendar")
-    async def import_calendar(
+    @api.post("/import/calendar", max_body_size=max_upload)
+    def import_calendar(
             file: UploadFile = File(...),
             caller: db.Identity = CALLER,
     ):
@@ -1610,7 +1700,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         facts (`Engine.plan_calendar`) — a past one a touch, a coming one a
         pre-meeting briefing. Parsing and embedding run outside the lock;
         re-importing the same file writes nothing new."""
-        raw = (await file.read()).decode("utf-8", errors="replace")
+        raw = file.file.read().decode("utf-8", errors="replace")
         source = file.filename or "calendar.ics"
         with lock:
             eng = _require_tenant(caller)
@@ -1632,8 +1722,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
                 "created": people["created"], "merged": people["merged"],
                 "needs_review": people["needs_review"]}
 
-    @api.post("/import/chat")
-    async def import_chat(
+    @api.post("/import/chat", max_body_size=max_upload)
+    def import_chat(
             file: UploadFile = File(...),
             partner: str | None = Form(None),
             entity_id: SqlInt | None = Form(None),
@@ -1645,7 +1735,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         ambiguous name answers `ambiguous` and nothing is written, and the
         answer comes back as `entity_id`; someone unknown is added as a
         contact. Re-importing writes only days not already logged."""
-        raw = (await file.read()).decode("utf-8", errors="replace")
+        raw = file.file.read().decode("utf-8", errors="replace")
         source = file.filename or "chat.txt"
         try:
             chat = importer.whatsapp_days(
@@ -1697,8 +1787,8 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
             eng.settle_off(plan)
             return note_id
 
-    @api.post("/import/graph")
-    async def import_graph(
+    @api.post("/import/graph", max_body_size=max_upload)
+    def import_graph(
             file: UploadFile = File(...),
             caller: db.Identity = CALLER,
     ):
@@ -1710,7 +1800,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         Re-embedding the dump's facts is a network call under a semantic embedder,
         so preparation runs outside the lock (invariant 16); only the wipe+restore
         transaction is serialized."""
-        raw = (await file.read()).decode("utf-8", errors="replace")
+        raw = file.file.read().decode("utf-8", errors="replace")
         try:
             payload = json.loads(raw)
         except ValueError as exc:
@@ -2156,6 +2246,7 @@ def create_app(cfg: cfg_mod.Config | None = None) -> FastAPI:
         ident if isinstance(ident, db.Identity) else db.Identity.parse(ident))
     app.state.lock = lock                    # type: ignore[attr-defined]
     app.state.sessions = sessions            # test seam: its clock  # type: ignore[attr-defined]
+    app.state.allowance = allowance          # test seam: its clock  # type: ignore[attr-defined]
     app.include_router(api)     # after every route is declared on it
     app.mount(PAGE_PATH, _PageFiles(directory=miniapp.STATIC_DIR, html=True),
               name="page")

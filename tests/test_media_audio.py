@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from relation_os.config import Config
 from relation_os.intent import Intent
 from relation_os.server import create_app
-from tests.conftest import tenant_headers
+from tests.conftest import JPEG, tenant_headers
 
 
 def client(tmp_path, monkeypatch=None):
@@ -32,7 +32,7 @@ def test_media_attach_and_retrieve(tmp_path):
     c.post("/v1/notes", json={"text": "person: Arjun; int: fountain pens"}, headers=h)
     r = c.post("/v1/media", data={"person": "Arjun", "tg_file_id": "TGF1",
                                "caption": "Arjun at gym"},
-               files={"file": ("a.jpg", io.BytesIO(b"\xff\xd8JPEG"))},
+               files={"file": ("a.jpg", io.BytesIO(JPEG))},
                headers=h)
     assert r.status_code == 200 and r.json()["person"] == "Arjun"
     # no duplicate person created
@@ -52,7 +52,7 @@ def test_media_alias_resolution(tmp_path):
     c.post("/v1/notes", json={"text": "person: Arjun; alias: AJ; int: gym at 6am"},
            headers=h)
     r = c.post("/v1/media", data={"person": "AJ"},
-               files={"file": ("a.jpg", io.BytesIO(b"IMG"))},
+               files={"file": ("a.jpg", io.BytesIO(JPEG))},
                headers=h)
     assert r.json()["person"] == "Arjun"       # resolved via alias, not new person
     assert c.get("/v1/media/Arjun", headers=h).status_code == 200
@@ -62,7 +62,7 @@ def test_self_media_uses_reserved_self_entity(tmp_path):
     """SELF references never create a literal `me` entity for media."""
     c, h = client(tmp_path)
     r = c.post("/v1/media", data={"person": "myself", "caption": "selfie"},
-               files={"file": ("selfie.jpg", io.BytesIO(b"SELFIE"))},
+               files={"file": ("selfie.jpg", io.BytesIO(JPEG + b"SELFIE"))},
                headers=h)
     assert r.status_code == 200
     assert r.json()["person"] == "me"
@@ -72,7 +72,7 @@ def test_self_media_uses_reserved_self_entity(tmp_path):
     photos = c.get("/v1/media/my", headers=h)
     assert photos.status_code == 200
     assert photos.json()["person"] == "me"
-    assert c.get(photos.json()["media"][0]["url"], headers=h).content == b"SELFIE"
+    assert c.get(photos.json()["media"][0]["url"], headers=h).content == JPEG + b"SELFIE"
 
 
 def test_bot_self_photo_caption_targets_user(monkeypatch):
@@ -104,7 +104,7 @@ def test_media_isolated_across_tenants(tmp_path):
     ha, hb = tenant_headers(1), tenant_headers(2)
     c.post("/v1/notes", json={"text": "person: Arjun; int: pens"}, headers=ha)
     r = c.post("/v1/media", data={"person": "Arjun", "tg_file_id": "A1"},
-               files={"file": ("a.jpg", io.BytesIO(b"AAA"))}, headers=ha)
+               files={"file": ("a.jpg", io.BytesIO(JPEG))}, headers=ha)
     mid = r.json()["media_id"]
     assert c.get(f"/v1/media/file/{mid}", headers=hb).status_code == 404
     assert c.get("/v1/media/Arjun", headers=hb).status_code == 404

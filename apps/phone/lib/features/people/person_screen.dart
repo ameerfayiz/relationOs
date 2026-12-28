@@ -10,6 +10,7 @@ import '../today/actions.dart';
 import 'circle_screen.dart';
 import 'manage.dart';
 import 'map_view.dart';
+import 'photos.dart';
 import 'rename.dart';
 import 'why_screen.dart';
 
@@ -139,6 +140,7 @@ class _Card extends StatelessWidget {
           const SizedBox(height: 14),
           TouchTiles(card.entityId, card.name),
         ],
+        PhotoStrip(card),
         if (members case final members?) ...[
           SectionLabel("Who's in · ${members.total}"),
           Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center,
@@ -243,7 +245,8 @@ class _Who extends StatelessWidget {
     final status = [?rhythm, ?touch].join(' · ');
     final about = [?card.kindWord, ?card.hint].join(' · ');
     return Column(children: [
-      Avatar(card.name, size: 84),
+      Avatar(card.name, size: 84, photo: card.photos.isEmpty ? null
+          : ServerPhoto.small(context, card.photos.first.id)),
       const SizedBox(height: 8),
       Text(self ? 'You' : card.name, textAlign: TextAlign.center,
           style: Txt.title.copyWith(fontSize: 26)),

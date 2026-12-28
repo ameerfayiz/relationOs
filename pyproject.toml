@@ -17,9 +17,10 @@ dependencies = [
 
 [project.optional-dependencies]
 # The HTTP API. python-multipart is required by the upload routes
-# (/import/contacts, /import/graph, /photo): FastAPI refuses File/Form without it.
+# (/import/contacts, /import/graph, /media): FastAPI refuses File/Form without it.
+# fastapi>=0.164: a route's own body limit (max_body_size).
 server = [
-    "fastapi>=0.110",
+    "fastapi>=0.164",
     "uvicorn>=0.27",
     "python-multipart>=0.0.9",
 ]

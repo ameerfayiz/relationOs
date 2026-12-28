@@ -26,7 +26,7 @@ from relation_os import telegram_bot as tb
 from relation_os.config import Config, ServerConfig
 from relation_os.media import MediaStore
 from relation_os.server import CLEAR_CONFIRM, create_app
-from tests.conftest import make_engine
+from tests.conftest import JPEG, make_engine
 
 A, B = {"X-User-Id": "telegram:1"}, {"X-User-Id": "telegram:2"}
 
@@ -37,11 +37,11 @@ def _client(tmp_path) -> TestClient:
         server=ServerConfig())))
 
 
-def _photo(c, h, person="Arjun", data=b"\xff\xd8JPEG", name="a.jpg") -> str:
+def _photo(c, h, person="Arjun", data=JPEG, name="a.jpg") -> str:
     """Upload a photo of `person`; return the file path the server stored."""
     c.post("/v1/notes", json={"text": f"person: {person}; int: pens"}, headers=h)
     mid = c.post("/v1/media", data={"person": person}, headers=h,
-                 files={"file": (name, io.BytesIO(data))}).json()["media_id"]
+                 files={"file": (name, io.BytesIO(data if data.startswith(JPEG) else JPEG + data))}).json()["media_id"]
     con = sqlite3.connect(str(c.app_state_db))
     try:
         return con.execute("SELECT local_path FROM media WHERE id=?",
@@ -82,13 +82,19 @@ def test_deleting_the_account_forgets_the_user_entirely(c):
     photo = _photo(c, A)
     c.post("/v1/tenant/tz", json={"tz": "Asia/Kolkata"}, headers=A)
     _photo(c, B)
-    tenants = c.get("/health").json()["tenants"]
+    def tenants():
+        con = sqlite3.connect(str(c.app_state_db))
+        try:
+            return con.execute("SELECT COUNT(*) FROM tenant").fetchone()[0]
+        finally:
+            con.close()
+    before = tenants()
 
     r = c.post("/v1/clear", json={"confirm": CLEAR_CONFIRM, "scope": "account"},
                headers=A)
     assert r.status_code == 200 and r.json()["scope"] == "account"
     assert r.json()["removed"]["files"] == 1 and not os.path.exists(photo)
-    assert c.get("/health").json()["tenants"] == tenants - 1
+    assert tenants() == before - 1
     con = sqlite3.connect(str(c.app_state_db))
     assert con.execute("SELECT COUNT(*) FROM tenant_identity WHERE provider="
                        "'telegram' AND subject='1'").fetchone()[0] == 0
@@ -149,7 +155,7 @@ def test_restoring_your_own_export_keeps_its_photos_and_sweeps_the_rest(c, tmp_p
     assert r.status_code == 200 and r.json()["removed"]["files"] == 1
     assert os.path.exists(kept) and not os.path.exists(later)
     url = c.get("/v1/media/Arjun", headers=A).json()["media"][0]["url"]
-    assert c.get(url, headers=A).content == b"KEPT"
+    assert c.get(url, headers=A).content == JPEG + b"KEPT"
 
 
 def test_a_restored_path_is_served_only_from_the_callers_own_directory(c, tmp_path):
@@ -171,7 +177,7 @@ def test_a_restored_path_is_served_only_from_the_callers_own_directory(c, tmp_pa
     assert r.status_code == 200
     for m in c.get("/v1/media/Arjun", headers=A).json()["media"]:
         assert c.get(m["url"], headers=A).status_code == 404
-    assert open(theirs, "rb").read() == b"PRIVATE" and secret.exists()
+    assert open(theirs, "rb").read() == JPEG + b"PRIVATE" and secret.exists()
 
 
 # ---------------------------------------------------------------- uploads
@@ -190,9 +196,7 @@ def test_an_upload_name_never_chooses_where_the_file_goes(c, tmp_path, name):
 
 def test_the_sweep_deletes_only_unnamed_files_inside_the_tenant_directory(tmp_path):
     store = MediaStore(str(tmp_path / "media"))
-    keep, drop = store.new_path(7, "a.jpg"), store.new_path(7, "b.jpg")
-    for p in (keep, drop):
-        open(p, "wb").write(b"x")
+    keep, drop = store.save(7, JPEG), store.save(7, JPEG)
     outside = tmp_path / "outside.txt"
     outside.write_text("mine")
     os.symlink(outside, os.path.join(store.tenant_dir(7), "link.jpg"))
